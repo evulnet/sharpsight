@@ -10,7 +10,7 @@ use anyhow::Result;
 use crate::engine::{self, Command, EngineEvent};
 use crate::player::Player;
 use crate::settings::{Enhance, OutputSize, RestoreKind};
-use crate::source::{Source, pipe::PipeSource};
+use crate::source::{Source, ffmpeg::FfmpegSource};
 use crate::stats::Stats;
 
 #[derive(clap::Args)]
@@ -45,9 +45,9 @@ pub fn run(a: EngineTest) -> Result<()> {
         .split_once('x')
         .map(|(w, h)| (w.parse().unwrap_or(2560), h.parse().unwrap_or(1440)))
         .unwrap_or((2560, 1440));
-    let source = PipeSource::open(&a.file)?;
+    let (source, _demuxer) = FfmpegSource::open(&a.file, &[])?;
     let info = source.info();
-    println!("video {}x{} {:.3} fps", info.width, info.height, info.fps);
+    println!("video {}x{} {:.3} fps {} aspect {:.3}", info.width, info.height, info.fps, info.codec, info.aspect);
     let mut enhance = Enhance { enabled: !a.off, output: OutputSize::Fit, ..Enhance::default() };
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;

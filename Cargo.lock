@@ -2651,6 +2651,7 @@ dependencies = [
  "sharpsight-core",
  "sharpsight-cuda",
  "sharpsight-decode",
+ "sharpsight-media",
  "sharpsight-vfx",
  "toml",
  "wgpu",

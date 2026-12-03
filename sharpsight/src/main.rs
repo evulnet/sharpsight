@@ -2,6 +2,7 @@
 
 mod app;
 mod bench;
+mod demux;
 mod engine;
 mod enginetest;
 mod panel;

@@ -16,7 +16,7 @@ use crate::panel::{self, Action, PanelState};
 use crate::player::Player;
 use crate::render::{Display, Frame, Rect};
 use crate::settings::{Enhance, Settings};
-use crate::source::{Source, VideoInfo, pipe::PipeSource};
+use crate::source::{Source, VideoInfo, ffmpeg::FfmpegSource};
 use crate::stats::Stats;
 
 #[derive(Debug, Clone)]
@@ -194,8 +194,8 @@ impl Ui {
         self.media = None;
         self.display.clear_video();
         self.error = None;
-        let source: Box<dyn Source> = match PipeSource::open(path) {
-            Ok(s) => Box::new(s),
+        let source: Box<dyn Source> = match FfmpegSource::open(path, &[]) {
+            Ok((s, _demuxer)) => Box::new(s),
             Err(e) => {
                 self.error = Some(format!("Couldn't open {}: {e:#}", path.display()));
                 self.window.request_redraw();
@@ -393,7 +393,7 @@ impl Ui {
         let mut central = egui::Rect::NOTHING;
         let mut wipe_drag: Option<f32> = None;
         let mut double_clicked = false;
-        let video_aspect = self.media.as_ref().map(|m| m.info.width as f32 / m.info.height.max(1) as f32);
+        let video_aspect = self.media.as_ref().map(|m| m.info.aspect as f32);
         let output = {
             let view = panel::View {
                 video: self.media.as_ref().map(|m| &m.info),
@@ -498,7 +498,7 @@ impl Ui {
                     w: central.width() * ppp,
                     h: central.height() * ppp,
                 };
-                Rect::fit(area, m.info.width as f32 / m.info.height.max(1) as f32)
+                Rect::fit(area, m.info.aspect as f32)
             }
             _ => Rect::default(),
         };

@@ -13,7 +13,7 @@ use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stre
 use sharpsight_vfx::{Image, Mode, Sdk, SuperRes};
 
 use crate::settings::{Enhance, OutputSize};
-use crate::source::{DecodePath, Picture, Planes, Source};
+use crate::source::{DecodePath, Next, Picture, Planes, Source};
 
 pub enum Command {
     Enhance(Enhance),
@@ -305,8 +305,14 @@ impl Engine {
             } else {
                 let t = Instant::now();
                 match self.source.next().context("decoding")? {
-                    Some(p) => (p, t.elapsed().as_secs_f32() * 1000.0),
-                    None => {
+                    Next::Picture(p) => (p, t.elapsed().as_secs_f32() * 1000.0),
+                    Next::Wait => {
+                        if let Flow::Quit = self.drain(None)? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Next::End => {
                         self.ended = true;
                         self.send(EngineEvent::End { serial: self.serial })?;
                         continue;

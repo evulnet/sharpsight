@@ -8,6 +8,7 @@ description = "A video player that makes video look better as it plays, with RTX
 
 [dependencies]
 sharpsight-cuda.workspace = true
+sharpsight-media.workspace = true
 sharpsight-core.workspace = true
 sharpsight-decode.workspace = true
 sharpsight-vfx.workspace = true
