@@ -25,6 +25,13 @@ clap = { version = "4", features = ["derive", "env"] }
 pollster = "1"
 winit = "0.30"
 wgpu = "30"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+egui = "0.37"
+egui-winit = "0.37"
+egui-wgpu = { version = "0.37", default-features = false, features = ["winit"] }
+bytemuck = { version = "1", features = ["derive"] }
+rfd = "0.18"
 
 [profile.dev.package."*"]
 opt-level = 2

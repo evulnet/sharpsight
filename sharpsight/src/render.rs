@@ -1,0 +1,383 @@
+//! Putting pictures on the screen with wgpu: the window's surface, the video (with the
+//! before/after wipe), and the controls drawn by egui on top.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use winit::window::Window;
+
+use crate::engine::Rgba;
+
+pub struct Display {
+    pub surface: wgpu::Surface<'static>,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub config: wgpu::SurfaceConfiguration,
+    video: Video,
+    pub egui: egui_wgpu::Renderer,
+}
+
+/// Pixel rectangle on the surface.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    /// The largest rectangle of `aspect` (width / height) centred in `area`, on whole pixels.
+    pub fn fit(area: Rect, aspect: f32) -> Rect {
+        if area.w <= 0.0 || area.h <= 0.0 || aspect <= 0.0 {
+            return Rect::default();
+        }
+        let (w, h) = if area.w / area.h > aspect { (area.h * aspect, area.h) } else { (area.w, area.w / aspect) };
+        let (w, h) = (w.round().max(1.0), h.round().max(1.0));
+        Rect { x: (area.x + (area.w - w) / 2.0).round(), y: (area.y + (area.h - h) / 2.0).round(), w, h }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ViewUniform {
+    rect: [f32; 4],
+    wipe: [f32; 4],
+    flags: [u32; 4],
+}
+
+struct Video {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform: wgpu::Buffer,
+    enhanced: Option<wgpu::Texture>,
+    source: Option<wgpu::Texture>,
+    bind: Option<wgpu::BindGroup>,
+    /// A 1x1 black texture standing in for a missing source.
+    blank: wgpu::Texture,
+}
+
+/// What to draw this frame.
+pub struct Frame<'a> {
+    pub rect: Rect,
+    /// The wipe line's x, in pixels, if comparing.
+    pub wipe: Option<f32>,
+    pub egui: &'a [egui::ClippedPrimitive],
+    pub egui_textures: &'a egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
+impl Display {
+    pub fn new(window: Arc<Window>) -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = instance.create_surface(window.clone()).context("creating the window's surface")?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .context("no graphics adapter can draw to this window")?;
+        let info = adapter.get_info();
+        log::info!("display on {} ({:?})", info.name, info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sharpsight"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .context("opening the graphics device")?;
+        let caps = surface.get_capabilities(&adapter);
+        // A plain (non-sRGB) 8-bit format: the video's values are already gamma-encoded and
+        // go out untouched.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .or_else(|| caps.formats.first().map(|f| f.remove_srgb_suffix()))
+            .context("the window's surface offers no formats")?;
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Srgb,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        let video = Video::new(&device, format);
+        let egui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        Ok(Self { surface, adapter, device, queue, config, video, egui })
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if (w, h) != (self.config.width, self.config.height) && w > 0 && h > 0 {
+            (self.config.width, self.config.height) = (w, h);
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    pub fn max_texture_side(&self) -> usize {
+        self.device.limits().max_texture_dimension_2d as usize
+    }
+
+    /// Uploads a frame: the enhanced picture and, when comparing, the original.
+    pub fn upload(&mut self, enhanced: &Rgba, source: Option<&Rgba>) {
+        let v = &mut self.video;
+        let changed_a = upload(&self.device, &self.queue, &mut v.enhanced, enhanced);
+        let changed_b = match source {
+            Some(s) => upload(&self.device, &self.queue, &mut v.source, s),
+            None => v.source.take().is_some(),
+        };
+        if changed_a || changed_b {
+            v.bind = None;
+        }
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video.enhanced.is_some()
+    }
+
+    pub fn clear_video(&mut self) {
+        self.video.enhanced = None;
+        self.video.source = None;
+        self.video.bind = None;
+    }
+
+    /// Size of the picture last uploaded.
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        self.video.enhanced.as_ref().map(|t| (t.width(), t.height()))
+    }
+
+    pub fn draw(&mut self, frame: &Frame) -> Result<()> {
+        let texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            other => anyhow::bail!("the window's surface failed: {other:?}"),
+        };
+        let target = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: frame.pixels_per_point,
+        };
+        for (id, deltas) in &frame.egui_textures.set {
+            for delta in deltas {
+                self.egui.update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let extra = self.egui.update_buffers(&self.device, &self.queue, &mut encoder, frame.egui, &screen);
+
+        let v = &mut self.video;
+        let uniform = ViewUniform {
+            rect: [frame.rect.x, frame.rect.y, frame.rect.w, frame.rect.h],
+            wipe: [frame.wipe.filter(|_| v.source.is_some()).unwrap_or(-1.0), 2.0, 0.0, 0.0],
+            flags: [
+                v.enhanced
+                    .as_ref()
+                    .is_some_and(|t| (t.width() as f32, t.height() as f32) == (frame.rect.w, frame.rect.h))
+                    as u32,
+                0,
+                0,
+                0,
+            ],
+        };
+        self.queue.write_buffer(&v.uniform, 0, bytemuck::bytes_of(&uniform));
+        if v.bind.is_none() && v.enhanced.is_some() {
+            v.bind = Some(v.bind_group(&self.device));
+        }
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("video"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            if let Some(bind) = &v.bind {
+                pass.set_pipeline(&v.pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.egui.render(&mut pass, frame.egui, &screen);
+        }
+        self.queue.submit(extra.into_iter().chain([encoder.finish()]));
+        self.queue.present(texture);
+        for id in &frame.egui_textures.free {
+            self.egui.free_texture(id);
+        }
+        Ok(())
+    }
+}
+
+/// Copies `pic` into `slot`'s texture (made anew if the size changed); true if it was.
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Texture>, pic: &Rgba) -> bool {
+    let mut made = false;
+    if slot.as_ref().is_none_or(|t| (t.width(), t.height()) != (pic.width, pic.height)) {
+        *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("video"),
+            size: wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }));
+        made = true;
+    }
+    let texture = slot.as_ref().expect("just made");
+    let len = pic.pitch * pic.height as usize;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pic.pixels.bytes()[..len],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pic.pitch as u32), rows_per_image: None },
+        wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 },
+    );
+    made
+}
+
+impl Video {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("video"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/video.wgsl").into()),
+        });
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("video"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("video"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("video"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("video"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video view"),
+            size: std::mem::size_of::<ViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blank = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blank"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self { pipeline, layout, sampler, uniform, enhanced: None, source: None, bind: None, blank }
+    }
+
+    fn bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let enhanced = view(self.enhanced.as_ref().unwrap_or(&self.blank));
+        let source = view(self.source.as_ref().unwrap_or(&self.blank));
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("video"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&enhanced) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&source) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_letterboxed_and_pillarboxed() {
+        let area = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1200.0 };
+        assert_eq!(Rect::fit(area, 16.0 / 9.0), Rect { x: 0.0, y: 60.0, w: 1920.0, h: 1080.0 });
+        let r = Rect::fit(area, 4.0 / 3.0);
+        assert_eq!((r.w, r.h, r.x), (1600.0, 1200.0, 160.0));
+    }
+}

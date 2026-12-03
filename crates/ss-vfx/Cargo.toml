@@ -10,6 +10,7 @@ description = "NVIDIA's Video Effects SDK (RTX Video Super Resolution, TrueHDR),
 sharpsight-cuda.workspace = true
 anyhow.workspace = true
 log.workspace = true
+serde.workspace = true
 libloading = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 hmac-sha256 = "1"

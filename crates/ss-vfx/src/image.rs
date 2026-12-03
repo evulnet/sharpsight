@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use anyhow::Result;
 
-use crate::ffi::{self, NvCvImage, colorspace, component, format, layout, memory};
+use crate::ffi::{NvCvImage, colorspace, component, format, layout, memory};
 use crate::{Sdk, check};
 
 pub struct Image {
@@ -124,10 +124,11 @@ impl Image {
     }
 
     /// Copies (and converts) `self` into `dst` on `stream`: NV12 to RGBA, GPU to CPU...
-    pub fn transfer_to(&self, dst: &mut Image, stream: ffi::CuStream) -> Result<()> {
+    pub fn transfer_to(&self, dst: &mut Image, stream: &sharpsight_cuda::Stream) -> Result<()> {
         // SAFETY: two valid images; the SDK allocates a temporary if it needs one.
-        let status =
-            unsafe { (self.sdk.fns.image_transfer)(&*self.raw, &mut *dst.raw, 1.0, stream, std::ptr::null_mut()) };
+        let status = unsafe {
+            (self.sdk.fns.image_transfer)(&*self.raw, &mut *dst.raw, 1.0, stream.raw(), std::ptr::null_mut())
+        };
         check(&self.sdk.fns, status, "converting a frame")
     }
 

@@ -1,0 +1,176 @@
+//! When each picture is shown: the playback clock, the queue of pictures the engine has
+//! made ahead, and the counts of frames dropped (made, but due after a later one was) and
+//! late (shown after they were due because the engine hadn't made them yet).
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use crate::engine::Output;
+
+/// The playback position, running from a moment it was set.
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    anchor: Instant,
+    pts: f64,
+    pub speed: f64,
+    pub running: bool,
+}
+
+impl Clock {
+    pub fn new() -> Self {
+        Self { anchor: Instant::now(), pts: 0.0, speed: 1.0, running: false }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.at(Instant::now())
+    }
+
+    pub fn at(&self, t: Instant) -> f64 {
+        if self.running {
+            self.pts + t.saturating_duration_since(self.anchor).as_secs_f64() * self.speed
+        } else {
+            self.pts
+        }
+    }
+
+    pub fn set(&mut self, pts: f64) {
+        self.anchor = Instant::now();
+        self.pts = pts;
+    }
+
+    pub fn run(&mut self, running: bool) {
+        let pts = self.now();
+        self.running = running;
+        self.set(pts);
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        let pts = self.now();
+        self.speed = speed;
+        self.set(pts);
+    }
+}
+
+pub struct Player {
+    pub clock: Clock,
+    pub playing: bool,
+    /// Frames from before this are stale (from before a seek).
+    pub serial: u64,
+    /// The next frame of this serial is shown at once (after a seek or refresh).
+    awaiting: bool,
+    queue: VecDeque<Output>,
+    pub current: Option<Output>,
+    /// The video's frame duration, to judge lateness.
+    pub frame_time: f64,
+    pub ended: bool,
+}
+
+/// What the player wants done after looking at the queue.
+#[derive(Default)]
+pub struct Tick {
+    /// A new picture to put on screen.
+    pub show: bool,
+    /// Slots to give back to the engine.
+    pub done: Vec<Output>,
+    pub dropped: u64,
+    pub late: u64,
+}
+
+impl Player {
+    pub fn new(fps: f64) -> Self {
+        Self {
+            clock: Clock::new(),
+            playing: false,
+            serial: 0,
+            awaiting: true,
+            queue: VecDeque::new(),
+            current: None,
+            frame_time: 1.0 / if fps > 0.0 { fps } else { 25.0 },
+            ended: false,
+        }
+    }
+
+    /// Starts a new serial (a seek or refresh): the queue is stale. Returns its slots.
+    pub fn restart(&mut self) -> (u64, Vec<Output>) {
+        self.serial += 1;
+        self.awaiting = true;
+        self.ended = false;
+        (self.serial, self.queue.drain(..).collect())
+    }
+
+    /// Takes a frame from the engine; a stale one is returned at once.
+    pub fn push(&mut self, out: Output) -> Option<Output> {
+        if out.serial != self.serial {
+            return Some(out);
+        }
+        self.queue.push_back(out);
+        None
+    }
+
+    pub fn end(&mut self, serial: u64) {
+        if serial == self.serial {
+            self.ended = true;
+        }
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether playback reached the end: nothing more coming and the last frame shown.
+    pub fn finished(&self) -> bool {
+        self.ended && self.queue.is_empty() && !self.awaiting
+    }
+
+    /// Picks what to show now.
+    pub fn tick(&mut self) -> Tick {
+        let mut t = Tick::default();
+        if self.awaiting {
+            if let Some(first) = self.queue.pop_front() {
+                self.awaiting = false;
+                self.clock.set(first.pts);
+                self.replace(first, &mut t);
+            }
+            return t;
+        }
+        if !self.playing {
+            return t;
+        }
+        let now = self.clock.now();
+        // The latest frame that's due; any due before it are dropped.
+        let mut pick = None;
+        while self.queue.front().is_some_and(|f| f.pts <= now + 0.002) {
+            if let Some(old) = pick.replace(self.queue.pop_front().expect("checked")) {
+                t.dropped += 1;
+                t.done.push(old);
+            }
+        }
+        if let Some(f) = pick {
+            // Shown more than a frame after it was due: the engine was behind.
+            if now - f.pts > self.frame_time * 1.5 {
+                t.late += 1;
+            }
+            self.replace(f, &mut t);
+        }
+        t
+    }
+
+    /// Puts `f` on screen. The window gives the slot back once it's uploaded, so the one
+    /// replaced has none left to return.
+    fn replace(&mut self, f: Output, t: &mut Tick) {
+        self.current = Some(f);
+        t.show = true;
+    }
+
+    /// When the next queued frame is due, if one is.
+    pub fn next_due(&self) -> Option<Instant> {
+        let f = self.queue.front()?;
+        let wait = (f.pts - self.clock.now()) / self.clock.speed.max(0.01);
+        Some(Instant::now() + std::time::Duration::from_secs_f64(wait.max(0.0)))
+    }
+
+    /// The position shown: the current frame's time.
+    pub fn position(&self) -> f64 {
+        self.current.as_ref().map_or(self.clock.now(), |f| f.pts)
+    }
+}

@@ -1,0 +1,391 @@
+//! The controls: the bar along the bottom (play, seek, time) and the Enhance panel (how the
+//! video's being decoded, what's done to it, how long it takes, and every setting).
+
+use egui::{Color32, RichText, Ui};
+use sharpsight_vfx::Level;
+
+use crate::engine::FrameInfo;
+use crate::settings::{Enhance, Family, OutputSize, Preset, RestoreKind, Settings, builtin_presets};
+use crate::source::{DecodePath, VideoInfo};
+use crate::stats::{Summary, Timing};
+
+pub const GREEN: Color32 = Color32::from_rgb(90, 200, 110);
+pub const AMBER: Color32 = Color32::from_rgb(240, 170, 40);
+pub const RED: Color32 = Color32::from_rgb(235, 90, 80);
+
+/// What the user asked for this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    TogglePlay,
+    Seek(f64),
+    Open,
+    Fullscreen,
+    ResetCounts,
+    SetupVsr,
+}
+
+/// What the panel shows that isn't a setting.
+pub struct View<'a> {
+    pub video: Option<&'a VideoInfo>,
+    pub frame: Option<&'a FrameInfo>,
+    pub summary: &'a Summary,
+    pub dropped: u64,
+    pub late: u64,
+    pub playing: bool,
+    pub position: f64,
+    pub error: Option<&'a str>,
+    /// Setup's progress, while NVIDIA's SDK downloads.
+    pub setup: Option<&'a str>,
+    pub fullscreen: bool,
+}
+
+/// State the panel keeps between frames.
+#[derive(Default)]
+pub struct PanelState {
+    /// The seek bar's position while it's dragged.
+    drag: Option<f64>,
+    last_drag_seek: Option<std::time::Instant>,
+    preset_name: String,
+}
+
+pub fn time(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// The bar along the bottom.
+pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        let play = if v.playing { "⏸" } else { "▶" };
+        if ui
+            .add_enabled(v.video.is_some(), egui::Button::new(RichText::new(play).size(18.0)))
+            .on_hover_text("Play / pause (Space)")
+            .clicked()
+        {
+            actions.push(Action::TogglePlay);
+        }
+        let duration = v.video.and_then(|i| i.duration).unwrap_or(0.0);
+        let shown = st.drag.unwrap_or(v.position);
+        ui.label(RichText::new(format!("{} / {}", time(shown), time(duration))).monospace());
+
+        // Right-hand buttons first, so the seek bar takes what's left.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button(if v.fullscreen { "Exit full screen" } else { "Full screen" })
+                .on_hover_text("F or double-click")
+                .clicked()
+            {
+                actions.push(Action::Fullscreen);
+            }
+            ui.toggle_value(&mut s.show_panel, "Enhance").on_hover_text("The enhancement panel (Tab)");
+            if ui.button("Open…").on_hover_text("Ctrl+O, or drop a file on the window").clicked() {
+                actions.push(Action::Open);
+            }
+            let mut on = s.enhance.enabled;
+            let label = if on { "VSR on" } else { "VSR off" };
+            if ui.toggle_value(&mut on, label).on_hover_text("Turn enhancement on or off (E)").changed() {
+                s.enhance.enabled = on;
+            }
+
+            let width = ui.available_width();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().slider_width = (width - 16.0).max(40.0);
+                let mut pos = shown;
+                let r = ui.add_enabled(
+                    duration > 0.0,
+                    egui::Slider::new(&mut pos, 0.0..=duration.max(0.001)).show_value(false).trailing_fill(true),
+                );
+                if r.dragged() || r.changed() {
+                    st.drag = Some(pos);
+                    let now = std::time::Instant::now();
+                    // Seek as it's dragged, but not more than a few times a second.
+                    if st.last_drag_seek.is_none_or(|t| now.duration_since(t).as_millis() > 150) {
+                        st.last_drag_seek = Some(now);
+                        actions.push(Action::Seek(pos));
+                    }
+                }
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    actions.push(Action::Seek(pos));
+                    st.drag = None;
+                    st.last_drag_seek = None;
+                }
+            });
+        });
+    });
+}
+
+fn badge(ui: &mut Ui, colour: Color32, text: &str) {
+    egui::Frame::new()
+        .fill(colour.gamma_multiply(0.25))
+        .stroke(egui::Stroke::new(1.0, colour))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(colour).strong());
+        });
+}
+
+fn ms(t: Option<Timing>) -> (String, String) {
+    match t {
+        Some(t) => (format!("{:.2}", t.mean), format!("{:.2}", t.p95)),
+        None => ("–".into(), "–".into()),
+    }
+}
+
+fn level_slider(ui: &mut Ui, level: &mut Level) -> egui::Response {
+    let mut i = Level::ALL.iter().position(|l| l == level).unwrap_or(2);
+    let r = ui.add(
+        egui::Slider::new(&mut i, 0..=3).text("Level").custom_formatter(|v, _| format!("{:?}", Level::ALL[v as usize])),
+    );
+    *level = Level::ALL[i];
+    r
+}
+
+/// The Enhance panel.
+pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if let Some(e) = v.error {
+            ui.colored_label(RED, e);
+            ui.separator();
+        }
+        decoding(ui, v);
+        ui.separator();
+        performance(ui, v, actions);
+        ui.separator();
+        settings(ui, v, s, st, actions);
+    });
+}
+
+fn decoding(ui: &mut Ui, v: &View) {
+    ui.heading("Video");
+    let Some(info) = v.video else {
+        ui.label("Nothing open. Drop a video on the window, or press Open.");
+        return;
+    };
+    match v.frame.map(|f| &f.path) {
+        Some(DecodePath::Gpu) => badge(ui, GREEN, "Decoding on the GPU (NVDEC)"),
+        Some(DecodePath::Cpu { reason }) => {
+            badge(ui, AMBER, "Decoding on the CPU");
+            ui.label(RichText::new(reason).color(AMBER));
+        }
+        None => {
+            ui.label("Starting…");
+        }
+    }
+    egui::Grid::new("video-info").num_columns(2).striped(true).show(ui, |ui| {
+        if !info.codec.is_empty() {
+            ui.label("Codec");
+            ui.label(&info.codec);
+            ui.end_row();
+        }
+        ui.label("Size");
+        ui.label(format!("{} × {}", info.width, info.height));
+        ui.end_row();
+        ui.label("Frame rate");
+        ui.label(format!("{:.3} fps", info.fps));
+        ui.end_row();
+        if let Some(f) = v.frame {
+            ui.label("Format");
+            ui.label(&f.format);
+            ui.end_row();
+            ui.label("Shown at");
+            ui.label(format!("{} × {}", f.output_size.0, f.output_size.1));
+            ui.end_row();
+            ui.label("Enhancement");
+            ui.label(&f.chain);
+            ui.end_row();
+        }
+    });
+    if let Some(e) = v.frame.and_then(|f| f.vsr_error.as_deref()) {
+        ui.colored_label(AMBER, format!("VSR isn't running: {e}"));
+    }
+}
+
+fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
+    ui.heading("Performance");
+    let sm = v.summary;
+    let fps = v.video.map_or(0.0, |i| i.fps) as f32;
+    let colour = if !v.playing || fps <= 0.0 || sm.fps >= fps * 0.97 { GREEN } else { AMBER };
+    ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, fps)).color(colour).size(16.0))
+        .on_hover_text("New frames shown a second, over the last second, against the video's frame rate.");
+
+    egui::Grid::new("stages").num_columns(3).striped(true).show(ui, |ui| {
+        ui.label(RichText::new("Stage").strong());
+        ui.label(RichText::new("mean ms").strong());
+        ui.label(RichText::new("95% ms").strong());
+        ui.end_row();
+        let rows: [(&str, Option<Timing>, &str); 7] = [
+            ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
+            ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
+            ("Convert", sm.convert, "YUV to RGB on the GPU"),
+            ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
+            ("Upscale", sm.upscale, "VSR upscaling"),
+            ("Readback", sm.readback, "Copying the result for display"),
+            ("Display", sm.display, "Drawing the window (CPU time)"),
+        ];
+        for (name, t, hint) in rows {
+            if t.is_none() && matches!(name, "Upload" | "Restore") {
+                continue;
+            }
+            let (a, b) = ms(t);
+            ui.label(name).on_hover_text(hint);
+            ui.label(RichText::new(a).monospace());
+            ui.label(RichText::new(b).monospace());
+            ui.end_row();
+        }
+    });
+
+    if fps > 0.0 {
+        let budget = 1000.0 / fps;
+        if let Some(gpu) = sm.gpu {
+            let share = gpu.mean / budget;
+            let colour = if share < 0.6 {
+                GREEN
+            } else if share < 0.9 {
+                AMBER
+            } else {
+                RED
+            };
+            ui.add(egui::ProgressBar::new(share.min(1.0)).fill(colour).text(format!(
+                "GPU {:.1} ms of the {:.1} ms a frame has ({:.0}%)",
+                gpu.mean,
+                budget,
+                share * 100.0
+            )));
+        }
+        let vsr = sm.upscale.map_or(0.0, |t| t.mean) + sm.restore.map_or(0.0, |t| t.mean);
+        if vsr > 0.0 {
+            ui.label(format!("VSR takes {:.0}% of each frame's time", vsr / budget * 100.0));
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(format!("Dropped {}", v.dropped))
+            .on_hover_text("Frames made but skipped, because a later one was already due");
+        ui.label(format!("Late {}", v.late))
+            .on_hover_text("Frames shown after they were due, because they weren't ready");
+        if ui.small_button("Reset").clicked() {
+            actions.push(Action::ResetCounts);
+        }
+    });
+}
+
+fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    ui.heading("Enhance");
+    let vsr_missing = v.frame.and_then(|f| f.vsr_error.as_deref()).is_some_and(|e| e.contains("isn't set up"));
+    if vsr_missing || v.setup.is_some() {
+        match v.setup {
+            Some(status) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(status);
+                });
+            }
+            None => {
+                if ui.button("Download NVIDIA's Video Super Resolution (about 440 MB)").clicked() {
+                    actions.push(Action::SetupVsr);
+                }
+            }
+        }
+    }
+    ui.checkbox(&mut s.enhance.enabled, "Enhance the video (E)");
+
+    let e = &mut s.enhance;
+    ui.add_enabled_ui(e.enabled, |ui| {
+        presets(ui, e, &mut s.presets, st);
+
+        ui.label(RichText::new("Upscaling").strong());
+        egui::ComboBox::from_id_salt("family").selected_text(e.upscale.family.label()).show_ui(ui, |ui| {
+            for f in Family::ALL {
+                ui.selectable_value(&mut e.upscale.family, f, f.label()).on_hover_text(f.hint());
+            }
+        });
+        ui.label(RichText::new(e.upscale.family.hint()).weak().small());
+        if e.upscale.family != Family::Bicubic {
+            level_slider(ui, &mut e.upscale.level).on_hover_text("Higher levels clean up more and cost more GPU time.");
+            ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
+                .on_hover_text("How much of VSR's enhancement is applied.");
+        }
+        ui.horizontal(|ui| {
+            ui.label("Output size");
+            let mut fit = matches!(e.output, OutputSize::Fit);
+            if ui
+                .radio_value(&mut fit, true, "Fit the window")
+                .on_hover_text("VSR makes frames exactly the size shown")
+                .clicked()
+            {
+                e.output = OutputSize::Fit;
+            }
+            if ui
+                .radio_value(&mut fit, false, "Multiple")
+                .on_hover_text("VSR makes a fixed multiple of the video's size; the display scales it to fit")
+                .clicked()
+                && matches!(e.output, OutputSize::Fit)
+            {
+                e.output = OutputSize::Scale(2.0);
+            }
+        });
+        if let OutputSize::Scale(k) = &mut e.output {
+            ui.add(egui::Slider::new(k, 1.0..=4.0).step_by(0.25).text("× the video's size"));
+        }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Clean-up before upscaling").strong());
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut e.restore.kind, RestoreKind::Off, "Off");
+            ui.radio_value(&mut e.restore.kind, RestoreKind::Denoise, "Denoise")
+                .on_hover_text("Removes noise and grain");
+            ui.radio_value(&mut e.restore.kind, RestoreKind::Deblur, "Deblur").on_hover_text("Sharpens soft video");
+        });
+        if e.restore.kind != RestoreKind::Off {
+            level_slider(ui, &mut e.restore.level);
+            ui.add(egui::Slider::new(&mut e.restore.strength, 0.0..=1.0).text("Strength"));
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.label(RichText::new("Compare").strong());
+    ui.checkbox(&mut s.compare, "Before / after (C)").on_hover_text(
+        "The original, as an ordinary player scales it, left of the line; enhanced right of it. Drag the line on the video.",
+    );
+}
+
+fn presets(ui: &mut Ui, e: &mut Enhance, mine: &mut Vec<Preset>, st: &mut PanelState) {
+    let builtin = builtin_presets();
+    let current = builtin.iter().chain(mine.iter()).find(|p| p.enhance.same_as(e)).map(|p| p.name.clone());
+    ui.horizontal(|ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt("preset").selected_text(current.as_deref().unwrap_or("Custom")).show_ui(
+            ui,
+            |ui| {
+                for p in builtin.iter().chain(mine.iter()) {
+                    if ui.selectable_label(current.as_deref() == Some(&p.name), &p.name).clicked() {
+                        let enabled = e.enabled;
+                        *e = p.enhance.clone();
+                        e.enabled = enabled;
+                    }
+                }
+            },
+        );
+        if let Some(name) = &current
+            && let Some(i) = mine.iter().position(|p| &p.name == name)
+            && ui.small_button("Delete").clicked()
+        {
+            mine.remove(i);
+        }
+    });
+    if current.is_none() {
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut st.preset_name).hint_text("Name").desired_width(120.0));
+            let name = st.preset_name.trim().to_string();
+            if ui.add_enabled(!name.is_empty(), egui::Button::new("Save as preset")).clicked() {
+                mine.retain(|p| p.name != name);
+                mine.push(Preset { name, enhance: e.clone() });
+                st.preset_name.clear();
+            }
+        });
+    }
+}

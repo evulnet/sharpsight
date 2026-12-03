@@ -1,0 +1,727 @@
+//! The video thread: takes each decoded picture, converts it to RGBA, runs the
+//! enhancement chain (restore, then upscale) on the GPU, and hands the result to the
+//! window. All of a frame's GPU work is on one CUDA stream, timed between stages with
+//! CUDA events, so the panel's numbers are the GPU's own.
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use sharpsight_cuda::kernels::{Kernels, YuvPicture};
+use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
+use sharpsight_vfx::{Image, Mode, Sdk, SuperRes};
+
+use crate::settings::{Enhance, OutputSize};
+use crate::source::{DecodePath, Picture, Planes, Source};
+
+pub enum Command {
+    Enhance(Enhance),
+    /// The size the video is shown at, in physical pixels.
+    Target(u32, u32),
+    /// Show the original too (for the before/after wipe).
+    Compare(bool),
+    /// Continue from this time; frames after it carry `serial`.
+    Seek {
+        secs: f64,
+        serial: u64,
+    },
+    Play(bool),
+    /// While paused: show the picture at `pts` again with the current settings (decoding
+    /// it again if it's not the one held), as `serial`. Frames sent before are stale.
+    Refresh {
+        pts: f64,
+        serial: u64,
+    },
+    /// Try loading NVIDIA's SDK again (it's just been set up).
+    RetrySdk,
+}
+
+/// An RGBA picture in page-locked memory, ready to upload.
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: usize,
+    pub pixels: PinnedBuffer,
+}
+
+/// Memory a frame is delivered in; the window gives it back once it's uploaded.
+#[derive(Default)]
+pub struct Slot {
+    pub enhanced: Option<Rgba>,
+    pub source: Option<Rgba>,
+}
+
+/// GPU milliseconds per stage (None where a stage didn't run).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stages {
+    /// CPU time waiting for the decoder.
+    pub decode: f32,
+    pub upload: Option<f32>,
+    pub convert: f32,
+    pub restore: Option<f32>,
+    pub upscale: Option<f32>,
+    pub readback: f32,
+}
+
+impl Stages {
+    pub fn gpu_total(&self) -> f32 {
+        self.upload.unwrap_or(0.0)
+            + self.convert
+            + self.restore.unwrap_or(0.0)
+            + self.upscale.unwrap_or(0.0)
+            + self.readback
+    }
+}
+
+/// What happened to a frame, for the panel.
+#[derive(Debug, Clone)]
+pub struct FrameInfo {
+    pub stages: Stages,
+    pub source_size: (u32, u32),
+    pub output_size: (u32, u32),
+    pub path: DecodePath,
+    /// "4:2:0 8-bit BT.709 limited".
+    pub format: String,
+    /// What the enhancement chain did, or why it didn't ("VSR Standard High", "VSR needs
+    /// NVIDIA's SDK: run setup").
+    pub chain: String,
+    pub vsr_error: Option<String>,
+}
+
+pub struct Output {
+    pub pts: f64,
+    pub serial: u64,
+    /// Made after a seek or a refresh (the one to show at once, even paused).
+    pub refresh: bool,
+    pub slot: Slot,
+    pub info: FrameInfo,
+}
+
+pub enum Event_ {
+    Frame(Output),
+    End { serial: u64 },
+    Error(String),
+}
+
+pub use Event_ as EngineEvent;
+
+pub struct Handle {
+    pub commands: std::sync::mpsc::Sender<Command>,
+    pub events: Receiver<EngineEvent>,
+    pub free: std::sync::mpsc::Sender<Slot>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Handle {
+    pub fn send(&self, c: Command) {
+        let _ = self.commands.send(c);
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Closing the command channel ends the thread.
+        let (tx, _) = std::sync::mpsc::channel();
+        self.commands = tx;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn start(
+    source: Box<dyn Source>,
+    enhance: Enhance,
+    target: (u32, u32),
+    wake: impl Fn() + Send + 'static,
+) -> Handle {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (ev_tx, ev_rx) = std::sync::mpsc::sync_channel(2);
+    let (free_tx, free_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("video".into())
+        .spawn(move || {
+            let mut engine = Engine::new(source, enhance, target, cmd_rx, ev_tx.clone(), free_rx, Box::new(wake));
+            if let Err(e) = engine.run() {
+                log::error!("video: {e:#}");
+                let _ = ev_tx.send(EngineEvent::Error(format!("{e:#}")));
+                (engine.wake)();
+            }
+        })
+        .expect("starting the video thread");
+    Handle { commands: cmd_tx, events: ev_rx, free: free_tx, thread: Some(thread) }
+}
+
+/// The most slots out at once: two queued, one shown, one being filled.
+const SLOTS: usize = 5;
+
+struct Engine {
+    source: Box<dyn Source>,
+    enhance: Enhance,
+    target: (u32, u32),
+    compare: bool,
+    playing: bool,
+    serial: u64,
+    commands: Receiver<Command>,
+    events: SyncSender<EngineEvent>,
+    free: Receiver<Slot>,
+    slots_out: usize,
+    spare: Vec<Slot>,
+    wake: Box<dyn Fn() + Send>,
+    gpu: Gpu,
+    /// The last picture, kept to show again with new settings while paused.
+    last: Option<Picture>,
+    /// A frame needs (re)processing: after a seek, or settings changed while paused.
+    refresh: bool,
+    ended: bool,
+}
+
+enum Flow {
+    Continue,
+    Quit,
+}
+
+impl Engine {
+    fn new(
+        source: Box<dyn Source>,
+        enhance: Enhance,
+        target: (u32, u32),
+        commands: Receiver<Command>,
+        events: SyncSender<EngineEvent>,
+        free: Receiver<Slot>,
+        wake: Box<dyn Fn() + Send>,
+    ) -> Self {
+        Self {
+            source,
+            enhance,
+            target,
+            compare: false,
+            playing: false,
+            serial: 0,
+            commands,
+            events,
+            free,
+            slots_out: 0,
+            spare: Vec::new(),
+            wake,
+            gpu: Gpu::default(),
+            last: None,
+            refresh: true,
+            ended: false,
+        }
+    }
+
+    fn command(&mut self, c: Command) -> Result<()> {
+        log::debug!(
+            "engine: {}",
+            match &c {
+                Command::Enhance(_) => "settings".to_string(),
+                Command::Target(w, h) => format!("target {w}x{h}"),
+                Command::Compare(c) => format!("compare {c}"),
+                Command::Seek { secs, serial } => format!("seek {secs:.3} serial {serial}"),
+                Command::Play(p) => format!("play {p}"),
+                Command::Refresh { pts, serial } =>
+                    format!("refresh {pts:.3} serial {serial} (holding {:?})", self.last.as_ref().map(|p| p.pts)),
+                Command::RetrySdk => "retry sdk".to_string(),
+            }
+        );
+        match c {
+            Command::Enhance(e) => {
+                self.enhance = e;
+            }
+            Command::Target(w, h) => {
+                self.target = (w, h);
+            }
+            Command::Compare(c) => {
+                self.compare = c;
+            }
+            Command::Seek { secs, serial } => {
+                self.serial = serial;
+                self.last = None;
+                self.ended = false;
+                self.source.seek(secs).context("seeking")?;
+                // The first frame after it is shown even while paused.
+                self.refresh = true;
+            }
+            Command::Play(p) => self.playing = p,
+            Command::RetrySdk => {
+                if let Some(g) = &mut self.gpu.state {
+                    g.sdk = Sdk::get().map_err(|e| format!("{e:#}"));
+                    g.chain = None;
+                }
+            }
+            Command::Refresh { pts, serial } => {
+                self.serial = serial;
+                if self.last.as_ref().is_some_and(|p| (p.pts - pts).abs() < 1e-3) {
+                    self.refresh = true;
+                } else {
+                    // The held picture is a later one (decoded ahead before pausing).
+                    self.last = None;
+                    self.ended = false;
+                    self.source.seek(pts).context("seeking")?;
+                    self.refresh = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles waiting commands; with `block`, waits up to that long for one first.
+    fn drain(&mut self, block: Option<Duration>) -> Result<Flow> {
+        if let Some(t) = block {
+            match self.commands.recv_timeout(t) {
+                Ok(c) => self.command(c)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(Flow::Quit),
+            }
+        }
+        loop {
+            match self.commands.try_recv() {
+                Ok(c) => self.command(c)?,
+                Err(TryRecvError::Empty) => return Ok(Flow::Continue),
+                Err(TryRecvError::Disconnected) => return Ok(Flow::Quit),
+            }
+        }
+    }
+
+    fn run(&mut self) -> Result<()> {
+        loop {
+            while let Ok(s) = self.free.try_recv() {
+                self.slots_out -= 1;
+                self.spare.push(s);
+            }
+            let want_new = (self.playing || self.last.is_none()) && !self.ended;
+            let redo = self.refresh && !self.playing && self.last.is_some();
+            if !want_new && !redo || self.slots_out >= SLOTS {
+                if let Flow::Quit = self.drain(Some(Duration::from_millis(20)))? {
+                    return Ok(());
+                }
+                continue;
+            }
+            let is_refresh = self.refresh;
+            let (picture, decode_ms) = if redo && !want_new {
+                (self.last.take().expect("checked"), 0.0)
+            } else {
+                let t = Instant::now();
+                match self.source.next().context("decoding")? {
+                    Some(p) => (p, t.elapsed().as_secs_f32() * 1000.0),
+                    None => {
+                        self.ended = true;
+                        self.send(EngineEvent::End { serial: self.serial })?;
+                        continue;
+                    }
+                }
+            };
+            log::trace!(
+                "engine: frame {:.3} refresh {is_refresh} serial {} out {}",
+                picture.pts,
+                self.serial,
+                self.slots_out
+            );
+            self.refresh = false;
+            let slot = self.spare.pop().unwrap_or_default();
+            let path = self.source.path();
+            let (slot, info) =
+                self.gpu.process(&picture, slot, &self.enhance, self.target, self.compare, decode_ms, path)?;
+            self.slots_out += 1;
+            let out = Output { pts: picture.pts, serial: self.serial, refresh: is_refresh, slot, info };
+            self.last = Some(picture);
+            self.send(EngineEvent::Frame(out))?;
+            if let Flow::Quit = self.drain(None)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Sends to the window, handling commands while it's busy; a seek meanwhile drops the
+    /// event (it's for before the seek).
+    fn send(&mut self, mut ev: EngineEvent) -> Result<()> {
+        let serial = self.serial;
+        loop {
+            match self.events.try_send(ev) {
+                Ok(()) => {
+                    (self.wake)();
+                    return Ok(());
+                }
+                Err(TrySendError::Full(back)) => ev = back,
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
+            }
+            (self.wake)();
+            if let Flow::Quit = self.drain(Some(Duration::from_millis(4)))? {
+                return Ok(());
+            }
+            if self.serial != serial {
+                if let EngineEvent::Frame(f) = ev {
+                    self.spare.push(f.slot);
+                    self.slots_out -= 1;
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// An RGBA picture in GPU memory.
+struct Plane {
+    buf: DeviceBuffer,
+    pitch: usize,
+    width: u32,
+    height: u32,
+}
+
+impl Plane {
+    fn new(cuda: &'static Cuda, width: u32, height: u32) -> Result<Self> {
+        let (buf, pitch) = DeviceBuffer::rows(cuda, width as usize * 4, height as usize)?;
+        Ok(Self { buf, pitch, width, height })
+    }
+
+    fn view(&self, sdk: &'static Sdk) -> Result<Image> {
+        // SAFETY: our buffer, `height` rows of `pitch` bytes; the effects using the view are
+        // dropped before it (they're rebuilt together).
+        unsafe { Image::rgba_view(sdk, self.buf.ptr(), self.width, self.height, self.pitch as u32) }
+    }
+}
+
+/// The enhancement chain as built for one set of sizes and modes.
+struct Chain {
+    key: ChainKey,
+    restore: Option<(SuperRes, Plane)>,
+    upscale: Option<(SuperRes, Plane)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChainKey {
+    source: (u32, u32),
+    restore: bool,
+    upscale: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct Gpu {
+    state: Option<GpuState>,
+    /// Why the GPU can't be used at all.
+    failed: Option<String>,
+}
+
+struct GpuState {
+    cuda: &'static Cuda,
+    sdk: Result<&'static Sdk, String>,
+    kernels: &'static Kernels,
+    stream: Arc<Stream>,
+    events: [Event; 7],
+    /// Host pictures' planes, uploaded.
+    uploads: Vec<(DeviceBuffer, usize)>,
+    rgba: Option<Plane>,
+    chain: Option<Chain>,
+    chain_error: Option<String>,
+    frame: u32,
+}
+
+impl GpuState {
+    fn new() -> Result<Self> {
+        let cuda = Cuda::get()?;
+        let kernels = Kernels::get(cuda)?;
+        let stream = Arc::new(Stream::new(cuda)?);
+        let events = [(); 7].map(|_| Event::new(cuda));
+        let events = match events {
+            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g)] => [a, b, c, d, e, f, g],
+            _ => anyhow::bail!("couldn't create GPU timing events"),
+        };
+        let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
+        Ok(Self {
+            cuda,
+            sdk,
+            kernels,
+            stream,
+            events,
+            uploads: Vec::new(),
+            rgba: None,
+            chain: None,
+            chain_error: None,
+            frame: 0,
+        })
+    }
+}
+
+/// The size VSR makes frames, if it upscales at all: the shown size (or a multiple of the
+/// video's), when that's bigger than the video (VSR can't shrink).
+fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
+    let (w, h) = match e.output {
+        OutputSize::Fit => target,
+        OutputSize::Scale(s) => ((source.0 as f32 * s).round() as u32, (source.1 as f32 * s).round() as u32),
+    };
+    // Even sizes, as the SDK prefers; at most 4K-ish times two, to bound memory.
+    let (w, h) = ((w / 2 * 2).min(8192), (h / 2 * 2).min(8192));
+    (w > source.0 && h > source.1).then_some((w, h))
+}
+
+impl Gpu {
+    #[allow(clippy::too_many_arguments)]
+    fn process(
+        &mut self,
+        pic: &Picture,
+        mut slot: Slot,
+        enhance: &Enhance,
+        target: (u32, u32),
+        compare: bool,
+        decode_ms: f32,
+        path: DecodePath,
+    ) -> Result<(Slot, FrameInfo)> {
+        if self.state.is_none() && self.failed.is_none() {
+            match GpuState::new() {
+                Ok(s) => self.state = Some(s),
+                Err(e) => self.failed = Some(format!("{e:#}")),
+            }
+        }
+        let Some(g) = &mut self.state else {
+            anyhow::bail!("the GPU can't be used: {}", self.failed.as_deref().unwrap_or("?"));
+        };
+        g.cuda.enter()?;
+        let l = pic.layout;
+        let (w, h) = (l.width, l.height);
+        let stream = g.stream.clone();
+        let ev = &g.events;
+        ev[0].record(&stream)?;
+
+        // Upload, for pictures decoded on the CPU.
+        let mut uploaded = false;
+        let (ptrs, pitches): (Vec<u64>, Vec<usize>) = match &pic.planes {
+            Planes::Cuda { ptrs, pitches } => (ptrs.clone(), pitches.clone()),
+            Planes::Host { ptrs, pitches } => {
+                uploaded = true;
+                let sizes = l.plane_sizes();
+                if g.uploads.len() != sizes.len()
+                    || g.uploads.iter().zip(&sizes).any(|((b, p), (rb, rows))| b.len() < p * rows || *p < *rb)
+                {
+                    g.uploads =
+                        sizes.iter().map(|&(rb, rows)| DeviceBuffer::rows(g.cuda, rb, rows)).collect::<Result<_>>()?;
+                }
+                for (i, (&(rb, rows), (buf, pitch))) in sizes.iter().zip(&g.uploads).enumerate() {
+                    let copy = Copy2d {
+                        src: Mem::Host { ptr: ptrs[i].cast(), pitch: pitches[i] },
+                        dst: buf.mem(*pitch),
+                        row_bytes: rb,
+                        rows,
+                    };
+                    // SAFETY: the picture's plane (kept until the stream's synced below) into our buffer.
+                    unsafe { copy.enqueue(&stream)? };
+                }
+                (g.uploads.iter().map(|(b, _)| b.ptr()).collect(), g.uploads.iter().map(|(_, p)| *p).collect())
+            }
+        };
+        ev[1].record(&stream)?;
+
+        // Convert to RGBA.
+        if g.rgba.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
+            g.chain = None;
+            g.rgba = Some(Plane::new(g.cuda, w, h)?);
+        }
+        let rgba = g.rgba.as_ref().expect("just made");
+        let yuv = YuvPicture {
+            planes: [ptrs[0], ptrs[1], ptrs.get(2).copied().unwrap_or(0)],
+            pitches: [pitches[0], pitches[1], pitches.get(2).copied().unwrap_or(0)],
+            width: w,
+            height: h,
+            bytes: l.bytes,
+            bits: l.bits,
+            msb_aligned: l.msb_aligned,
+            chroma_shift: l.chroma_shift,
+            interleaved: l.interleaved,
+            matrix: l.matrix,
+            full_range: l.full_range,
+            chroma_location: l.chroma_location,
+        };
+        g.frame = g.frame.wrapping_add(1);
+        // SAFETY: the picture's planes stay valid until the sync below; `rgba` is ours, w x h.
+        unsafe { g.kernels.yuv_to_rgba8(&stream, &yuv, rgba.buf.ptr(), rgba.pitch, g.frame)? };
+        ev[2].record(&stream)?;
+
+        // The enhancement chain, rebuilt when sizes or the kind of pass change.
+        let mut chain_desc = String::from("off");
+        let mut ran_restore = false;
+        let mut ran_upscale = false;
+        // The SDK does some of its work on streams of its own, which events on ours don't
+        // see (it shows up in whatever's next), so each pass is timed from an idle stream to
+        // its end. The GPU has nothing else of ours to do meanwhile, so it costs little.
+        let (mut restore_cpu, mut upscale_cpu) = (0.0f32, 0.0f32);
+        if enhance.enabled {
+            match &g.sdk {
+                Err(e) => {
+                    chain_desc = "unavailable".into();
+                    g.chain_error = Some(e.clone());
+                }
+                Ok(sdk) => {
+                    let sdk = *sdk;
+                    let key = ChainKey {
+                        source: (w, h),
+                        restore: enhance.restore.mode().is_some(),
+                        upscale: upscale_size(enhance, (w, h), target),
+                    };
+                    if g.chain.as_ref().is_none_or(|c| c.key != key) {
+                        g.chain = None;
+                        match build_chain(sdk, &stream, rgba, key, enhance) {
+                            Ok(c) => {
+                                g.chain = Some(c);
+                                g.chain_error = None;
+                            }
+                            Err(e) => {
+                                log::warn!("enhancement: {e:#}");
+                                g.chain_error = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                    if let Some(c) = &mut g.chain {
+                        let mut parts = Vec::new();
+                        if let (Some((sr, _)), Some(mode)) = (&mut c.restore, enhance.restore.mode()) {
+                            sr.set_mode(mode)?;
+                            sr.set_strength(enhance.restore.strength)?;
+                            stream.sync()?;
+                            let t = Instant::now();
+                            sr.run()?;
+                            stream.sync()?;
+                            restore_cpu = t.elapsed().as_secs_f32() * 1000.0;
+                            ran_restore = true;
+                            parts.push(mode_label(mode));
+                        }
+                        ev[3].record(&stream)?;
+                        if let Some((sr, _)) = &mut c.upscale {
+                            let mode = enhance.upscale.mode();
+                            sr.set_mode(mode)?;
+                            sr.set_strength(enhance.upscale.strength)?;
+                            stream.sync()?;
+                            let t = Instant::now();
+                            sr.run()?;
+                            stream.sync()?;
+                            upscale_cpu = t.elapsed().as_secs_f32() * 1000.0;
+                            ran_upscale = true;
+                            parts.push(mode_label(mode));
+                        } else if key.upscale.is_none() {
+                            parts.push("no upscaling (shown no bigger than the video)".into());
+                        }
+                        chain_desc = parts.join(" → ");
+                    }
+                }
+            }
+        }
+        if !ran_restore {
+            ev[3].record(&stream)?;
+        }
+        ev[4].record(&stream)?;
+
+        // What's shown: the chain's last output, or the converted picture.
+        let last: &Plane = match &g.chain {
+            Some(Chain { upscale: Some((_, p)), .. }) if ran_upscale => p,
+            Some(Chain { restore: Some((_, p)), .. }) if ran_restore => p,
+            _ => rgba,
+        };
+        let shown_is_source = std::ptr::eq(last, rgba);
+        slot.enhanced = Some(read_back(g.cuda, &stream, last, slot.enhanced.take())?);
+        slot.source = if compare && !shown_is_source {
+            Some(read_back(g.cuda, &stream, rgba, slot.source.take())?)
+        } else {
+            None
+        };
+        ev[5].record(&stream)?;
+        stream.sync()?;
+
+        let ms = |a: usize, b: usize| ev[b].since(&ev[a]).unwrap_or(0.0);
+        let stages = Stages {
+            decode: decode_ms,
+            upload: uploaded.then(|| ms(0, 1)),
+            convert: ms(1, 2),
+            restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
+            upscale: ran_upscale.then(|| ms(3, 4).max(upscale_cpu)),
+            readback: ms(4, 5),
+        };
+        let format = format!(
+            "{} {} {}",
+            l.describe(),
+            l.matrix.name(),
+            if l.full_range { "full range" } else { "limited range" }
+        );
+        let info = FrameInfo {
+            stages,
+            source_size: (w, h),
+            output_size: (last.width, last.height),
+            path,
+            format,
+            chain: chain_desc,
+            vsr_error: g.chain_error.clone(),
+        };
+        Ok((slot, info))
+    }
+}
+
+fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: ChainKey, e: &Enhance) -> Result<Chain> {
+    let cuda = sdk.cuda;
+    let (w, h) = key.source;
+    let restore = match e.restore.mode() {
+        Some(mode) => {
+            let out = Plane::new(cuda, w, h)?;
+            let sr = SuperRes::new(sdk, rgba.view(sdk)?, out.view(sdk)?, mode, e.restore.strength, stream.clone())
+                .with_context(|| format!("starting {}", mode_label(mode)))?;
+            Some((sr, out))
+        }
+        None => None,
+    };
+    let upscale = match key.upscale {
+        Some((ow, oh)) => {
+            let input = restore.as_ref().map_or(rgba, |(_, p)| p);
+            let out = Plane::new(cuda, ow, oh)?;
+            let mode = e.upscale.mode();
+            let sr = SuperRes::new(sdk, input.view(sdk)?, out.view(sdk)?, mode, e.upscale.strength, stream.clone())
+                .with_context(|| format!("starting {} at {ow}x{oh}", mode_label(mode)))?;
+            Some((sr, out))
+        }
+        None => None,
+    };
+    Ok(Chain { key, restore, upscale })
+}
+
+pub fn mode_label(m: Mode) -> String {
+    let level = |l: sharpsight_vfx::Level| format!("{l:?}");
+    match m {
+        Mode::Bicubic => "Bicubic".into(),
+        Mode::Standard(l) => format!("VSR Standard {}", level(l)),
+        Mode::HighBitrate(l) => format!("VSR High bitrate {}", level(l)),
+        Mode::Streaming(l) => format!("VSR Streaming {}", level(l)),
+        Mode::Denoise(l) => format!("Denoise {}", level(l)),
+        Mode::Deblur(l) => format!("Deblur {}", level(l)),
+    }
+}
+
+/// Queues a copy of `plane` into page-locked memory (reusing `reuse` if it fits).
+fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Option<Rgba>) -> Result<Rgba> {
+    let pitch = plane.width as usize * 4;
+    let len = pitch * plane.height as usize;
+    let mut out = match reuse {
+        Some(r) if r.pixels.len() >= len => r,
+        _ => Rgba { width: 0, height: 0, pitch, pixels: PinnedBuffer::new(cuda, len)? },
+    };
+    (out.width, out.height, out.pitch) = (plane.width, plane.height, pitch);
+    let copy = Copy2d {
+        src: plane.buf.mem(plane.pitch),
+        dst: out.pixels.mem(pitch),
+        row_bytes: pitch,
+        rows: plane.height as usize,
+    };
+    // SAFETY: our buffers, both big enough; the caller syncs the stream before reading.
+    unsafe { copy.enqueue(stream)? };
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upscales_only_when_bigger() {
+        let e = Enhance::default();
+        assert_eq!(upscale_size(&e, (1280, 720), (2560, 1440)), Some((2560, 1440)));
+        assert_eq!(upscale_size(&e, (1920, 1080), (1280, 720)), None);
+        assert_eq!(upscale_size(&e, (1280, 720), (1281, 721)), None);
+        let e = Enhance { output: OutputSize::Scale(2.0), ..Enhance::default() };
+        assert_eq!(upscale_size(&e, (960, 540), (100, 100)), Some((1920, 1080)));
+    }
+}

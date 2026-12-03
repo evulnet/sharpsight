@@ -35,13 +35,21 @@ unsafe impl Send for Sdk {}
 unsafe impl Sync for Sdk {}
 
 impl Sdk {
-    /// The SDK from [`setup::dir`], loaded the first time. An error says why it can't be
-    /// used (not set up, no NVIDIA GPU, an old driver...).
+    /// The SDK from [`setup::dir`], loaded the first time it can be. An error says why it
+    /// can't be used (not set up, no NVIDIA GPU, an old driver...); asking again tries again
+    /// (after setup, say).
     pub fn get() -> Result<&'static Sdk> {
-        static SDK: OnceLock<Result<Sdk, String>> = OnceLock::new();
-        SDK.get_or_init(|| Self::load(&setup::dir()).map_err(|e| format!("{e:#}")))
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        static SDK: OnceLock<Sdk> = OnceLock::new();
+        static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if let Some(s) = SDK.get() {
+            return Ok(s);
+        }
+        let _one_at_a_time = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = SDK.get() {
+            return Ok(s);
+        }
+        let sdk = Self::load(&setup::dir())?;
+        Ok(SDK.get_or_init(|| sdk))
     }
 
     fn load(dir: &Path) -> Result<Self> {

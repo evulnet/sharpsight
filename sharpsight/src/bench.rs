@@ -105,7 +105,7 @@ impl Feeder {
         Self { sdk, staging: None, on_gpu: None }
     }
 
-    pub fn feed(&mut self, frame: &Frame, dst: &mut Image, stream: sharpsight_cuda::CuStream) -> Result<()> {
+    pub fn feed(&mut self, frame: &Frame, dst: &mut Image, stream: &Stream) -> Result<()> {
         let (w, h) = (frame.width, frame.height);
         if let Some(yuv) = &frame.yuv
             && let Some(cuda) = &yuv.cuda
@@ -193,7 +193,8 @@ fn run_inner(args: Bench) -> Result<()> {
                 log::debug!("got frame 0 (in CUDA memory: {})", frame.yuv.as_ref().is_some_and(|y| y.cuda.is_some()));
             }
             let t = Instant::now();
-            let stream = sr.stream().raw();
+            let stream = sr.stream().clone();
+            let stream = &*stream;
             feeder.feed(&frame, sr.input(), stream).inspect_err(|e| eprintln!("error: {e:#}"))?;
             if first {
                 log::debug!("converted");

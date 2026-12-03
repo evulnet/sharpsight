@@ -1,18 +1,29 @@
 //! Sharpsight: a video player that makes video look better as it plays.
 
+mod app;
 mod bench;
+mod engine;
+mod enginetest;
+mod panel;
+mod player;
+mod render;
+mod settings;
+mod source;
+mod stats;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Show debug messages.
     #[arg(long, global = true)]
     debug: bool,
+    /// A video to play.
+    file: Option<std::path::PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -21,6 +32,9 @@ enum Command {
     Setup,
     /// Time Video Super Resolution on a video's frames.
     Bench(bench::Bench),
+    /// Play a file without a window, printing the performance readouts.
+    #[command(hide = true)]
+    EngineTest(enginetest::EngineTest),
 }
 
 fn main() -> Result<()> {
@@ -32,11 +46,13 @@ fn main() -> Result<()> {
     }))
     .init();
     match cli.command {
-        Command::Setup => {
+        None => app::run(cli.file),
+        Some(Command::Setup) => {
             let dir = sharpsight_vfx::setup::install(&|s| println!("{s}"))?;
             println!("in {}", dir.display());
             Ok(())
         }
-        Command::Bench(b) => bench::run(b),
+        Some(Command::Bench(b)) => bench::run(b),
+        Some(Command::EngineTest(t)) => enginetest::run(t),
     }
 }
