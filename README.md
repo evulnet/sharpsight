@@ -10,6 +10,12 @@ NVIDIA RTX GPUs only.
 Most desktop players treat AI upscaling as a driver switch you turn on and hope for the
 best. Sharpsight is built around it.
 
+- **Better video even when it isn't upscaled.** VSR isn't only for small video on a big
+  screen. Video shown at its own size, such as 4K on a 4K screen or 1080p in a 1080p
+  window, still goes through VSR at native resolution, which cleans up compression
+  artefacts without changing the size. A same-size denoise or deblur pass can go on top.
+  Where VSR only switches on when a picture is being scaled up, a 4K file on a 4K screen
+  gets nothing; here it gets the full treatment.
 - **Upscaling you can steer.** The quality level, strength, a denoise or deblur pass
   before upscaling, and TrueHDR are sliders, not a buried on/off toggle. Presets save
   combinations. A before/after wipe, and a key you hold to see the original, show what
