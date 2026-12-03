@@ -146,6 +146,7 @@ pub struct Ui {
     rect: Rect,
     /// What the engine was last told, to send only changes.
     sent_enhance: Option<Enhance>,
+    sent_deint: Option<crate::settings::Deinterlace>,
     sent_target: (u32, u32),
     sent_compare: bool,
     /// The wipe line, as a fraction across the video.
@@ -286,6 +287,7 @@ impl Ui {
             setup: Arc::new(Mutex::new(None)),
             rect: Rect::default(),
             sent_enhance: None,
+            sent_deint: None,
             sent_target: (0, 0),
             sent_compare: false,
             wipe: 0.5,
@@ -357,6 +359,8 @@ impl Ui {
         // The size it's shown at is sent once it's laid out, on the next redraw.
         let engine = engine::start(source, self.settings.enhance.clone(), None, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
+        engine.send(Command::Deinterlace(self.settings.deinterlace));
+        self.sent_deint = Some(self.settings.deinterlace);
         self.check_screen(true);
         engine.send(Command::Screen(self.screen));
         self.sent_screen = Some(self.screen);
@@ -902,6 +906,11 @@ impl Ui {
         if self.sent_enhance.as_ref() != Some(&self.settings.enhance) {
             m.engine.send(Command::Enhance(self.settings.enhance.clone()));
             self.sent_enhance = Some(self.settings.enhance.clone());
+            changed = true;
+        }
+        if self.sent_deint != Some(self.settings.deinterlace) {
+            m.engine.send(Command::Deinterlace(self.settings.deinterlace));
+            self.sent_deint = Some(self.settings.deinterlace);
             changed = true;
         }
         // A new size is sent once it's settled (a window being dragged bigger goes through

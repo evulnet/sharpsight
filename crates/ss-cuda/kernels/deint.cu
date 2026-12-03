@@ -1,0 +1,262 @@
+// Deinterlacing and the measurements inverse telecine decides by. Each kernel works on one
+// plane of raw samples (8- or 16-bit, whatever the bits inside: the arithmetic's linear), so
+// it serves luma, planar chroma and interleaved chroma (filtering is vertical only) alike.
+//
+// The deinterlacer is motion adaptive in the way of yadif and bwdif: a missing line is the
+// average of the fields either side in time where nothing moves, and an interpolation
+// within the field (with high frequencies taken from the fields either side) where things
+// do, the two blended by how much they differ, so still detail stays sharp and motion
+// doesn't comb. Coefficients are W3F's (as bwdif uses them).
+//
+// Motion compensated, the fields either side are first moved along each block's motion
+// (found by `mc_search`), so moving detail is filled in from them as still detail is,
+// rather than interpolated within the field; where the motion's wrong, the same checks
+// fall back to interpolating.
+
+// One plane of three successive frames (all at the same pitch), and the output.
+struct Field {
+    unsigned long long prev, cur, next, out;
+    int pitch;   // bytes a row
+    int width;   // samples a row
+    int height;  // rows
+    int bytes;   // 1 or 2 a sample
+    int parity;  // the rows kept from `cur`: 0 the top field's (even rows), 1 the bottom's
+    int first;   // this output is `cur`'s earlier field in time
+    int maxv;    // 255 or 65535
+    int pad_;
+    // Motion compensation: a block's motion a field, (dx, dy, cost, 0) ints for each 16x16
+    // block in rows `vstride` blocks long, dx in half samples, dy in rows, even (0: none).
+    unsigned long long vectors;
+    int vstride;
+    int pad2_;
+};
+
+__device__ __forceinline__ int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+__device__ __forceinline__ float at(unsigned long long base, int pitch, int bytes, int x, int y);
+
+// A row's sample at `x2` half samples, half way between by H.264's six taps.
+__device__ __forceinline__ float half_at(unsigned long long base, int pitch, int bytes, int w, int x2, int y) {
+    int x = x2 >> 1;
+    if (!(x2 & 1)) return at(base, pitch, bytes, clampi(x, 0, w - 1), y);
+    float s = 20.0f * (at(base, pitch, bytes, clampi(x, 0, w - 1), y) + at(base, pitch, bytes, clampi(x + 1, 0, w - 1), y)) -
+              5.0f * (at(base, pitch, bytes, clampi(x - 1, 0, w - 1), y) + at(base, pitch, bytes, clampi(x + 2, 0, w - 1), y)) +
+              (at(base, pitch, bytes, clampi(x - 2, 0, w - 1), y) + at(base, pitch, bytes, clampi(x + 3, 0, w - 1), y));
+    return s * (1.0f / 32.0f);
+}
+
+__device__ __forceinline__ float at(unsigned long long base, int pitch, int bytes, int x, int y) {
+    const unsigned char* row = (const unsigned char*)base + (long long)y * pitch;
+    return bytes == 1 ? (float)row[x] : (float)((const unsigned short*)row)[x];
+}
+
+// The nearest row to `y` of `y`'s parity inside the picture.
+__device__ __forceinline__ int keep_in(int y, int h) {
+    while (y < 0) y += 2;
+    while (y >= h) y -= 2;
+    return y;
+}
+
+extern "C" __global__ void bwdif(Field f) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= f.width || y >= f.height) return;
+    unsigned char* orow = (unsigned char*)f.out + (long long)y * f.pitch;
+    float v;
+    if ((y & 1) == f.parity) {
+        v = at(f.cur, f.pitch, f.bytes, x, y);
+    } else {
+        int h = f.height, p = f.pitch, b = f.bytes, w = f.width;
+        // This block's motion a field (none without vectors).
+        int dx = 0, dy = 0;
+        if (f.vectors) {
+            const int* v = (const int*)f.vectors + 4 * ((y >> 4) * f.vstride + (x >> 4));
+            dx = v[0];
+            dy = v[1];
+        }
+        // Columns in the fields either side (one field away, in half samples) and in the
+        // frames either side (two: whole samples), moved along the motion.
+        int x1p = 2 * x - dx, x1n = 2 * x + dx;
+        int x2p = clampi(x - dx, 0, w - 1), x2n = clampi(x + dx, 0, w - 1);
+        // The fields either side in time of this output, at the missing rows.
+        unsigned long long prev2 = f.first ? f.prev : f.cur;
+        unsigned long long next2 = f.first ? f.cur : f.next;
+        int ym1 = keep_in(y - 1, h), yp1 = keep_in(y + 1, h);
+        int ym3 = keep_in(y - 3, h), yp3 = keep_in(y + 3, h);
+        // Rows of the fields either side (missing here), and of the frames either side (kept
+        // here), moved along the motion.
+        int y1p = keep_in(y - dy, h), y1n = keep_in(y + dy, h);
+        int y1pm2 = keep_in(y - dy - 2, h), y1pp2 = keep_in(y - dy + 2, h);
+        int y1nm2 = keep_in(y + dy - 2, h), y1np2 = keep_in(y + dy + 2, h);
+        int y1pm4 = keep_in(y - dy - 4, h), y1pp4 = keep_in(y - dy + 4, h);
+        int y1nm4 = keep_in(y + dy - 4, h), y1np4 = keep_in(y + dy + 4, h);
+        int y2pm1 = keep_in(y - 2 * dy - 1, h), y2pp1 = keep_in(y - 2 * dy + 1, h);
+        int y2nm1 = keep_in(y + 2 * dy - 1, h), y2np1 = keep_in(y + 2 * dy + 1, h);
+        float c = at(f.cur, p, b, x, ym1), e = at(f.cur, p, b, x, yp1);
+        float p0 = half_at(prev2, p, b, w, x1p, y1p), n0 = half_at(next2, p, b, w, x1n, y1n);
+        float d = (p0 + n0) * 0.5f;
+        float td0 = fabsf(p0 - n0);
+        float td1 = (fabsf(at(f.prev, p, b, x2p, y2pm1) - c) + fabsf(at(f.prev, p, b, x2p, y2pp1) - e)) * 0.5f;
+        float td2 = (fabsf(at(f.next, p, b, x2n, y2nm1) - c) + fabsf(at(f.next, p, b, x2n, y2np1) - e)) * 0.5f;
+        float diff = fmaxf(td0 * 0.5f, fmaxf(td1, td2));
+        if (diff == 0.0f) {
+            v = d;
+        } else {
+            float pm2 = half_at(prev2, p, b, w, x1p, y1pm2), nm2 = half_at(next2, p, b, w, x1n, y1nm2);
+            float pp2 = half_at(prev2, p, b, w, x1p, y1pp2), np2 = half_at(next2, p, b, w, x1n, y1np2);
+            float bb = (pm2 + nm2) * 0.5f, ff = (pp2 + np2) * 0.5f;
+            float mx = fmaxf(fmaxf(d - e, d - c), fminf(bb - c, ff - e));
+            float mn = fminf(fminf(d - e, d - c), fmaxf(bb - c, ff - e));
+            diff = fmaxf(fmaxf(diff, mn), -mx);
+            float cm3 = at(f.cur, p, b, x, ym3), cp3 = at(f.cur, p, b, x, yp3);
+            float interp;
+            if (fabsf(c - e) > td0) {
+                float hf = 5570.0f * (p0 + n0) - 3801.0f * (pm2 + nm2 + pp2 + np2) +
+                           1016.0f * (half_at(prev2, p, b, w, x1p, y1pm4) + half_at(next2, p, b, w, x1n, y1nm4) +
+                                      half_at(prev2, p, b, w, x1p, y1pp4) + half_at(next2, p, b, w, x1n, y1np4));
+                interp = (hf * 0.25f + 4309.0f * (c + e) - 213.0f * (cm3 + cp3)) * (1.0f / 8192.0f);
+            } else {
+                interp = (5077.0f * (c + e) - 981.0f * (cm3 + cp3)) * (1.0f / 8192.0f);
+            }
+            v = fminf(fmaxf(interp, d - diff), d + diff);
+        }
+    }
+    v = fminf(fmaxf(v + 0.5f, 0.0f), (float)f.maxv);
+    if (f.bytes == 1) orow[x] = (unsigned char)v;
+    else ((unsigned short*)orow)[x] = (unsigned short)v;
+}
+
+// A plane woven from two frames' fields: even rows from `top`, odd from `bottom` (both at
+// the same pitch).
+struct Weave {
+    unsigned long long top, bottom;
+    int pitch, width, height, bytes;
+    int thresh;  // the comb threshold, in the samples' units
+    int pad_;
+};
+
+__device__ __forceinline__ float woven(const Weave& w, int x, int y) {
+    return at((y & 1) ? w.bottom : w.top, w.pitch, w.bytes, x, y);
+}
+
+// How combed the frame woven from `top` and `bottom` is (luma). A sample's combed when it
+// differs from the rows above and below by more than `thresh` the same way, and the five
+// rows around it swing at the field rate rather than being an edge. Counted in 16x16 blocks
+// (one CUDA block each): out[0] gets the most combed block's count (0 to 256), out[1] the
+// total. `out` is two 32-bit words, zeroed first.
+extern "C" __global__ void comb(Weave w, unsigned long long out) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    int combed = 0;
+    if (x < w.width && y >= 2 && y < w.height - 2) {
+        float a = woven(w, x, y - 2), b = woven(w, x, y - 1), c = woven(w, x, y);
+        float d = woven(w, x, y + 1), e = woven(w, x, y + 2);
+        float t = (float)w.thresh;
+        float d1 = c - b, d2 = c - d;
+        combed = ((d1 > t && d2 > t) || (d1 < -t && d2 < -t)) && fabsf(a + 4.0f * c + e - 3.0f * (b + d)) > 6.0f * t;
+    }
+    int n = __syncthreads_count(combed);
+    if (threadIdx.x == 0 && threadIdx.y == 0 && n > 0) {
+        unsigned* o = (unsigned*)out;
+        atomicMax(o, (unsigned)n);
+        atomicAdd(o + 1, (unsigned)n);
+    }
+}
+
+// How different two frames are (luma, `top` against `bottom` here): the sum of absolute
+// differences in 16x16 blocks, in 8-bit units. out[0] (32 bits) gets the largest block's,
+// out[1] (64 bits, at byte 8) the total. Zeroed first.
+extern "C" __global__ void frame_diff(Weave w, unsigned long long out) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    float s = 0.0f;
+    if (x < w.width && y < w.height) {
+        s = fabsf(at(w.top, w.pitch, w.bytes, x, y) - at(w.bottom, w.pitch, w.bytes, x, y));
+        if (w.bytes == 2) s *= (1.0f / 256.0f);
+    }
+    unsigned v = (unsigned)(s + 0.5f);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    __shared__ unsigned warps[8];
+    int t = threadIdx.y * blockDim.x + threadIdx.x;
+    if ((t & 31) == 0) warps[t >> 5] = v;
+    __syncthreads();
+    if (t == 0) {
+        unsigned sum = 0;
+        for (int i = 0; i < 8; i++) sum += warps[i];
+        if (sum > 0) {
+            atomicMax((unsigned*)out, sum);
+            atomicAdd((unsigned long long*)out + 1, (unsigned long long)sum);
+        }
+    }
+}
+
+// Each 16x16 block's motion a field, for `bwdif` (one CUDA block a block, of 256 threads,
+// two candidates each: -16 to 15.5 columns in halves, by -8 to 6 rows, even, so the fields
+// either side keep their rows). A candidate's cost is how unlike the fields either side of the output are, moved
+// along it (backwards one, forwards the other), over the block's missing rows, plus a
+// little for its length, so flat areas stay still.
+extern "C" __global__ void mc_search(Field f) {
+    __shared__ int cost[256];
+    __shared__ int which[256];
+    // The block's search window in both fields: the missing rows by+miss-8 to by+miss+22
+    // (16 of them), and columns bx-16 to bx+32 (49), clamped at the picture's edges.
+    __shared__ float wa[16][50];
+    __shared__ float wb[16][50];
+    int t = threadIdx.y * blockDim.x + threadIdx.x;
+    int bx = blockIdx.x * 16, by = blockIdx.y * 16;
+    unsigned long long a = f.first ? f.prev : f.cur;
+    unsigned long long b = f.first ? f.cur : f.next;
+    int miss = f.parity ^ 1;
+    int w = f.width, h = f.height, p = f.pitch, bytes = f.bytes;
+    int y0 = by + miss - 8, x0 = bx - 16;
+    for (int i = t; i < 16 * 49; i += 256) {
+        int r = i / 49, col = i % 49;
+        int yy = keep_in(y0 + 2 * r, h), xx = clampi(x0 + col, 0, w - 1);
+        wa[r][col] = at(a, p, bytes, xx, yy);
+        wb[r][col] = at(b, p, bytes, xx, yy);
+    }
+    __syncthreads();
+    int best_cost = 0x7fffffff, best = 0;
+    for (int k = 0; k < 2; k++) {
+        int c = t * 2 + k;
+        int dx = (c & 63) - 32, dy = 2 * ((c >> 6) - 4);
+        float sad = 0.0f;
+        int rows = min(8, (h - (by + miss) + 1) >> 1), cols = min(16, w - bx);
+        for (int j = 0; j < rows; j++) {
+            // Row by+miss+2j moved by -dy and +dy, in window rows.
+            int ra = j + 4 - dy / 2, rb = j + 4 + dy / 2;
+            for (int i = 0; i < cols; i++) {
+                // Half samples 2x-dx and 2x+dx, in window columns (x - x0 = i + 16).
+                int ha = 2 * (i + 16) - dx, hb = 2 * (i + 16) + dx;
+                float va = (ha & 1) ? 0.5f * (wa[ra][ha >> 1] + wa[ra][(ha >> 1) + 1]) : wa[ra][ha >> 1];
+                float vb = (hb & 1) ? 0.5f * (wb[rb][hb >> 1] + wb[rb][(hb >> 1) + 1]) : wb[rb][hb >> 1];
+                sad += fabsf(va - vb);
+            }
+        }
+        if (bytes == 2) sad *= (1.0f / 256.0f);
+        // A little for length (in whole samples and rows), so flat areas stay still.
+        int cost_k = (int)sad + (abs(dx) * 3 + abs(dy) * 6);
+        if (cost_k < best_cost) {
+            best_cost = cost_k;
+            best = c;
+        }
+    }
+    cost[t] = best_cost;
+    which[t] = best;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            int o = t + s;
+            if (cost[o] < cost[t] || (cost[o] == cost[t] && which[o] < which[t])) {
+                cost[t] = cost[o];
+                which[t] = which[o];
+            }
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        int best = which[0];
+        int* v = (int*)f.vectors + 4 * (blockIdx.y * f.vstride + blockIdx.x);
+        v[0] = (best & 63) - 32;
+        v[1] = 2 * ((best >> 6) - 4);
+        v[2] = cost[0];
+        v[3] = 0;
+    }
+}

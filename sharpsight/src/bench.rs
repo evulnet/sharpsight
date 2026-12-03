@@ -195,7 +195,7 @@ fn next_picture(source: &mut FfmpegSource) -> Result<Option<Picture>> {
 fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream) -> Result<bool> {
     let (ptrs, pitches, _) = conv.upload(pic, stream)?;
     let fresh = conv.convert(
-        pic,
+        &pic.layout,
         &ptrs,
         &pitches,
         stream,

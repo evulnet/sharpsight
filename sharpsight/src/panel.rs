@@ -312,10 +312,70 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         ui.separator();
         hdr(ui, v, s);
         ui.separator();
+        deinterlace(ui, v, s);
+        ui.separator();
         subtitles(ui, v, s, actions);
         ui.separator();
         languages(ui, s, st);
     });
+}
+
+/// Deinterlacing and inverse telecine.
+fn deinterlace(ui: &mut Ui, v: &View, s: &mut Settings) {
+    use crate::settings::{DeintMode, Deinterlace};
+    ui.heading("Interlaced video");
+    let d = &mut s.deinterlace;
+    match v.frame.and_then(|f| f.fields.as_deref()) {
+        Some(n) => {
+            badge(ui, GREEN, "Fields handled on the GPU");
+            ui.label(n);
+        }
+        None if d.mode == DeintMode::Off => {
+            ui.label(RichText::new("Off: pictures are shown as they are, combing and all.").color(AMBER));
+        }
+        None => {
+            ui.label(RichText::new("This video's progressive: nothing to do.").weak());
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label("Deinterlace");
+        ui.radio_value(&mut d.mode, DeintMode::Auto, "Auto").on_hover_text(
+            "Pictures flagged interlaced (or combed, though flagged progressive) are looked at section by \
+             section, and each handled as what it is: film, video, or progressive.",
+        );
+        ui.radio_value(&mut d.mode, DeintMode::Always, "Always").on_hover_text(
+            "Every picture deinterlaced as video, whatever the flags say (top field first unless flagged).",
+        );
+        ui.radio_value(&mut d.mode, DeintMode::Off, "Off");
+    });
+    ui.add_enabled_ui(d.mode != DeintMode::Off, |ui| {
+        ui.checkbox(&mut d.film, "Find film and undo 3:2 pulldown").on_hover_text(
+            "Film on NTSC DVDs and broadcasts is spread over fields in a 3:2 pattern. Found, the fields \
+             are matched back into the film's own frames, and the repeated ones dropped: 23.976 fps, \
+             as shot, at full detail, with nothing made up. Off, it's deinterlaced like video.",
+        );
+        ui.checkbox(&mut d.field_rate, "Video at the field rate (50 / 59.94 fps)").on_hover_text(
+            "Video shot interlaced has a moment in each field. Each is made a frame (motion adaptive: \
+             still detail kept from both fields, moving parts filled in from the one), so motion's as \
+             smooth as it was on a TV. Off: half as many frames, each from its first field.",
+        );
+        ui.checkbox(&mut d.motion, "Follow motion when filling in (motion compensated)").on_hover_text(
+            "Before filling in a field's missing rows, each 16x16 block is followed (to half a sample) \
+             into the fields either side, so pans and moving detail are filled in from where they \
+             really were rather than blurred. A little more GPU time. Off: plain motion adaptive.",
+        );
+        ui.add_enabled(
+            d.mode == DeintMode::Auto,
+            egui::Checkbox::new(&mut d.detect_combing, "Look for combing in progressive video"),
+        )
+        .on_hover_text(
+            "Some files are flagged progressive but carry interlaced or telecined pictures. This \
+                 watches for combing, and handles them as fields when it's found.",
+        );
+    });
+    if *d != Deinterlace::default() && ui.small_button("Default settings").clicked() {
+        *d = Deinterlace::default();
+    }
 }
 
 /// How HDR video's shown: on the display as HDR, or tone mapped, and how.
@@ -639,6 +699,14 @@ fn decoding(ui: &mut Ui, v: &View) {
             );
             value(ui, &f.precision);
             ui.end_row();
+            if let Some(n) = &f.fields {
+                ui.label("Fields").on_hover_text(
+                    "Interlaced video, as found section by section: film (3:2 pulldown) has its frames put \
+                     back together, video shot interlaced has each field made a frame.",
+                );
+                value(ui, &**n);
+                ui.end_row();
+            }
             ui.label("Shown at");
             value(ui, format!("{} × {}", f.output_size.0, f.output_size.1));
             ui.end_row();
@@ -661,7 +729,8 @@ fn value(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
 fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
     ui.heading("Performance");
     let sm = v.summary;
-    let fps = v.video.map_or(0.0, |i| i.fps) as f32;
+    // Made from fields, the rate's what that makes (59.94 from 29.97i, 23.976 from film).
+    let fps = v.frame.and_then(|f| f.rate).or(v.video.map(|i| i.fps)).unwrap_or(0.0) as f32;
     if v.playing {
         let colour = if fps <= 0.0 || sm.fps >= fps * 0.97 { GREEN } else { AMBER };
         ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, fps)).color(colour).size(16.0))
@@ -675,9 +744,10 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
         ui.label(RichText::new("mean ms").strong());
         ui.label(RichText::new("95% ms").strong());
         ui.end_row();
-        let rows: [(&str, Option<Timing>, &str); 8] = [
+        let rows: [(&str, Option<Timing>, &str); 9] = [
             ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
             ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
+            ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
             ("Convert", sm.convert, "YUV to RGB on the GPU"),
             ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
             ("Upscale", sm.upscale, "VSR upscaling"),
@@ -686,7 +756,7 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
             ("Display", sm.display, "Drawing the window (CPU time)"),
         ];
         for (name, t, hint) in rows {
-            if t.is_none() && matches!(name, "Upload" | "Restore" | "RTX HDR") {
+            if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR") {
                 continue;
             }
             let (a, b) = ms(t);

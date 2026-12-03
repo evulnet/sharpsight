@@ -131,6 +131,35 @@ and film-sourced DVDs still often come out combed or juddery.
 - **Combing detection** on frames flagged progressive catches badly authored files.
 - **Order:** deinterlace, then restore, then VSR, which clean progressive frames help
   most. The readout says what's happening: "1080i, 3:2 film cadence locked → 23.976p".
+- **Done:** our own CUDA deinterlacer (sharpsight/src/deint.rs, kernels/deint.cu), on
+  decoded frames from NVDEC or the CPU decoder alike. Each picture's fields are measured
+  on the GPU (combing woven as it is and against the neighbours' other fields, and
+  repeat fields by difference) and classed; a short window of classes picks the mode, with
+  hysteresis so a still or a cut doesn't flip it:
+  - **film** (3:2): fields matched back into frames, the repeat in each five dropped, and
+    the four retimed evenly: 23.976p, nothing interpolated;
+  - **video**: each field a frame (50 / 59.94p, or the frame rate if asked), bwdif-style
+    motion adaptive, and by default **motion compensated**: each 16x16 block's motion is
+    searched (to half a sample) into the fields either side, and the missing rows filled
+    in from where the detail was, with bwdif's checks falling back where the motion's wrong;
+  - **progressive inside** (PsF, 2:2): woven as it is.
+  Pictures flagged progressive are watched for combing (Auto mode). The panel's
+  "Interlaced video" section has the mode (Auto / Always / Off), film, field rate,
+  combing detection and motion compensation, with what's being done in words; the
+  performance table has its time ("Fields": about 1 ms a 1080i picture, 2.5 with motion
+  compensation, on the test machine).
+  - Scored (luma PSNR, dB) against the progressive source, on generated clips (a
+    mandelbrot zoom beside colour bars, and a half-sample pan over a mandelbrot), against
+    FFmpeg's deinterlacers:
+
+    | Clip | Ours (MC) | bwdif | yadif | w3fdif | estdif | bob | blend | weave |
+    |---|---|---|---|---|---|---|---|---|
+    | Zoom | 32.14 | 31.72 | 32.02 | 31.46 | 31.22 | 31.18 | 30.54 | 29.58 |
+    | Pan | 39.17 | 38.75 | 38.55 | 38.72 | 38.25 | 37.64 | 36.93 | 35.52 |
+
+    Bob and blend are what MPC-HC has built in. Without motion compensation ours equals
+    bwdif. NVDEC's own deinterlacer isn't used: it doesn't see the cadence, and
+    the CPU decoder's frames need doing too.
 
 ## 9. Playback controls
 

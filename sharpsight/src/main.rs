@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod bench;
+mod deint;
 mod demux;
 mod engine;
 mod enginetest;

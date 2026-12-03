@@ -6,6 +6,7 @@
 //! (through its CUDA runtime) and FFmpeg's decoder are given too, so a frame's memory can
 //! be passed between them without copying.
 
+pub mod deint;
 mod ffi;
 pub mod kernels;
 mod memory;

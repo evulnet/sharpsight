@@ -245,6 +245,43 @@ pub struct Settings {
     /// What was last picked by hand in each folder (a series, usually), by folder path.
     pub folders: HashMap<String, FolderChoice>,
     pub hdr_output: HdrOutput,
+    pub deinterlace: Deinterlace,
+}
+
+/// When pictures are treated as fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DeintMode {
+    /// Interlaced pictures (as flagged, or combed though flagged progressive), each section
+    /// handled as what it turns out to be: film, video or progressive.
+    #[default]
+    Auto,
+    /// Pictures as they are.
+    Off,
+    /// Every picture as interlaced video, top field first unless flagged otherwise.
+    Always,
+}
+
+/// Deinterlacing and inverse telecine.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Deinterlace {
+    pub mode: DeintMode,
+    /// Find film (3:2 pulldown) and put its frames back together, rather than deinterlacing.
+    pub film: bool,
+    /// Interlaced video at the field rate (each field a frame: 50 or 59.94 a second), rather
+    /// than the frame rate.
+    pub field_rate: bool,
+    /// Look for combing in pictures flagged progressive (files authored wrong).
+    pub detect_combing: bool,
+    /// Fill in moving parts from the fields either side, moved along their motion, rather
+    /// than from within the field.
+    pub motion: bool,
+}
+
+impl Default for Deinterlace {
+    fn default() -> Self {
+        Self { mode: DeintMode::Auto, film: true, field_rate: true, detect_combing: true, motion: true }
+    }
 }
 
 /// How HDR video is shown.
@@ -328,6 +365,7 @@ impl Default for Settings {
             subtitle_mode: SubMode::default(),
             folders: HashMap::new(),
             hdr_output: HdrOutput::default(),
+            deinterlace: Deinterlace::default(),
         }
     }
 }

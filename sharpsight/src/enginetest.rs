@@ -37,6 +37,18 @@ pub struct EngineTest {
     /// Save the last enhanced frame as a PNG.
     #[arg(long)]
     png: Option<PathBuf>,
+    /// Deinterlacing: auto, off or always.
+    #[arg(long, default_value = "auto")]
+    deint: String,
+    /// Don't look for film (deinterlace it as video).
+    #[arg(long)]
+    no_film: bool,
+    /// Interlaced video at the frame rate, not the field rate.
+    #[arg(long)]
+    frame_rate: bool,
+    /// Deinterlace without motion compensation.
+    #[arg(long)]
+    no_mc: bool,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
@@ -54,6 +66,18 @@ pub fn run(a: EngineTest) -> Result<()> {
     }
     let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), || {});
     engine.send(Command::Compare(a.compare));
+    let mode = match a.deint.as_str() {
+        "off" => crate::settings::DeintMode::Off,
+        "always" => crate::settings::DeintMode::Always,
+        _ => crate::settings::DeintMode::Auto,
+    };
+    engine.send(Command::Deinterlace(crate::settings::Deinterlace {
+        mode,
+        film: !a.no_film,
+        field_rate: !a.frame_rate,
+        motion: !a.no_mc,
+        ..Default::default()
+    }));
     engine.send(Command::Play(true));
     let mut player = Player::new(info.fps);
     player.playing = true;
@@ -66,11 +90,26 @@ pub fn run(a: EngineTest) -> Result<()> {
     let mut seeked = false;
     let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
     let mut last_info = None;
+    // Frames made, and the gaps between them (ms, rounded), for checking cadence.
+    let (mut made, mut last_pts, mut gaps) = (0u32, None::<f64>, std::collections::BTreeMap::<i64, u32>::new());
+    let mut notes = Vec::<String>::new();
     while start.elapsed().as_secs_f64() < a.play_for {
         while let Ok(ev) = engine.events.try_recv() {
             match ev {
                 EngineEvent::Frame(out) => {
                     stats.processed(out.info.stages);
+                    made += 1;
+                    if let Some(p) = last_pts.replace(out.pts)
+                        && !out.refresh
+                    {
+                        *gaps.entry(((out.pts - p) * 1000.0).round() as i64).or_default() += 1;
+                    }
+                    if let Some(n) = &out.info.fields
+                        && notes.last().is_none_or(|l| **l != **n)
+                    {
+                        println!("fields at {:.3}: {n}", out.pts);
+                        notes.push(n.to_string());
+                    }
                     last_info = Some(out.info.clone());
                     if out.refresh
                         && let Some(p) = paused_at
@@ -164,13 +203,22 @@ pub fn run(a: EngineTest) -> Result<()> {
             );
             if let Some(i) = &last_info {
                 println!(
-                    "  {:?} | {} | {} | out {}x{} | vsr error {:?}",
-                    i.path, i.format, i.chain, i.output_size.0, i.output_size.1, i.vsr_error
+                    "  {:?} | {} | {} | out {}x{} | vsr error {:?} | fields {} ms {}, {} fps",
+                    i.path,
+                    i.format,
+                    i.chain,
+                    i.output_size.0,
+                    i.output_size.1,
+                    i.vsr_error,
+                    i.fields.as_deref().unwrap_or("-"),
+                    f(s.deint),
+                    i.rate.map_or("-".into(), |r| format!("{r:.3}"))
                 );
             }
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    println!("frames made {made}; gaps (ms: count) {gaps:?}");
     if a.pause_test {
         println!("refreshes while paused: {refreshes}");
         anyhow::ensure!(refreshes >= 1, "the paused frame wasn't redone");

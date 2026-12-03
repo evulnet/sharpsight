@@ -12,8 +12,9 @@ use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target,
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
 use sharpsight_vfx::{Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
 
-use crate::settings::{Enhance, OutputSize};
-use crate::source::{DecodePath, Next, Picture, Planes, Source};
+use crate::deint::{Fields, Frame, Src};
+use crate::settings::{DeintMode, Deinterlace, Enhance, OutputSize};
+use crate::source::{DecodePath, Layout, Next, Picture, Planes, Source};
 
 pub enum Command {
     Enhance(Enhance),
@@ -37,6 +38,7 @@ pub enum Command {
     RetrySdk,
     /// What the display shows and how HDR's to be shown on it.
     Screen(Screen),
+    Deinterlace(Deinterlace),
 }
 
 /// The display, and how HDR is shown on it.
@@ -172,6 +174,8 @@ pub struct Slot {
 pub struct Stages {
     /// CPU time waiting for the decoder.
     pub decode: f32,
+    /// Deinterlacing or inverse telecine (GPU work, timed with its waits).
+    pub deint: Option<f32>,
     pub upload: Option<f32>,
     pub convert: f32,
     pub restore: Option<f32>,
@@ -184,6 +188,7 @@ pub struct Stages {
 impl Stages {
     pub fn gpu_total(&self) -> f32 {
         self.upload.unwrap_or(0.0)
+            + self.deint.unwrap_or(0.0)
             + self.convert
             + self.restore.unwrap_or(0.0)
             + self.upscale.unwrap_or(0.0)
@@ -201,6 +206,10 @@ pub struct FrameInfo {
     pub path: DecodePath,
     /// "4:2:0 8-bit BT.709 limited".
     pub format: String,
+    /// What was done about fields: "480i, film: 3:2 pulldown taken out, 23.976p".
+    pub fields: Option<Arc<str>>,
+    /// Frames a second made, where that's not the video's (made from fields).
+    pub rate: Option<f64>,
     /// "BT.2020 PQ (peak 1000 nits), shown as BT.709 SDR, tone mapped from 1000 to 203 nits".
     pub colour: String,
     /// How precisely it's carried to the display: "16-bit float", "8-bit, dithered".
@@ -307,8 +316,16 @@ struct Engine {
     spare: Vec<Slot>,
     wake: Box<dyn Fn() + Send>,
     gpu: Gpu,
-    /// The last picture, kept to show again with new settings while paused.
-    last: Option<Picture>,
+    deinterlace: Deinterlace,
+    /// The field stage, once it's wanted.
+    fields: Option<Fields>,
+    /// Frames made from pictures already decoded, waiting their turn.
+    pending: std::collections::VecDeque<(Frame, f32)>,
+    /// The source has ended; what's pending is the last.
+    source_ended: bool,
+    fps: f64,
+    /// The last frame, kept to show again with new settings while paused.
+    last: Option<Frame>,
     /// A frame needs (re)processing: after a seek, or settings changed while paused.
     refresh: bool,
     ended: bool,
@@ -329,6 +346,7 @@ impl Engine {
         free: Receiver<Slot>,
         wake: Box<dyn Fn() + Send>,
     ) -> Self {
+        let fps = source.info().fps;
         Self {
             source,
             enhance,
@@ -343,6 +361,11 @@ impl Engine {
             spare: Vec::new(),
             wake,
             gpu: Gpu::default(),
+            deinterlace: Deinterlace::default(),
+            fields: None,
+            pending: Default::default(),
+            source_ended: false,
+            fps,
             last: None,
             refresh: true,
             ended: false,
@@ -359,9 +382,10 @@ impl Engine {
                 Command::Seek { secs, serial } => format!("seek {secs:.3} serial {serial}"),
                 Command::Play(p) => format!("play {p}"),
                 Command::Refresh { pts, serial } =>
-                    format!("refresh {pts:.3} serial {serial} (holding {:?})", self.last.as_ref().map(|p| p.pts)),
+                    format!("refresh {pts:.3} serial {serial} (holding {:?})", self.last.as_ref().map(|f| f.pts)),
                 Command::RetrySdk => "retry sdk".to_string(),
                 Command::Screen(s) => format!("screen {s:?}"),
+                Command::Deinterlace(d) => format!("deinterlace {d:?}"),
             }
         );
         match c {
@@ -378,6 +402,7 @@ impl Engine {
                 self.serial = serial;
                 self.last = None;
                 self.ended = false;
+                self.forget_fields();
                 self.source.seek(secs).context("seeking")?;
                 self.gpu.meter = PeakMeter::default();
                 // The first frame after it is shown even while paused.
@@ -385,6 +410,7 @@ impl Engine {
             }
             Command::Play(p) => self.playing = p,
             Command::Screen(s) => self.gpu.screen = s,
+            Command::Deinterlace(d) => self.deinterlace = d,
             Command::RetrySdk => {
                 if let Some(g) = &mut self.gpu.state {
                     g.sdk = Sdk::get().map_err(|e| format!("{e:#}"));
@@ -399,12 +425,40 @@ impl Engine {
                     // The held picture is a later one (decoded ahead before pausing).
                     self.last = None;
                     self.ended = false;
+                    self.forget_fields();
                     self.source.seek(pts).context("seeking")?;
                     self.refresh = true;
                 }
             }
         }
         Ok(())
+    }
+
+    /// After a seek: nothing decoded before it's wanted.
+    fn forget_fields(&mut self) {
+        self.pending.clear();
+        self.source_ended = false;
+        if let Some(f) = &mut self.fields {
+            f.reset();
+        }
+    }
+
+    /// The frames to show for a decoded picture: itself, or what the field stage makes.
+    fn ingest(&mut self, pic: Picture) -> Result<Vec<Frame>> {
+        let wanted = self.deinterlace.mode != DeintMode::Off || self.fields.is_some();
+        if wanted && self.fields.is_none() && self.gpu.failed.is_none() {
+            match Cuda::get().and_then(Fields::new) {
+                Ok(f) => self.fields = Some(f),
+                Err(e) => {
+                    log::warn!("deinterlacing unavailable: {e:#}");
+                    self.deinterlace.mode = DeintMode::Off;
+                }
+            }
+        }
+        match &mut self.fields {
+            Some(f) => f.push(pic, &self.deinterlace, self.fps),
+            None => Ok(vec![Frame::picture(pic)]),
+        }
     }
 
     /// Handles waiting commands; with `block`, waits up to that long for one first.
@@ -441,12 +495,26 @@ impl Engine {
             }
             let target = self.target.expect("checked");
             let is_refresh = self.refresh;
-            let (picture, decode_ms) = if redo && !want_new {
+            let (frame, decode_ms) = if redo && !want_new {
                 (self.last.take().expect("checked"), 0.0)
+            } else if let Some(f) = self.pending.pop_front() {
+                f
+            } else if self.source_ended {
+                self.source_ended = false;
+                self.ended = true;
+                self.send(EngineEvent::End { serial: self.serial })?;
+                continue;
             } else {
                 let t = Instant::now();
                 match self.source.next().context("decoding")? {
-                    Next::Picture(p) => (p, t.elapsed().as_secs_f32() * 1000.0),
+                    Next::Picture(p) => {
+                        let decode_ms = t.elapsed().as_secs_f32() * 1000.0;
+                        let frames = self.ingest(p)?;
+                        for (i, f) in frames.into_iter().enumerate() {
+                            self.pending.push_back((f, if i == 0 { decode_ms } else { 0.0 }));
+                        }
+                        continue;
+                    }
                     Next::Wait => {
                         if let Flow::Quit = self.drain(None)? {
                             return Ok(());
@@ -454,26 +522,32 @@ impl Engine {
                         continue;
                     }
                     Next::End => {
-                        self.ended = true;
-                        self.send(EngineEvent::End { serial: self.serial })?;
+                        // What the field stage holds is the last.
+                        if let Some(f) = &mut self.fields {
+                            self.pending.extend(f.flush()?.into_iter().map(|f| (f, 0.0)));
+                        }
+                        self.source_ended = true;
                         continue;
                     }
                 }
             };
             log::trace!(
                 "engine: frame {:.3} refresh {is_refresh} serial {} out {}",
-                picture.pts,
+                frame.pts,
                 self.serial,
                 self.slots_out
             );
             self.refresh = false;
             let slot = self.spare.pop().unwrap_or_default();
             let path = self.source.path();
-            let (slot, info) =
-                self.gpu.process(&picture, slot, &self.enhance, target, self.compare, decode_ms, path)?;
+            let (slot, info) = self.gpu.process(&frame, slot, &self.enhance, target, self.compare, decode_ms, path)?;
+            if let Some(p) = std::env::var_os("SHARPSIGHT_DUMP_LUMA") {
+                crate::deint::dump_luma(&frame, std::path::Path::new(&p))?;
+            }
             self.slots_out += 1;
-            let out = Output { pts: picture.pts, serial: self.serial, refresh: is_refresh, slot, info };
-            self.last = Some(picture);
+            let out = Output { pts: frame.pts, serial: self.serial, refresh: is_refresh, slot, info };
+            // Kept without its timing, so a refresh doesn't count it again.
+            self.last = Some(Frame { deint_ms: None, ..frame });
             self.send(EngineEvent::Frame(Box::new(out)))?;
             if let Flow::Quit = self.drain(None)? {
                 return Ok(());
@@ -620,8 +694,8 @@ impl Converter {
     /// for `target`, as `pixel`. Returns true if that had to be made anew (a new size or
     /// kind of pixel).
     /// `pic`'s planes, at `ptrs` (from `upload`), as the kernels take them.
-    pub fn picture(pic: &Picture, ptrs: &[u64], pitches: &[usize]) -> YuvPicture {
-        let l = pic.layout;
+    pub fn picture(l: &Layout, ptrs: &[u64], pitches: &[usize]) -> YuvPicture {
+        let l = *l;
         YuvPicture {
             planes: [ptrs[0], ptrs[1], ptrs.get(2).copied().unwrap_or(0)],
             pitches: [pitches[0], pitches[1], pitches.get(2).copied().unwrap_or(0)],
@@ -643,7 +717,7 @@ impl Converter {
     #[allow(clippy::too_many_arguments)]
     pub fn convert(
         &mut self,
-        pic: &Picture,
+        l: &Layout,
         ptrs: &[u64],
         pitches: &[usize],
         stream: &Stream,
@@ -651,14 +725,14 @@ impl Converter {
         pixel: Pixel,
         colours: Colours,
     ) -> Result<bool> {
-        let l = pic.layout;
+        let l = *l;
         let (w, h) = (l.width, l.height);
         let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height, p.pixel) != (w, h, pixel));
         if fresh {
             self.rgba = Some(Plane::with_pixel(self.cuda, w, h, pixel)?);
         }
         let rgba = self.rgba.as_ref().expect("just made");
-        let yuv = YuvPicture { colours, ..Self::picture(pic, ptrs, pitches) };
+        let yuv = YuvPicture { colours, ..Self::picture(&l, ptrs, pitches) };
         self.frame = self.frame.wrapping_add(1);
         // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours,
         // w x h at its depth.
@@ -733,7 +807,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn process(
         &mut self,
-        pic: &Picture,
+        frame: &Frame,
         mut slot: Slot,
         enhance: &Enhance,
         target: (u32, u32),
@@ -751,7 +825,7 @@ impl Gpu {
             anyhow::bail!("the GPU can't be used: {}", self.failed.as_deref().unwrap_or("?"));
         };
         g.cuda.enter()?;
-        let l = pic.layout;
+        let l = frame.layout;
         let (w, h) = (l.width, l.height);
         let stream = g.stream.clone();
         let ev = &g.events;
@@ -767,14 +841,17 @@ impl Gpu {
         let vsr = enhance.enabled && g.sdk.is_ok() && (key.restore || key.upscale.is_some());
 
         // Upload, for pictures decoded on the CPU.
-        let (ptrs, pitches, uploaded) = g.conv.upload(pic, &stream)?;
+        let (ptrs, pitches, uploaded) = match &frame.src {
+            Src::Picture(pic) => g.conv.upload(pic, &stream)?,
+            Src::Gpu(buf) => (buf.ptrs(), buf.pitches(), false),
+        };
         ev[1].record(&stream)?;
 
         // HDR: how bright this scene is, to tone map for it.
         let mut colours = l.colours;
         let mut measured_peak = None;
         if colours.transfer == Transfer::Pq && self.screen.measure {
-            let yuv = Converter::picture(pic, &ptrs, &pitches);
+            let yuv = Converter::picture(&l, &ptrs, &pitches);
             // SAFETY: the planes stay valid till the stream's synced, just below.
             unsafe { g.conv.kernels.measure_pq(&stream, &yuv, &g.measured)? };
             let copy = Copy2d { src: g.measured.mem(8), dst: g.measured_host.mem(8), row_bytes: 8, rows: 1 };
@@ -806,7 +883,7 @@ impl Gpu {
         };
 
         // Convert to RGBA.
-        if g.conv.convert(pic, &ptrs, &pitches, &stream, &colour_target, pixel, colours)? {
+        if g.conv.convert(&l, &ptrs, &pitches, &stream, &colour_target, pixel, colours)? {
             g.chain = None;
         }
         let rgba = g.conv.rgba.as_ref().expect("converted");
@@ -952,6 +1029,7 @@ impl Gpu {
         let ms = |a: usize, b: usize| ev[b].since(&ev[a]).unwrap_or(0.0);
         let stages = Stages {
             decode: decode_ms,
+            deint: frame.deint_ms,
             upload: uploaded.then(|| ms(0, 1)),
             convert: ms(1, 2),
             restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
@@ -986,6 +1064,8 @@ impl Gpu {
             output_size: (last.width, last.height),
             path,
             format,
+            fields: frame.note.clone(),
+            rate: frame.rate,
             colour: if ran_hdr {
                 format!(
                     "{} {}, made HDR by RTX HDR (up to {} nits)",
