@@ -956,9 +956,10 @@ fn offset_planes(l: &Layout, ptrs: &mut [u64], pitches: &[usize], x: u32, y: u32
 /// its in-betweens) on a display of `hz`: as many as it has refreshes in the gap, but no
 /// more than `most` (what the frame rate's average gets, which the slots are kept for).
 /// Pictures made and shown for each of the video's frames, at most: up to 4K, and twice that
-/// for pictures half the size or less (slow motion asks a lot of them).
-const MOST_BETWEEN: u32 = 8;
-const MOST_BETWEEN_SMALL: u32 = 16;
+/// for pictures half the size or less (slow motion asks a lot of them: 0.1x of 60 fps 4K
+/// fills 60 Hz with 10, an eighth of 24 fps with 20).
+const MOST_BETWEEN: u32 = 10;
+const MOST_BETWEEN_SMALL: u32 = 20;
 
 fn most_between(w: u32, h: u32) -> u32 {
     if (w as u64) * (h as u64) > 2560 * 1440 { MOST_BETWEEN } else { MOST_BETWEEN_SMALL }

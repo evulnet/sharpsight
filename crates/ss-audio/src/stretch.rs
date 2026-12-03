@@ -1,6 +1,7 @@
 //! Changing speed without changing pitch, with Signalsmith Stretch (vendored C++, MIT; built
 //! by `build.rs`). It's a phase vocoder with phase locking, which holds up much better than
-//! WSOLA on music and keeps speech intelligible from 0.25x to 4x.
+//! WSOLA on music and keeps speech intelligible from 0.25x to 4x (it goes on
+//! working down to 0.1x, smeared).
 //!
 //! The library's timing model, which the clock relies on: it has a *processing time* that
 //! moves through the input at the speed given by the ratio of input to output frames handed

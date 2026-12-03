@@ -588,7 +588,7 @@ fn playback(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) 
     ui.horizontal(|ui| {
         ui.label("Speed");
         let r = ui.add(
-            egui::Slider::new(&mut s.speed, 0.25..=4.0)
+            egui::Slider::new(&mut s.speed, 0.1..=4.0)
                 .logarithmic(true)
                 .custom_formatter(|v, _| speed_label(v))
                 .custom_parser(|t| t.trim_end_matches(['×', 'x']).trim().parse().ok()),

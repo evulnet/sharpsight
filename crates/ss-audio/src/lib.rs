@@ -2,7 +2,7 @@
 //!
 //! The player decodes audio itself (to interleaved f32 at [`Output::rate`] and
 //! [`Output::channels`]) and [`push`](Output::push)es it here with its timestamps. This plays
-//! it on the default output device, at any speed from 0.25x to 4x with the pitch kept, and
+//! it on the default output device, at any speed from 0.1x to 4x with the pitch kept, and
 //! [`position`](Output::position) says which media time is coming out of the speakers now,
 //! smoothly enough for the video to follow every frame.
 //!
@@ -36,7 +36,7 @@ pub struct Options {
     /// 0 to 2; see [`Output::set_volume`].
     pub volume: f32,
     pub muted: bool,
-    /// 0.25 to 4.
+    /// 0.1 to 4.
     pub speed: f64,
     /// Seconds; see [`Output::set_delay`].
     pub delay: f64,
@@ -173,7 +173,7 @@ impl Shared {
 }
 
 fn clamp_speed(s: f64) -> f64 {
-    if s.is_finite() { s.clamp(0.25, 4.0) } else { 1.0 }
+    if s.is_finite() { s.clamp(0.1, 4.0) } else { 1.0 }
 }
 
 fn clamp_volume(v: f32) -> f32 {
@@ -400,7 +400,7 @@ impl Output {
         self.core.shared.delay.store(finite(secs).to_bits(), Ordering::Relaxed);
     }
 
-    /// 0.25 to 4, keeping the pitch. Takes effect within about 100 ms, smoothly.
+    /// 0.1 to 4, keeping the pitch. Takes effect within about 100 ms, smoothly.
     pub fn set_speed(&self, speed: f64) {
         self.core.shared.speed.store(clamp_speed(speed).to_bits(), Ordering::Relaxed);
     }

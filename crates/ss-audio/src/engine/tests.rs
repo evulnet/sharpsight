@@ -178,7 +178,7 @@ fn bitstream_is_bit_exact_at_any_setting() {
 #[test]
 fn clock_matches_the_sound_at_any_speed() {
     let (input, centres) = bursts(8.0, 0.5, 2);
-    for speed in [0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
+    for speed in [0.1, 0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
         let (core, mut e) = setup(2, 10.0);
         set_speed(&core, speed);
         push_all(&core, &input, 2, 100.0);

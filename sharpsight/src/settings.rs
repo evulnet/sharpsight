@@ -432,7 +432,7 @@ pub struct Settings {
     pub folders: HashMap<String, FolderChoice>,
     pub hdr_output: HdrOutput,
     pub deinterlace: Deinterlace,
-    /// Playback speed, 0.25 to 4 (each run starts at 1).
+    /// Playback speed, 0.1 to 4 (each run starts at 1).
     #[serde(skip, default = "one")]
     pub speed: f64,
     /// Sound later (positive) or earlier than the picture, seconds (each file starts at 0).
@@ -475,7 +475,7 @@ pub struct Settings {
 }
 
 /// The speeds faster and slower step through.
-pub const SPEEDS: [f64; 12] = [0.25, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
+pub const SPEEDS: [f64; 14] = [0.1, 0.125, 0.25, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
 
 /// Zoom's range.
 pub const ZOOM: (f32, f32) = (0.25, 8.0);
@@ -494,7 +494,7 @@ pub const ASPECTS: [(&str, Option<f64>); 8] = [
 
 /// "1.5×".
 pub fn speed_label(s: f64) -> String {
-    let t = format!("{s:.2}");
+    let t = format!("{s:.3}");
     format!("{}×", t.trim_end_matches('0').trim_end_matches('.'))
 }
 
