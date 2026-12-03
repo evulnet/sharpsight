@@ -282,8 +282,8 @@ pub struct FrameInfo {
     pub enhanced: bool,
     /// Black bars found, when they're looked for.
     pub bars: Option<crate::crop::Bars>,
-    /// Frames made between this and the one before (0 when there's no frame generation).
-    pub generated: u32,
+    /// With frame generation: pictures shown a second, as played.
+    pub shown_rate: Option<f64>,
     /// What frame generation's doing, or why it isn't, when it's on.
     pub framegen: Option<String>,
     /// Auto's choice, when it's choosing.
@@ -299,6 +299,9 @@ pub struct Output {
     pub info: FrameInfo,
     /// An in-between made by frame generation (its info is the next real frame's).
     pub generated: bool,
+    /// A real frame that's off the even grid frame generation shows on (24 fps at 60, say):
+    /// not shown while playing, the in-betweens either side are.
+    pub hidden: bool,
 }
 
 pub enum Event_ {
@@ -678,8 +681,10 @@ impl Engine {
             }
             let want_new = (self.playing || self.last.is_none() || self.steps > 0) && !self.ended;
             let redo = self.refresh && !self.playing && self.last.is_some();
-            let slots =
-                SLOTS + 2 * (self.enhance.frame_gen.multiplier(self.fps, self.gpu.screen.refresh_hz) as usize - 1);
+            let screen = &self.gpu.screen;
+            let most = MOST_BETWEEN_SMALL;
+            let slots = SLOTS
+                + 2 * (self.enhance.frame_gen.multiplier(self.fps, screen.refresh_hz, screen.speed, most) as usize - 1);
             if !want_new && !redo || self.slots_out >= slots || self.target.is_none() {
                 if let Flow::Quit = self.drain(Some(Duration::from_millis(20)))? {
                     return Ok(());
@@ -774,7 +779,7 @@ impl Engine {
                 playing: self.playing && !is_refresh,
                 frame_time: frame.rate.map_or(1.0 / self.fps.max(1.0), |r| 1.0 / r.max(1.0)),
             };
-            let (slot, mut info, between) =
+            let (slot, mut info, between, hidden) =
                 self.gpu.process(&frame, slot, &self.enhance, target, &run, &mut self.spare)?;
             info.bars = self.bars.as_ref().map(|b| b.bars);
             if let Some(p) = std::env::var_os("SHARPSIGHT_DUMP_LUMA") {
@@ -793,11 +798,13 @@ impl Engine {
             for (at, slot) in between {
                 self.slots_out += 1;
                 let info = info.clone();
-                let out = Output { pts: at, serial, refresh: false, slot, info, generated: true };
+                log::trace!("sending an in-between at {at:.4}");
+                let out = Output { pts: at, serial, refresh: false, slot, info, generated: true, hidden: false };
                 self.send(EngineEvent::Frame(Box::new(out)))?;
             }
             self.slots_out += 1;
-            let out = Output { pts, serial, refresh: is_refresh, slot, info, generated: false };
+            log::trace!("sending the frame at {pts:.4}{}", if hidden { ", hidden" } else { "" });
+            let out = Output { pts, serial, refresh: is_refresh, slot, info, generated: false, hidden };
             self.send(EngineEvent::Frame(Box::new(out)))?;
             if let Flow::Quit = self.drain(None)? {
                 return Ok(());
@@ -912,6 +919,56 @@ struct Gpu {
 /// How many pictures to show for a gap of `gap` seconds between two frames (the frame and
 /// its in-betweens) on a display of `hz`: as many as it has refreshes in the gap, but no
 /// more than `most` (what the frame rate's average gets, which the slots are kept for).
+/// Pictures made and shown for each of the video's frames, at most: up to 4K, and twice that
+/// for pictures half the size or less (slow motion asks a lot of them).
+const MOST_BETWEEN: u32 = 8;
+const MOST_BETWEEN_SMALL: u32 = 16;
+
+fn most_between(w: u32, h: u32) -> u32 {
+    if (w as u64) * (h as u64) > 2560 * 1440 { MOST_BETWEEN } else { MOST_BETWEEN_SMALL }
+}
+
+/// Where in the gap between frames at `b` and `b + gap` to make in-betweens (0 to 1), for
+/// `rate` pictures a second of `fps` video, and whether the frame at the end's shown. A
+/// whole number for each frame: spread evenly over each gap (however long, with a variable
+/// frame rate). Otherwise, on an even grid of `rate` a second, which the video's own frames
+/// only sometimes fall on (24 fps at 60: one in two); those that don't aren't shown, so
+/// the motion's even, with no 3:2 judder.
+fn between_times(b: f64, gap: f64, rate: f64, fps: f64) -> (Vec<f64>, bool) {
+    if crate::settings::whole_multiple(rate, fps) {
+        let n = in_betweens(gap, rate, (rate / fps).round() as u32);
+        return ((1..n).map(|k| k as f64 / n as f64).collect(), true);
+    }
+    let tick = 1.0 / rate;
+    // A grid point this near a frame is the frame.
+    let near = 0.2 * tick;
+    let e = b + gap;
+    let mut ts = Vec::new();
+    let mut m = ((b + near) / tick).ceil();
+    while m * tick <= e - near {
+        ts.push((m * tick - b) / gap);
+        m += 1.0;
+    }
+    let f = e / tick;
+    (ts, (f - f.round()).abs() * tick < near)
+}
+
+/// A scene cut between two small pictures of luma (one byte a pixel): in-betweens across it
+/// would be a smear of both scenes, so none are made.
+fn is_cut(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let diff: u64 = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum();
+    diff as f64 / a.len() as f64 > CUT_DIFFERENCE
+}
+
+/// How different (the mean, of 255) two frames' luma is at a cut.
+const CUT_DIFFERENCE: f64 = 28.0;
+/// The small picture cuts are looked for in.
+const CUT_W: u32 = 32;
+const CUT_H: u32 = 18;
+
 fn in_betweens(gap: f64, hz: f64, most: u32) -> u32 {
     // A little slack, so 59.94 fps doubles on a 120 Hz display.
     ((gap * hz * 1.002).floor() as u32).clamp(1, most.max(1))
@@ -919,7 +976,8 @@ fn in_betweens(gap: f64, hz: f64, most: u32) -> u32 {
 
 /// A frame made ready to show, what was done to it, and in-betweens before it (with
 /// their times).
-type Processed = (Slot, FrameInfo, Vec<(f64, Slot)>);
+/// And whether the frame's hidden (see [`Output::hidden`]).
+type Processed = (Slot, FrameInfo, Vec<(f64, Slot)>, bool);
 
 /// About the frame being processed, beyond the frame itself.
 struct Run {
@@ -942,6 +1000,16 @@ struct FrameGenPass {
     out: Plane,
     /// The time of the frame in `current`, if there's one.
     at: Option<f64>,
+}
+
+/// A small picture of each frame, for finding cuts: made on the GPU, copied back, and the
+/// last frame's, to compare.
+struct CutFinder {
+    small: DeviceBuffer,
+    host: PinnedBuffer,
+    last: Option<Vec<u8>>,
+    /// Cuts found while frame generation was on.
+    cuts: u64,
 }
 
 /// Turns decoded pictures into RGBA in CUDA memory: uploading those decoded on the CPU,
@@ -1078,6 +1146,7 @@ struct GpuState {
     /// RTX HDR, after the chain, while it's wanted.
     true_hdr: Option<TrueHdrPass>,
     true_hdr_error: Option<String>,
+    cuts: CutFinder,
     /// Where HDR brightness is measured: on the GPU, and copied back.
     measured: DeviceBuffer,
     measured_host: PinnedBuffer,
@@ -1123,6 +1192,12 @@ impl GpuState {
             chain_error: None,
             true_hdr: None,
             true_hdr_error: None,
+            cuts: CutFinder {
+                small: DeviceBuffer::new(cuda, (CUT_W * CUT_H * 4) as usize)?,
+                host: PinnedBuffer::new(cuda, (CUT_W * CUT_H * 4) as usize)?,
+                last: None,
+                cuts: 0,
+            },
             measured: DeviceBuffer::new(cuda, 8)?,
             measured_host: PinnedBuffer::new(cuda, 8)?,
         })
@@ -1206,14 +1281,20 @@ impl Gpu {
         // Auto: its choice of level and frame generation, in place of the ones set.
         let auto = enhance.auto && enhance.enabled;
         // Frame generation wanted, with room on the display for it.
-        let wants_frame_gen =
-            enhance.frame_gen.multiplier(1.0 / run.frame_time, self.screen.refresh_hz) > 1 && enhance.enabled;
+        let most = most_between(w, h);
+        let wants_frame_gen = enhance.enabled
+            && enhance.frame_gen.rate(1.0 / run.frame_time, self.screen.refresh_hz, self.screen.speed, most).is_some();
         let now = self.epoch.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
         let chosen;
         let enhance = if auto {
             let s = crate::auto::Situation {
                 family: enhance.upscale.family,
-                multiplier: enhance.frame_gen.multiplier(1.0 / run.frame_time, self.screen.refresh_hz),
+                multiplier: enhance.frame_gen.multiplier(
+                    1.0 / run.frame_time,
+                    self.screen.refresh_hz,
+                    self.screen.speed,
+                    most,
+                ),
                 output: key.upscale.filter(|_| vsr),
             };
             let budget = (run.frame_time / self.screen.speed.max(0.1)) as f32 * 1000.0;
@@ -1291,6 +1372,27 @@ impl Gpu {
         }
         let rgba = g.conv.rgba.as_ref().expect("converted");
         ev[2].record(&stream)?;
+        // With frame generation, a small picture of it, to find cuts in.
+        let find_cuts = enhance.enabled && enhance.frame_gen.enabled;
+        if find_cuts {
+            let yuv = YuvPicture { colours, ..Converter::picture(&l, &ptrs, &pitches) };
+            // SAFETY: the planes stay valid till the stream's synced; the buffers are ours,
+            // CUT_W x CUT_H x 4 bytes, and read after that.
+            unsafe {
+                g.conv.kernels.thumbnail(
+                    &stream,
+                    &yuv,
+                    &Target::SDR,
+                    g.cuts.small.ptr(),
+                    (CUT_W * 4) as usize,
+                    CUT_W,
+                    CUT_H,
+                )?;
+                let row = (CUT_W * 4) as usize;
+                Copy2d { src: g.cuts.small.mem(row), dst: g.cuts.host.mem(row), row_bytes: row, rows: CUT_H as usize }
+                    .enqueue(&stream)?;
+            }
+        }
 
         // The enhancement chain, rebuilt when sizes or the kind of pass change.
         let mut chain_desc = String::from("off");
@@ -1450,13 +1552,19 @@ impl Gpu {
         };
         ev[5].record(&stream)?;
         stream.sync()?;
+        // Its luma, roughly (green's most of it).
+        let small = find_cuts.then(|| g.cuts.host.bytes().as_chunks::<4>().0.iter().map(|p| p[1]).collect::<Vec<u8>>());
 
         // Frame generation, after everything else: in-betweens of the last frame and this.
-        let multiplier = if enhance.enabled {
-            enhance.frame_gen.multiplier(1.0 / run.frame_time, self.screen.refresh_hz)
+        let fps = 1.0 / run.frame_time;
+        let rate = if enhance.enabled {
+            enhance.frame_gen.rate(fps, self.screen.refresh_hz, self.screen.speed, most)
         } else {
-            1
+            None
         };
+        let cut = g.cuts.cut(&small);
+        let mut hidden = false;
+        let mut shown_rate = None;
         let mut between = Vec::new();
         let mut framegen_ms = None;
         let framegen = if auto && !enhance.frame_gen.enabled && wants_frame_gen {
@@ -1465,16 +1573,18 @@ impl Gpu {
         } else if !enhance.enabled || !enhance.frame_gen.enabled {
             g.frame_gen = None;
             None
-        } else if multiplier < 2 {
+        } else if rate.is_none() {
             g.frame_gen = None;
+            let speed = self.screen.speed;
             Some(format!(
-                "off: the display shows {:.0} pictures a second, no more than the video has",
-                self.screen.refresh_hz
+                "off: the video's {:.0} fps as played, and the display shows {:.0}: nothing to add",
+                fps * speed,
+                self.screen.refresh_hz * speed
             ))
         } else if last.pixel == Pixel::RgbaF16 {
             g.frame_gen = None;
             Some("off: it takes 8- or 10-bit frames, and these are 16-bit float".into())
-        } else if let Some(sdk) = g.sdk.as_ref().ok().copied() {
+        } else if let (Some(sdk), Some(rate)) = (g.sdk.as_ref().ok().copied(), rate) {
             let key = (last.width, last.height, last.pixel, enhance.frame_gen.quality);
             if g.frame_gen.as_ref().is_none_or(|f| f.key != key)
                 && g.frame_gen_failed.as_ref().is_none_or(|(k, _)| *k != key)
@@ -1500,15 +1610,19 @@ impl Gpu {
                     let gap = before.map(|b| frame.pts - b);
                     // Only between frames that follow each other (not across a seek), and
                     // as many as fit this gap: with a variable frame rate, gaps differ.
+                    if cut {
+                        g.cuts.cuts += 1;
+                    }
                     if run.playing
                         && !compare
+                        && !cut
                         && let (Some(b), Some(gap)) = (before, gap)
                         && gap > 0.0
                         && gap < (run.frame_time * 2.5).max(0.1)
                     {
-                        let n = in_betweens(gap, self.screen.refresh_hz, multiplier);
-                        for k in 1..n {
-                            let t = k as f64 / n as f64;
+                        let (times, shown) = between_times(b, gap, rate, fps);
+                        hidden = !shown && !times.is_empty();
+                        for t in times {
                             f.effect.run_at(t as f32)?;
                             let mut s = spare.pop().unwrap_or_default();
                             let mut rgba = read_back(g.cuda, &stream, &f.out, s.enhanced.take(), &mut self.share)?;
@@ -1522,13 +1636,10 @@ impl Gpu {
                     if !between.is_empty() {
                         framegen_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
                     }
-                    let fps = 1.0 / run.frame_time;
-                    Some(format!(
-                        "{multiplier}x, {:.0} to {:.0} fps, {} quality",
-                        fps,
-                        fps * multiplier as f64,
-                        enhance.frame_gen.quality.name()
-                    ))
+                    if run.playing && !compare {
+                        shown_rate = Some(rate * self.screen.speed);
+                    }
+                    Some(describe_frame_gen(fps, rate, self.screen.speed, enhance.frame_gen.quality, g.cuts.cuts))
                 }
                 None => {
                     Some(format!("couldn't start: {}", g.frame_gen_failed.as_ref().map_or("?", |(_, e)| e.as_str())))
@@ -1609,11 +1720,44 @@ impl Gpu {
             rebuilt,
             enhanced: !shown_is_source,
             bars: None,
-            generated: between.len() as u32,
+            shown_rate,
             framegen,
             auto: auto.then(|| self.auto.summary(vsr)).flatten(),
         };
-        Ok((slot, info, between))
+        Ok((slot, info, between, hidden))
+    }
+}
+
+/// What frame generation's doing: "24 to 60 fps (2.5 a frame), Medium quality".
+fn describe_frame_gen(fps: f64, rate: f64, speed: f64, quality: FrameGenQuality, cuts: u64) -> String {
+    let k = rate / fps;
+    let each = if (k - k.round()).abs() < 0.05 { format!("{k:.0}x") } else { format!("{k:.1}x") };
+    let rates = if (speed - 1.0).abs() < 0.01 {
+        format!("{fps:.0} to {rate:.0} fps")
+    } else {
+        // At another speed, what's seen: so many of the video's frames a second, and so
+        // many pictures shown.
+        format!("{fps:.0} fps at {speed}x speed: {:.0} frames a second shown as {:.0}", fps * speed, rate * speed)
+    };
+    let cuts = match cuts {
+        0 => String::new(),
+        1 => ", 1 cut kept clean".into(),
+        n => format!(", {n} cuts kept clean"),
+    };
+    format!("{rates} ({each}), {} quality{cuts}", quality.name())
+}
+
+impl CutFinder {
+    /// Whether there's a cut between the last frame's small picture and this one (`small`,
+    /// RGBA, copied back), which it keeps for the next.
+    fn cut(&mut self, small: &Option<Vec<u8>>) -> bool {
+        let Some(now) = small else {
+            self.last = None;
+            return false;
+        };
+        let cut = self.last.as_ref().is_some_and(|l| is_cut(l, now));
+        self.last = Some(now.clone());
+        cut
     }
 }
 
@@ -1764,6 +1908,40 @@ mod tests {
         let e = Enhance { output: OutputSize::Supersample, ..Enhance::default() };
         assert_eq!(upscale_size(&e, (1920, 1080), (2560, 1440)), Some((3840, 2160)));
         assert_eq!(upscale_size(&e, (2560, 1440), (3840, 2160)), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn film_on_60_hz_goes_on_an_even_grid() {
+        let fps = 24.0;
+        let gap = 1.0 / fps;
+        // Over five frames (a fifth of a second), twelve pictures shown, a sixtieth apart:
+        // the frames at 0, 2/24 and 4/24 are on the grid; those at 1/24 and 3/24 aren't.
+        let mut shown = Vec::new();
+        for i in 0..5 {
+            let b = i as f64 * gap;
+            let (ts, real) = between_times(b, gap, 60.0, fps);
+            shown.extend(ts.iter().map(|t| b + gap * t));
+            if real {
+                shown.push(b + gap);
+            }
+        }
+        assert_eq!(shown.len(), 12);
+        for (k, t) in shown.iter().enumerate() {
+            assert!((t - (k + 1) as f64 / 60.0).abs() < 1e-9, "{k}: {t}");
+        }
+        // A whole multiple: even over each gap, every frame shown.
+        let (ts, real) = between_times(0.0, 1.0 / 30.0, 60.0, 30.0);
+        assert_eq!((ts, real), (vec![0.5], true));
+    }
+
+    #[test]
+    fn cuts_are_found() {
+        let a = vec![100u8; 576];
+        let mut b = a.clone();
+        // A little movement, or a fade's step: no cut.
+        b[..100].fill(160);
+        assert!(!is_cut(&a, &b));
+        assert!(is_cut(&a, &vec![20u8; 576]));
     }
 
     #[test]

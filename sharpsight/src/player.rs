@@ -167,10 +167,17 @@ impl Player {
             self.replace(f, &mut t);
             return t;
         }
-        // The latest frame that's due; any due before it are dropped.
+        // The latest frame that's due; any due before it are dropped. Frames off frame
+        // generation's grid are passed over (not dropped: the in-betweens stand for them).
         let mut pick = None;
         while self.queue.front().is_some_and(|f| f.pts <= now + 0.002 && !(f.info.rebuilt && pick.is_some())) {
-            if let Some(old) = pick.replace(self.queue.pop_front().expect("checked")) {
+            let f = self.queue.pop_front().expect("checked");
+            if f.hidden && !f.info.rebuilt {
+                t.done.push(f);
+                continue;
+            }
+            if let Some(old) = pick.replace(f) {
+                log::trace!("dropping {:.4} for a later one, at {now:.4}", old.pts);
                 t.dropped += 1;
                 t.done.push(old);
             }

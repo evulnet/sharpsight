@@ -6,8 +6,8 @@ use sharpsight_vfx::Level;
 
 use crate::engine::FrameInfo;
 use crate::settings::{
-    ASPECTS, Enhance, Family, OutputSize, RestoreKind, SPEEDS, Settings, ZOOM, builtin_presets, delay_label,
-    speed_label,
+    ASPECTS, Enhance, Family, FrameGenTarget, OutputSize, RestoreKind, SPEEDS, Settings, ZOOM, builtin_presets,
+    delay_label, speed_label,
 };
 use crate::shortcuts::{Act, KeyPreset};
 use crate::shot::ShotKind;
@@ -1142,18 +1142,28 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
     // Made from fields, the rate's what that makes (59.94 from 29.97i, 23.976 from film).
     // Played faster or slower, as many more or fewer a second.
     let fps = (v.frame.and_then(|f| f.rate).or(v.video.map(|i| i.fps)).unwrap_or(0.0) * speed) as f32;
-    // With frame generation, the GPU's work for each of the video's frames covers the
-    // in-betweens too, and more frames a second are shown.
-    let generated = v.frame.map_or(0, |f| f.generated) as f32;
-    let shown_fps = fps * (1.0 + generated);
+    // With frame generation, more pictures a second are shown than the video has.
+    let made = v.frame.and_then(|f| f.shown_rate).map(|r| r as f32);
+    let shown_fps = made.unwrap_or(fps);
     if v.playing {
         let colour = if shown_fps <= 0.0 || sm.fps >= shown_fps * 0.97 { GREEN } else { AMBER };
-        ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, shown_fps)).color(colour).size(16.0))
-            .on_hover_text(if generated > 0.0 {
-                "New frames shown a second, over the last second, against the video's frame rate with the in-betweens made."
-            } else {
-                "New frames shown a second, over the last second, against the video's frame rate."
-            });
+        match made {
+            Some(r) => {
+                ui.label(
+                    RichText::new(format!("{:.1} of {:.0} pictures a second", sm.fps, r)).color(colour).size(16.0),
+                )
+                .on_hover_text(
+                    "Pictures shown a second, over the last second, against the rate frame generation makes \
+                     the video up to.",
+                );
+                let of = if (speed - 1.0).abs() < 0.01 { String::new() } else { format!(" at {speed}x speed") };
+                ui.label(RichText::new(format!("{fps:.1} of them the video's own{of}, the rest made")).weak());
+            }
+            None => {
+                ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, shown_fps)).color(colour).size(16.0))
+                    .on_hover_text("New frames shown a second, over the last second, against the video's frame rate.");
+            }
+        }
     } else {
         ui.label(RichText::new("Paused").size(16.0)).on_hover_text("Timings are from the last second played.");
     }
@@ -1398,11 +1408,27 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
     ui.add_enabled_ui(s.enhance.enabled, |ui| {
         let auto = s.enhance.auto;
         let f = &mut s.enhance.frame_gen;
-        ui.checkbox(&mut f.enabled, "Fill the display's refresh rate").on_hover_text(
-            "NVIDIA's Video Frame Generation makes frames in between the video's, as many as the display \
-             has room for: 60 fps on a 120 Hz display gets one between each two, 24 fps on 144 Hz five. \
-             Smoother motion; the sound stays in sync. Off while comparing. RTX 40 series and newer.",
-        );
+        let label = if f.enabled { f.target.label() } else { "Off" };
+        egui::ComboBox::from_id_salt("frame-gen")
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.enabled, false, "Off");
+                for t in FrameGenTarget::ALL {
+                    if ui.selectable_label(f.enabled && f.target == t, t.label()).clicked() {
+                        f.enabled = true;
+                        f.target = t;
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "NVIDIA's Video Frame Generation makes frames in between the video's, for smoother motion \
+                 (the sound stays in sync). Up to the display's rate: 60 fps on a 120 Hz display gets one \
+                 between each two, 24 on 144 Hz five, and 24 on 60 Hz a picture every refresh, so film \
+                 moves evenly. 60 or 120 make no more than that, which costs less (and with variable \
+                 refresh, is as even). Slowed down, it fills in the slow motion. Across a cut, none are \
+                 made. Off while comparing. RTX 40 series and newer.",
+            );
         if f.enabled && !auto {
             ui.horizontal(|ui| {
                 ui.label("Quality");

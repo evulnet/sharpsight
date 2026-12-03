@@ -35,31 +35,80 @@ pub struct Enhance {
     pub auto: bool,
 }
 
-/// Video Frame Generation: in-between frames, as many as the display has room for (60 fps
-/// on a 120 Hz display gets one between each two; 24 on 144 Hz, five).
+/// Video Frame Generation: in-between frames, up to a rate (the display's, say: 60 fps on a
+/// 120 Hz display gets one between each two; 24 on 144 Hz, five; 24 on 60 Hz, a picture
+/// every refresh, most of them made).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameGen {
     pub enabled: bool,
     pub quality: sharpsight_vfx::FrameGenQuality,
+    pub target: FrameGenTarget,
+}
+
+/// How many pictures a second frame generation makes the video up to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FrameGenTarget {
+    /// The display's refresh rate.
+    #[default]
+    Display,
+    Fps60,
+    Fps120,
+    /// Twice the video's frame rate.
+    Double,
+}
+
+impl FrameGenTarget {
+    pub const ALL: [FrameGenTarget; 4] =
+        [FrameGenTarget::Display, FrameGenTarget::Fps60, FrameGenTarget::Fps120, FrameGenTarget::Double];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameGenTarget::Display => "Up to the display's rate",
+            FrameGenTarget::Fps60 => "Up to 60 fps",
+            FrameGenTarget::Fps120 => "Up to 120 fps",
+            FrameGenTarget::Double => "Twice the video's",
+        }
+    }
 }
 
 impl Default for FrameGen {
     fn default() -> Self {
-        Self { enabled: false, quality: sharpsight_vfx::FrameGenQuality::Medium }
+        Self { enabled: false, quality: sharpsight_vfx::FrameGenQuality::Medium, target: FrameGenTarget::Display }
     }
 }
 
 impl FrameGen {
-    /// How many frames to show for each of the video's (1: none made), for video of `fps`
-    /// on a display of `hz` (refreshes a second, for the speed it's played at).
-    pub fn multiplier(&self, fps: f64, hz: f64) -> u32 {
+    /// Pictures a second to show, in the video's time, for video of `fps` on a display of
+    /// `hz` (refreshes a second, over the playing `speed`), making no more than `most`
+    /// for each of the video's frames; None when there's nothing to make. Never more than
+    /// the display shows.
+    pub fn rate(&self, fps: f64, hz: f64, speed: f64, most: u32) -> Option<f64> {
         if !self.enabled || fps <= 0.0 || hz <= 0.0 {
-            return 1;
+            return None;
         }
-        // A little slack, so 59.94 fps doubles on a 120 Hz display.
-        ((hz / fps) * 1.002).floor().clamp(1.0, 8.0) as u32
+        let speed = speed.max(0.01);
+        let want = match self.target {
+            FrameGenTarget::Display => hz,
+            FrameGenTarget::Fps60 => 60.0 / speed,
+            FrameGenTarget::Fps120 => 120.0 / speed,
+            FrameGenTarget::Double => fps * 2.0,
+        };
+        let r = want.min(hz).min(fps * most.max(1) as f64);
+        (r > fps * 1.05).then_some(r)
     }
+
+    /// Pictures shown for each of the video's frames, at most (1: none made).
+    pub fn multiplier(&self, fps: f64, hz: f64, speed: f64, most: u32) -> u32 {
+        self.rate(fps, hz, speed, most).map_or(1, |r| (r / fps - 0.01).ceil().max(1.0) as u32)
+    }
+}
+
+/// Whether showing `rate` pictures a second of `fps` video is a whole number for each frame
+/// (spread evenly between each two), or not (put on an even grid of its own).
+pub fn whole_multiple(rate: f64, fps: f64) -> bool {
+    let k = rate / fps;
+    (k - k.round()).abs() < 0.01
 }
 
 impl Default for Enhance {
@@ -1092,14 +1141,33 @@ mod tests {
     #[test]
     fn frame_gen_fills_the_refresh_rate() {
         let f = FrameGen { enabled: true, ..FrameGen::default() };
-        assert_eq!(f.multiplier(60.0, 120.0), 2);
-        assert_eq!(f.multiplier(59.94, 120.0), 2);
+        let m = |fps, hz| f.multiplier(fps, hz, 1.0, 8);
+        assert_eq!(m(60.0, 120.0), 2);
+        assert_eq!(m(59.94, 120.0), 2);
         // Near enough: a frame dropped every few seconds beats none made.
-        assert_eq!(f.multiplier(60.0, 119.88), 2);
-        assert_eq!(f.multiplier(24.0, 144.0), 6);
-        assert_eq!(f.multiplier(23.976, 60.0), 2);
-        assert_eq!(f.multiplier(60.0, 60.0), 1);
-        assert_eq!(f.multiplier(10.0, 240.0), 8);
-        assert_eq!(FrameGen::default().multiplier(24.0, 144.0), 1);
+        assert_eq!(m(60.0, 119.88), 2);
+        assert_eq!(m(24.0, 144.0), 6);
+        // 24 on 60 Hz: a picture every refresh, two and a half a frame.
+        assert_eq!(f.rate(23.976, 60.0, 1.0, 8), Some(60.0));
+        assert!(!whole_multiple(60.0, 23.976));
+        assert!(whole_multiple(119.88, 59.94));
+        assert_eq!(m(60.0, 60.0), 1);
+        assert_eq!(m(10.0, 240.0), 8);
+        assert_eq!(FrameGen::default().multiplier(24.0, 144.0, 1.0, 8), 1);
+    }
+
+    #[test]
+    fn frame_gen_targets() {
+        let t = |target| FrameGen { enabled: true, target, ..FrameGen::default() };
+        // 24 fps on 240 Hz, up to 60: 60.
+        assert_eq!(t(FrameGenTarget::Fps60).rate(24.0, 240.0, 1.0, 8), Some(60.0));
+        // A quarter speed on 240 Hz: 6 frames a second as played, 60 shown, which in the
+        // video's time is 240.
+        assert_eq!(t(FrameGenTarget::Fps60).rate(24.0, 960.0, 0.25, 16), Some(240.0));
+        // Twice the video's, but no more than the display.
+        assert_eq!(t(FrameGenTarget::Double).rate(30.0, 144.0, 1.0, 8), Some(60.0));
+        assert_eq!(t(FrameGenTarget::Double).rate(100.0, 144.0, 1.0, 8), Some(144.0));
+        // 60 fps video, up to 60: nothing to make.
+        assert_eq!(t(FrameGenTarget::Fps60).rate(60.0, 144.0, 1.0, 8), None);
     }
 }
