@@ -1,0 +1,140 @@
+# Sharpsight plan
+
+What it takes for Sharpsight to replace MPC-BE/MPC-HC day to day, in the order the work
+depends on itself. Each phase ends with something that plays.
+
+## 1. The player, VSR sliders and live readouts (now)
+
+- An eframe/wgpu window, with the video in a wgpu texture: host copies to start with,
+  then (on Windows) VSR writing straight into wgpu's buffers through the D3D12 shared ring.
+- The slider panel:
+  - mode family and level;
+  - strength;
+  - output size (fit to window, fixed scale or native);
+  - a stacked restore pass (denoise or deblur) before upscaling;
+  - TrueHDR's controls;
+  - presets.
+- Before/after: a draggable split wipe, and a key you hold to see the original.
+- Readouts, timed on the GPU with CUDA events, not by the CPU's clock:
+  - fps achieved against the video's;
+  - frame time per stage (decode, convert, restore, VSR, display), mean and 95th
+    percentile over the last second;
+  - VSR's share of the frame interval ("4.5 of 16.7 ms, 27 %");
+  - dropped and late frames.
+- **The decode path, always visible.** A badge in the panel shows either *GPU (NVDEC)* or
+  *CPU fallback*, with the reason ("AV1 4:4:4 isn't supported by this GPU's decoder"). It
+  also shows on screen for a few seconds when a file opens. Any copy through system memory
+  is named in the readout too.
+
+## 2. FFmpeg in-process
+
+The work underneath items 1–3. Instead of piping from ffmpeg's command-line tool, Sharpsight
+links FFmpeg's libraries (LGPL, loaded dynamically; an LGPL build ships with it on Windows,
+and Linux uses the system's).
+
+- libavformat demuxes every container, and hands NVDEC packets directly, with their times.
+  That makes AV1 and VP9 possible: they can't go through the MPEG-TS trick used now.
+- Every stream is visible, with its language and title tags, as are chapters and
+  attachments (MKV fonts, which libass needs).
+- Seeking is accurate to the frame.
+- Audio is decoded in-process too, so switching tracks is instant.
+- libavcodec decodes on the CPU, as the visible fallback, whatever NVDEC can't.
+
+## 3. NVDEC for everything the GPU can decode
+
+- **Codecs and formats:**
+  - HEVC Main10 and Main12;
+  - AV1 8- and 10-bit;
+  - VP9 8-, 10- and 12-bit;
+  - H.264, including 10-bit;
+  - MPEG-2 and VC-1, for DVDs and older files;
+  - 4:2:2 where the GPU has it (RTX 50 does, for H.264 and HEVC).
+- **Asking the GPU:** `cuvidGetDecoderCaps` is queried at run time, so the GPU decides what
+  it can do, with no hard-coded list. When the GPU can't decode a file, the reason given is
+  exact.
+- **10-bit output:** P010/P016 surfaces keep 10 and 12 bits as far as VSR's input. VSR takes
+  RGB10A2, so 10-bit SDR isn't cut to 8 bits before upscaling.
+
+## 4. Audio and subtitle tracks, and chapters
+
+- Menus and shortcuts for audio, subtitle and video tracks, labelled from their tags.
+- Preferred languages, such as audio "jpn, eng" and subtitles "eng, forced only".
+  Remembered across files, and per series folder.
+- Chapters on the seek bar, with next and previous keys.
+
+## 5. Subtitles
+
+- **Formats:**
+  - SRT, WebVTT;
+  - ASS/SSA through libass (ISC licence), using the fonts the MKV carries;
+  - PGS (Blu-ray) and VobSub (DVD) bitmaps through libavcodec.
+- **Sources:** tracks in the file, and external files next to it, found automatically. Text
+  encodings are detected (chardetng), not assumed.
+- **Drawn after VSR,** at the display's resolution. Text stays sharp, and the upscaler never
+  smears subtitles.
+- **Controls:** delay, size, position, and placing them in the black bars. A second
+  subtitle can show at the same time (for language learning).
+
+## 6. Colour
+
+The groundwork for HDR.
+
+- Each stream's matrix (BT.601, 709 or 2020), range, primaries, transfer and chroma siting
+  are read and honoured. Gamut is converted (2020 to 709) where the display needs it.
+- YUV-to-RGB is done by our own conversion, so every case is covered rather than only those
+  NvCVImage knows.
+- A 10-bit swapchain where the display takes one. Otherwise, the output is dithered to 8
+  bits, not banded.
+
+## 7. HDR
+
+- **Windows passthrough:** HDR10 goes to an HDR display with its metadata (an
+  HDR10/scRGB swapchain).
+- **Tone mapping to SDR:** BT.2390 with the peak measured per scene, adjustable in the
+  panel.
+- **Linux:** tone mapping to begin with. HDR output follows once the Wayland
+  colour-management protocol is widely supported.
+- **SDR to HDR:** RTX TrueHDR's controls are already in the SDK.
+
+## 8. Deinterlacing, aiming to beat MPC
+
+MPC-HC's built-in options (bob and blend) are weak. Good results there take LAV and madVR,
+and film-sourced DVDs still often come out combed or juddery.
+
+- **Cadence detection and inverse telecine.** 3:2 and 2:2 pulldown are found from
+  repeat-field flags and how combed the fields are. Film then plays as the original
+  progressive frames (23.976p), with nothing interpolated. Mixed material, such as anime
+  with 60i overlays or edited TV, switches mode section by section.
+- **Real interlaced video** plays at the field rate (50 or 60p). It uses NVDEC's
+  motion-adaptive deinterlacer, which costs nothing. A higher-quality edge-directed pass
+  (in the bwdif/NNEDI style) is optional.
+- **Combing detection** on frames flagged progressive catches badly authored files.
+- **Order:** deinterlace, then restore, then VSR, which clean progressive frames help
+  most. The readout says what's happening: "1080i, 3:2 film cadence locked → 23.976p".
+
+## 9. Playback controls
+
+- **Frame stepping, forwards and back.** Stepping back is instant from a cache of recently
+  decoded frames on the GPU, and decodes from the last keyframe beyond that.
+- **Speed** from 0.25× to 4×, with the audio's pitch kept (time-stretched, not resampled).
+- **Resume:** each file's position is remembered. Recent files.
+- **Screenshots** of the original frame, the enhanced frame, or a side-by-side of both,
+  at their own resolution.
+- **Picture:** aspect ratio override, crop (with automatic black-bar detection), and zoom
+  and pan.
+
+## 10. Seek bar, on-screen display, shortcuts
+
+- **Thumbnails when hovering the seek bar,** from a second low-resolution decoder
+  session, cached.
+- **An on-screen display** for volume, seeking, track changes and mode changes.
+- **Customisable shortcuts,** with a preset that matches MPC-HC's defaults.
+
+## Later (not started until asked)
+
+- Buffered enhancement (FlashVSR) and offline enhancement (SeedVR2).
+- Frame generation.
+- Bitstreaming and WASAPI exclusive mode.
+- Matching the display's refresh rate.
+- MPC-HC's web interface and command-line switches.
+- Custom shaders, DVD and Blu-ray menus, network streams, translations.
