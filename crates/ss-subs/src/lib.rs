@@ -14,7 +14,7 @@ pub mod ffi;
 pub mod language;
 mod renderer;
 pub mod sidecar;
-mod text;
+pub mod text;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;

@@ -53,11 +53,14 @@ pub enum Act {
     NextAspect,
     AutoCrop,
     Crop,
+    Playlist,
+    NextInList,
+    PreviousInList,
     Quit,
 }
 
 impl Act {
-    pub const ALL: [Act; 44] = [
+    pub const ALL: [Act; 47] = [
         Act::PlayPause,
         Act::BackSmall,
         Act::ForwardSmall,
@@ -101,6 +104,9 @@ impl Act {
         Act::NextAspect,
         Act::AutoCrop,
         Act::Crop,
+        Act::Playlist,
+        Act::NextInList,
+        Act::PreviousInList,
         Act::Quit,
     ];
 
@@ -149,6 +155,9 @@ impl Act {
             Act::NextAspect => "Next aspect ratio",
             Act::AutoCrop => "Black bars cropped on / off",
             Act::Crop => "Crop to a part of the picture / uncrop",
+            Act::Playlist => "Show / hide the playlist",
+            Act::NextInList => "Next in the playlist",
+            Act::PreviousInList => "Previous in the playlist",
             Act::Quit => "Quit",
         }
     }
@@ -230,6 +239,9 @@ const SHARPSIGHT: &[(&str, Act)] = &[
     ("R", Act::NextAspect),
     ("K", Act::AutoCrop),
     ("Shift+C", Act::Crop),
+    ("L", Act::Playlist),
+    ("Ctrl+PageDown", Act::NextInList),
+    ("Ctrl+PageUp", Act::PreviousInList),
 ];
 
 /// MPC-HC's default keys, where it has the same thing (and Sharpsight's own for what it
@@ -271,6 +283,9 @@ const MPC_HC: &[(&str, Act)] = &[
     ("Num8", Act::PanUp),
     ("Num2", Act::PanDown),
     ("Shift+C", Act::Crop),
+    ("L", Act::Playlist),
+    ("Ctrl+PageDown", Act::NextInList),
+    ("Ctrl+PageUp", Act::PreviousInList),
     ("Alt+X", Act::Quit),
 ];
 

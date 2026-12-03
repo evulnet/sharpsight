@@ -4,7 +4,7 @@
 /// The text of a subtitle file, as UTF-8: UTF-8 (with or without a byte-order mark) as it
 /// is, UTF-16 with a byte-order mark decoded, and anything else read as Windows-1252, the
 /// usual encoding of old Western subtitle files.
-pub(crate) fn to_utf8(bytes: &[u8]) -> String {
+pub fn to_utf8(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
         return String::from_utf8_lossy(rest).into_owned();
     }

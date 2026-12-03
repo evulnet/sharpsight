@@ -465,6 +465,9 @@ pub struct Settings {
     pub positions: HashMap<String, Resume>,
     /// Files opened, most recent first (those whose paths are text).
     pub recent: Vec<String>,
+    /// The playlist, in order (paths that are text), and whether its drawer's out.
+    pub playlist: Vec<String>,
+    pub show_playlist: bool,
     pub picture: Picture,
     pub shortcuts: crate::shortcuts::Shortcuts,
     /// What a screenshot's of.
@@ -899,6 +902,8 @@ impl Default for Settings {
             skip_version: None,
             positions: HashMap::new(),
             recent: Vec::new(),
+            playlist: Vec::new(),
+            show_playlist: false,
             picture: Picture::default(),
             shortcuts: Default::default(),
             shot: Default::default(),

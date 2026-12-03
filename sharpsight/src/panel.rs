@@ -52,6 +52,19 @@ pub enum Action {
     DeleteProfile,
     /// The source type for the open video, over the profile's Auto (None: back to Auto).
     SourceType(Option<Family>),
+    /// Play the playlist's entry: on through the list after it, or just it.
+    PlayEntry(usize, bool),
+    /// Add videos, a folder, or the open video, to the playlist.
+    AddToList,
+    AddFolderToList,
+    AddOpenToList,
+    /// Replace the playlist with a playlist file's, or save it as one.
+    OpenList,
+    SaveList,
+    ClearList,
+    RemoveEntry(usize),
+    /// Entry moved to before the one at the second index (the length for the end).
+    MoveEntry(usize, usize),
 }
 
 /// A crop of the user's choosing.
@@ -73,6 +86,9 @@ pub struct SourceView {
 
 /// What the panel shows that isn't a setting.
 pub struct View<'a> {
+    /// The playlist's entry playing, and whether the list's being played through.
+    pub list_current: Option<usize>,
+    pub list_playing: bool,
     /// A crop of the user's: being chosen, or chosen.
     pub crop: CropView,
     pub video: Option<&'a VideoInfo>,
@@ -130,6 +146,8 @@ pub struct DisplayState {
 /// State the panel keeps between frames.
 #[derive(Default)]
 pub struct PanelState {
+    /// The playlist's entry being dragged to another place.
+    list_drag: Option<usize>,
     /// The seek bar's position while it's dragged.
     drag: Option<f64>,
     last_drag_seek: Option<std::time::Instant>,
@@ -176,6 +194,47 @@ fn play_button(ui: &mut Ui, enabled: bool, playing: bool) -> egui::Response {
     r
 }
 
+/// The playlist's small drawn icons.
+#[derive(Clone, Copy)]
+enum Icon {
+    Handle,
+    Play,
+    Remove,
+}
+
+fn icon(ui: &mut Ui, icon: Icon) -> egui::Response {
+    let (sense, size) = match icon {
+        Icon::Handle => (egui::Sense::drag(), egui::vec2(14.0, 18.0)),
+        _ => (egui::Sense::click(), egui::vec2(18.0, 18.0)),
+    };
+    let (rect, r) = ui.allocate_exact_size(size, sense);
+    let style = ui.style().interact(&r);
+    if !matches!(icon, Icon::Handle) && (r.hovered() || r.has_focus()) {
+        ui.painter().rect_filled(rect, 3.0, style.bg_fill);
+    }
+    let (colour, c, p) = (style.fg_stroke.color, rect.center(), ui.painter());
+    match icon {
+        Icon::Handle => {
+            for dy in [-4.0f32, 0.0, 4.0] {
+                p.hline(c.x - 4.5..=c.x + 4.5, c.y + dy, egui::Stroke::new(1.5, colour));
+            }
+        }
+        Icon::Play => {
+            p.add(egui::Shape::convex_polygon(
+                vec![c + egui::vec2(-3.5, -5.0), c + egui::vec2(5.0, 0.0), c + egui::vec2(-3.5, 5.0)],
+                colour,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::Remove => {
+            let k = egui::Stroke::new(1.5, colour);
+            p.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], k);
+            p.line_segment([c + egui::vec2(-4.0, 4.0), c + egui::vec2(4.0, -4.0)], k);
+        }
+    }
+    r
+}
+
 /// The bar along the bottom.
 pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
@@ -210,6 +269,13 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 .clicked()
             {
                 actions.push(Action::Act(Act::Panel));
+            }
+            if ui
+                .selectable_label(s.show_playlist && !v.fullscreen, "Playlist")
+                .on_hover_text(format!("Show or hide the playlist{}", s.shortcuts.hint(Act::Playlist)))
+                .clicked()
+            {
+                actions.push(Action::Act(Act::Playlist));
             }
             if !s.recent.is_empty() {
                 ui.menu_button("Recent", |ui| {
@@ -1582,4 +1648,122 @@ fn presets(ui: &mut Ui, e: &mut Enhance) {
             },
         );
     });
+}
+
+/// The playlist drawer: buttons to fill it and play it, and its entries, dragged by their
+/// handles to reorder.
+pub fn playlist(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    ui.heading("Playlist");
+    let any = !s.playlist.is_empty();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(any, egui::Button::new(if v.list_playing { "Play all again" } else { "Play all" }))
+            .on_hover_text("Play the list from the top, each video after the last")
+            .clicked()
+        {
+            actions.push(Action::PlayEntry(0, true));
+        }
+        if ui.button("Add…").on_hover_text("Add videos, or a playlist's videos, to the end").clicked() {
+            actions.push(Action::AddToList);
+        }
+        if ui.button("Add folder…").on_hover_text("Add the videos in a folder, by name").clicked() {
+            actions.push(Action::AddFolderToList);
+        }
+        if v.video.is_some()
+            && v.list_current.is_none()
+            && ui.button("Add this video").on_hover_text("Add the video that's open to the end").clicked()
+        {
+            actions.push(Action::AddOpenToList);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Open…").on_hover_text("Replace the list with a playlist file's (.m3u8 or .m3u)").clicked() {
+            actions.push(Action::OpenList);
+        }
+        if ui
+            .add_enabled(any, egui::Button::new("Save…"))
+            .on_hover_text("Save the list as a playlist file (.m3u8), for here or other players")
+            .clicked()
+        {
+            actions.push(Action::SaveList);
+        }
+        if ui.add_enabled(any, egui::Button::new("Clear")).clicked() {
+            actions.push(Action::ClearList);
+        }
+    });
+    ui.separator();
+    if !any {
+        ui.label(RichText::new("Add videos, or drop them here.").weak());
+        return;
+    }
+    let accent = ui.visuals().selection.stroke.color;
+    let mut rows: Vec<egui::Rect> = Vec::with_capacity(s.playlist.len());
+    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+        for (i, p) in s.playlist.iter().enumerate() {
+            let path = std::path::Path::new(p);
+            let name = path.file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned());
+            let playing = v.list_current == Some(i);
+            let behind = ui.painter().add(egui::Shape::Noop);
+            let row = ui.horizontal(|ui| {
+                let handle =
+                    icon(ui, Icon::Handle).on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move it");
+                if handle.drag_started() {
+                    st.list_drag = Some(i);
+                }
+                if icon(ui, Icon::Play).on_hover_text("Play just this one").clicked() {
+                    actions.push(Action::PlayEntry(i, false));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon(ui, Icon::Remove).on_hover_text("Take it off the list").clicked() {
+                        actions.push(Action::RemoveEntry(i));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let text = if playing { RichText::new(name).strong() } else { RichText::new(name) };
+                        let label = ui
+                            .add(egui::Label::new(text).truncate().sense(egui::Sense::click()))
+                            .on_hover_text(format!("{p}\nDouble-click to play the list from here"));
+                        if label.double_clicked() {
+                            actions.push(Action::PlayEntry(i, true));
+                        }
+                    });
+                });
+            });
+            if playing {
+                let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+                ui.painter().set(behind, egui::epaint::RectShape::filled(row.response.rect.expand(1.0), 3.0, fill));
+            }
+            rows.push(row.response.rect);
+        }
+        // Being dragged: a line where it'd go, and moved there when it's let go.
+        if let Some(from) = st.list_drag {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let to = ui
+                .ctx()
+                .pointer_latest_pos()
+                .map(|p| rows.iter().position(|r| p.y < r.center().y).unwrap_or(rows.len()));
+            if let (Some(to), Some(first), Some(last)) = (to, rows.first(), rows.last()) {
+                let y = rows.get(to).map_or(last.bottom(), |r| r.top());
+                ui.painter().hline(first.x_range(), y, egui::Stroke::new(2.0, accent));
+                if !ui.input(|i| i.pointer.any_down()) {
+                    if to != from && to != from + 1 {
+                        actions.push(Action::MoveEntry(from, to));
+                    }
+                    st.list_drag = None;
+                }
+            }
+            if !ui.input(|i| i.pointer.any_down()) {
+                st.list_drag = None;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!(
+            "Double-click one to play on from it. {} and {} for the next and the one before.",
+            s.shortcuts.keys_for(Act::NextInList).first().map_or("", |k| k.as_str()),
+            s.shortcuts.keys_for(Act::PreviousInList).first().map_or("", |k| k.as_str())
+        ))
+        .weak()
+        .small(),
+    );
 }

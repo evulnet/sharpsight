@@ -16,6 +16,7 @@ mod enginetest;
 mod interop;
 mod panel;
 mod player;
+mod playlist;
 mod refresh;
 mod register;
 mod render;

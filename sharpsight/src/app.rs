@@ -283,6 +283,10 @@ pub struct Ui {
     /// Screenshots asked for, taken in turn (one may wait for the original).
     pending_shot: std::collections::VecDeque<ShotKind>,
     sent_crop: Option<bool>,
+    /// Playing the playlist through: where it's up to.
+    list: Option<crate::playlist::Cursor>,
+    /// The video's ended, and the playlist goes on to the next.
+    list_ended: bool,
     /// A crop of the user's choosing, for this video only: fractions of the picture (its own
     /// way up), left, top, width, height. Only it is converted and enhanced.
     region: Option<[f32; 4]>,
@@ -311,7 +315,7 @@ impl ApplicationHandler<Wake> for App {
         match Ui::new(el, self.proxy.clone()) {
             Ok(mut ui) => {
                 if let Some(f) = self.file.take() {
-                    ui.open(&f);
+                    ui.open_any(&f);
                 }
                 self.ui = Some(ui);
             }
@@ -361,9 +365,7 @@ impl ApplicationHandler<Wake> for App {
                 ui.display.resize(size.width, size.height);
                 ui.host.request_redraw();
             }
-            WindowEvent::DroppedFile(path) => {
-                ui.open(&path);
-            }
+            WindowEvent::DroppedFile(path) => ui.dropped(path),
             // Let go of the key held for the original, whatever has the keyboard now.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Released && ui.hold == Some(event.physical_key) =>
@@ -613,6 +615,8 @@ impl Ui {
             keys: Default::default(),
             pending_shot: Default::default(),
             sent_crop: None,
+            list: None,
+            list_ended: false,
             region: None,
             sent_region: None,
             choosing: None,
@@ -947,10 +951,11 @@ impl Ui {
                     "ogv", "3gp",
                 ],
             )
+            .add_filter("Playlists", &["m3u8", "m3u"])
             .add_filter("All files", &["*"])
             .pick_file();
         if let Some(p) = picked {
-            self.open(&p);
+            self.open_any(&p);
         }
     }
 
@@ -1001,6 +1006,97 @@ impl Ui {
             }
         }
         self.host.request_redraw();
+    }
+
+    /// Opens what's asked for by the user (a file, a folder, a playlist file): a video on its
+    /// own, or a folder or playlist into the playlist, played through.
+    pub fn open_any(&mut self, path: &Path) {
+        if crate::playlist::is_playlist(path) {
+            self.load_list(path, true);
+        } else if path.is_dir() {
+            let at = self.settings.playlist.len();
+            self.add_to_list(&[path.to_path_buf()]);
+            if self.settings.playlist.len() > at {
+                self.settings.show_playlist = true;
+                self.play_entry(at, true);
+            }
+        } else {
+            self.list = None;
+            self.open(path);
+        }
+    }
+
+    /// A file dropped on the window: added to the playlist when that's out (and played, if
+    /// nothing is), else opened.
+    fn dropped(&mut self, path: PathBuf) {
+        if self.settings.show_playlist && !self.host.fullscreen() && !crate::playlist::is_playlist(&path) {
+            let at = self.settings.playlist.len();
+            self.add_to_list(&[path]);
+            if self.media.is_none() && self.settings.playlist.len() > at {
+                self.play_entry(at, true);
+            }
+        } else {
+            self.open_any(&path);
+        }
+    }
+
+    /// Adds videos (and folders' and playlists' videos) to the end of the playlist.
+    fn add_to_list(&mut self, paths: &[PathBuf]) {
+        let videos = crate::playlist::expand(paths);
+        let n = videos.len();
+        self.settings.playlist.extend(videos.iter().filter_map(|p| p.to_str().map(str::to_owned)));
+        if n == 0 {
+            self.say("No videos there");
+        }
+    }
+
+    /// The playlist replaced by a playlist file's; played from the top if `play`.
+    fn load_list(&mut self, path: &Path, play: bool) {
+        match crate::playlist::read(path) {
+            Ok(entries) => {
+                self.settings.playlist = entries.iter().filter_map(|p| p.to_str().map(str::to_owned)).collect();
+                self.settings.show_playlist = true;
+                self.list = None;
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.say(format!("Playlist {name}: {} videos", self.settings.playlist.len()));
+                if play && !self.settings.playlist.is_empty() {
+                    self.play_entry(0, true);
+                }
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Plays the playlist's entry `i`: on through the list after it if `all`.
+    fn play_entry(&mut self, i: usize, all: bool) {
+        let Some(p) = self.settings.playlist.get(i).map(PathBuf::from) else { return };
+        self.open(&p);
+        self.list = all.then(|| crate::playlist::Cursor::at(i));
+    }
+
+    /// The playlist's entry for the open video: where the list's up to, or else where it is
+    /// in the list.
+    fn list_here(&self) -> Option<crate::playlist::Cursor> {
+        self.list.or_else(|| {
+            let path = self.media.as_ref()?.path.to_str()?;
+            self.settings.playlist.iter().position(|p| p == path).map(crate::playlist::Cursor::at)
+        })
+    }
+
+    /// On to the next of the playlist, or back to the one before.
+    fn list_step(&mut self, forward: bool) {
+        let Some(c) = self.list_here() else {
+            if !self.settings.playlist.is_empty() {
+                self.play_entry(0, true);
+            }
+            return;
+        };
+        let to = if forward { Some(c.next) } else { c.current.unwrap_or(c.next).checked_sub(1) };
+        match to.filter(|&i| i < self.settings.playlist.len()) {
+            Some(i) => self.play_entry(i, true),
+            None if forward => self.say("That was the last in the playlist"),
+            None => self.say("That's the first in the playlist"),
+        }
     }
 
     /// Starts choosing a crop (paused), or stops choosing, or uncrops.
@@ -1143,6 +1239,15 @@ impl Ui {
             }
             Act::Fullscreen => self.toggle_fullscreen(),
             Act::Crop => self.crop_or_uncrop(),
+            Act::Playlist => {
+                if self.host.fullscreen() {
+                    self.say("The playlist's shown in a window (leave full screen for it)");
+                } else {
+                    s.show_playlist = !s.show_playlist;
+                }
+            }
+            Act::NextInList => self.list_step(true),
+            Act::PreviousInList => self.list_step(false),
             Act::LeaveFullscreen if self.choosing.is_some() => self.crop_or_uncrop(),
             Act::LeaveFullscreen => {
                 if self.host.fullscreen() {
@@ -1381,6 +1486,7 @@ impl Ui {
             m.player.playing = false;
             m.player.clock.run(false);
             m.engine.send(Command::Play(false));
+            self.list_ended = self.list.is_some();
         }
     }
 
@@ -1444,6 +1550,16 @@ impl Ui {
     pub fn redraw(&mut self) -> Result<()> {
         let started = Instant::now();
         self.take_frames();
+        if std::mem::take(&mut self.list_ended)
+            && let Some(c) = self.list
+        {
+            if c.next < self.settings.playlist.len() {
+                self.play_entry(c.next, true);
+            } else {
+                self.list = None;
+                self.say("End of the playlist");
+            }
+        }
         self.screenshot();
 
         let raw = self.host.take_input();
@@ -1467,7 +1583,10 @@ impl Ui {
         let thumb = self.thumb();
         let panel_open = self.panel_open();
         let output = {
+            let list_here = self.list_here();
             let view = panel::View {
+                list_current: list_here.and_then(|c| c.current),
+                list_playing: self.list.is_some(),
                 crop: match (self.choosing, self.region) {
                     (Some(_), _) => panel::CropView::Choosing,
                     (None, Some(_)) => panel::CropView::Cropped,
@@ -1517,6 +1636,11 @@ impl Ui {
                     egui::Panel::bottom("controls").show(ui, |ui| {
                         panel::controls(ui, &view, settings, state, &mut actions);
                     });
+                    if settings.show_playlist {
+                        egui::Panel::left("playlist").default_size(280.0).resizable(true).show(ui, |ui| {
+                            panel::playlist(ui, &view, settings, state, &mut actions);
+                        });
+                    }
                     if settings.show_panel {
                         egui::Panel::right("enhance").default_size(PANEL_WIDTH).resizable(true).show(ui, |ui| {
                             panel::enhance(ui, &view, settings, state, &mut actions);
@@ -1738,7 +1862,71 @@ impl Ui {
                     *self.update.lock().unwrap() = None;
                 }
                 Action::Act(a) => self.act(a),
-                Action::OpenPath(p) => self.open(&p),
+                Action::OpenPath(p) => self.open_any(&p),
+                Action::PlayEntry(i, all) => self.play_entry(i, all),
+                Action::AddToList => {
+                    let mut exts: Vec<&str> = crate::playlist::VIDEOS.to_vec();
+                    exts.extend(["m3u8", "m3u"]);
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Add to the playlist")
+                        .add_filter("Videos and playlists", &exts)
+                        .add_filter("All files", &["*"])
+                        .pick_files();
+                    if let Some(files) = picked {
+                        self.add_to_list(&files);
+                    }
+                }
+                Action::AddFolderToList => {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Add a folder's videos").pick_folder() {
+                        self.add_to_list(&[dir]);
+                    }
+                }
+                Action::AddOpenToList => {
+                    if let Some(p) = self.media.as_ref().map(|m| m.path.clone()) {
+                        self.add_to_list(&[p]);
+                    }
+                }
+                Action::OpenList => {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Open a playlist")
+                        .add_filter("Playlists", &["m3u8", "m3u"])
+                        .pick_file();
+                    if let Some(p) = picked {
+                        self.load_list(&p, self.media.is_none());
+                    }
+                }
+                Action::SaveList => {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Save the playlist")
+                        .set_file_name("Playlist.m3u8")
+                        .add_filter("Playlist", &["m3u8", "m3u"])
+                        .save_file();
+                    if let Some(p) = picked {
+                        let entries: Vec<PathBuf> = self.settings.playlist.iter().map(PathBuf::from).collect();
+                        match crate::playlist::write(&p, &entries) {
+                            Ok(()) => self.say(format!("Saved the playlist ({} videos)", entries.len())),
+                            Err(e) => self.error = Some(format!("{e:#}")),
+                        }
+                    }
+                }
+                Action::ClearList => {
+                    self.settings.playlist.clear();
+                    self.list = None;
+                }
+                Action::RemoveEntry(i) if i < self.settings.playlist.len() => {
+                    self.settings.playlist.remove(i);
+                    if let Some(c) = &mut self.list {
+                        c.removed(i);
+                    }
+                }
+                Action::RemoveEntry(_) => {}
+                Action::MoveEntry(from, to) if from < self.settings.playlist.len() => {
+                    let at = crate::playlist::move_entry(&mut self.settings.playlist, from, to);
+                    if let Some(c) = &mut self.list {
+                        c.moved(from, at);
+                    }
+                }
+                Action::MoveEntry(..) => {}
                 Action::Profile(name) => {
                     if self.settings.use_profile(&name) {
                         self.profile_changed();
@@ -2210,7 +2398,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     if let Some(f) = a.wipe {
         ui.wipe = f;
     }
-    ui.open(&a.file);
+    ui.open_any(&a.file);
     let mut steps = a.script.iter().map(|s| parse_step(s)).collect::<Result<Vec<_>>>()?;
     steps.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut steps = std::collections::VecDeque::from(steps);
