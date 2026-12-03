@@ -526,7 +526,8 @@ impl Ui {
         Ok(Self::with(host, display, egui::Context::default(), settings))
     }
 
-    fn with(host: Host, display: Display, egui: egui::Context, settings: Settings) -> Self {
+    fn with(host: Host, display: Display, egui: egui::Context, mut settings: Settings) -> Self {
+        settings.settle_profiles();
         egui.set_visuals(egui::Visuals::dark());
         // Ctrl +/- are the picture's zoom, not the controls'.
         egui.options_mut(|o| o.zoom_with_keyboard = false);
@@ -581,6 +582,14 @@ impl Ui {
         self.remember_position();
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
+        // The profile it was played with last time; a new one keeps the one in use.
+        if let Some(name) = self.settings.file_profile(path).map(str::to_owned)
+            && name != self.settings.profile
+        {
+            self.settings.use_profile(&name);
+            log::info!("profile: {name} (as this file was last played)");
+        }
+        self.settings.played_with_profile(path);
         // Each file starts with its sound in step, and fitted.
         self.settings.audio_delay = 0.0;
         let p = &mut self.settings.picture;
@@ -830,6 +839,16 @@ impl Ui {
             a.seeked();
         }
         self.host.request_redraw();
+    }
+
+    /// Another profile's in use: the open file remembers it, and its settings take effect.
+    fn profile_changed(&mut self) {
+        if let Some(path) = self.media.as_ref().map(|m| m.path.clone()) {
+            self.settings.played_with_profile(&path);
+        }
+        self.check_screen(true);
+        self.refresh();
+        self.say(format!("Profile: {}", self.settings.profile));
     }
 
     /// While paused, shows the current picture again with the latest settings.
@@ -1517,6 +1536,28 @@ impl Ui {
                 }
                 Action::Act(a) => self.act(a),
                 Action::OpenPath(p) => self.open(&p),
+                Action::Profile(name) => {
+                    if self.settings.use_profile(&name) {
+                        self.profile_changed();
+                    }
+                }
+                Action::NewProfile(name) => {
+                    if self.settings.new_profile(&name) {
+                        self.profile_changed();
+                    }
+                }
+                Action::RenameProfile(name) => {
+                    if self.settings.rename_profile(&name) {
+                        self.say(format!("Profile renamed: {name}"));
+                    }
+                }
+                Action::DeleteProfile => {
+                    let gone = self.settings.profile.clone();
+                    if self.settings.delete_profile() {
+                        self.profile_changed();
+                        self.say(format!("Deleted \"{gone}\"; now {}", self.settings.profile));
+                    }
+                }
                 Action::ForgetPositions => {
                     self.settings.positions.clear();
                     self.say("Forgot where every file was left");

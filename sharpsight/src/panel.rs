@@ -6,7 +6,7 @@ use sharpsight_vfx::Level;
 
 use crate::engine::FrameInfo;
 use crate::settings::{
-    ASPECTS, Enhance, Family, OutputSize, Preset, RestoreKind, SPEEDS, Settings, ZOOM, builtin_presets, delay_label,
+    ASPECTS, Enhance, Family, OutputSize, RestoreKind, SPEEDS, Settings, ZOOM, builtin_presets, delay_label,
     speed_label,
 };
 use crate::shortcuts::{Act, KeyPreset};
@@ -42,6 +42,14 @@ pub enum Action {
     Unregister,
     /// Don't mention this release again.
     SkipUpdate(String),
+    /// Switch to this profile.
+    Profile(String),
+    /// A new profile with this name, from the settings in use.
+    NewProfile(String),
+    /// The profile in use renamed.
+    RenameProfile(String),
+    /// The profile in use deleted.
+    DeleteProfile,
 }
 
 /// What the panel shows that isn't a setting.
@@ -103,7 +111,11 @@ pub struct PanelState {
     /// The seek bar's position while it's dragged.
     drag: Option<f64>,
     last_drag_seek: Option<std::time::Instant>,
-    preset_name: String,
+    /// A profile's name being typed: for a new one, or (`renaming`) the one in use.
+    profile_name: Option<String>,
+    renaming: bool,
+    /// Asking whether to delete the profile in use.
+    deleting: bool,
     /// The language fields as typed, until they're left.
     audio_langs: Option<String>,
     sub_langs: Option<String>,
@@ -1194,6 +1206,8 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
 }
 
 fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    profiles(ui, s, st, actions);
+    ui.add_space(6.0);
     ui.heading("Enhance");
     let vsr_missing = v.frame.and_then(|f| f.vsr_error.as_deref()).is_some_and(|e| e.contains("isn't set up"));
     if vsr_missing || v.setup.is_some() {
@@ -1215,7 +1229,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
     let e = &mut s.enhance;
     ui.add_enabled_ui(e.enabled, |ui| {
-        presets(ui, e, &mut s.presets, st);
+        presets(ui, e);
 
         ui.checkbox(&mut e.auto, "Auto: the best the GPU keeps up with").on_hover_text(
             "Chooses VSR's level, and frame generation's quality, as it plays: the best that leaves the \
@@ -1326,15 +1340,81 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
     );
 }
 
-fn presets(ui: &mut Ui, e: &mut Enhance, mine: &mut Vec<Preset>, st: &mut PanelState) {
-    let builtin = builtin_presets();
-    let current = builtin.iter().chain(mine.iter()).find(|p| p.enhance.same_as(e)).map(|p| p.name.clone());
+/// The profiles: which is in use, and making, renaming and deleting them.
+fn profiles(ui: &mut Ui, s: &Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        ui.label("Preset");
+        ui.label("Profile").on_hover_text(
+            "A profile keeps the enhancement, deinterlacing, HDR and black-bar settings. Changes go into \
+             the one in use. Each video remembers the profile it was played with, and a new one gets the \
+             last one used.",
+        );
+        egui::ComboBox::from_id_salt("profile").selected_text(&s.profile).show_ui(ui, |ui| {
+            for p in &s.profiles {
+                if ui.selectable_label(p.name == s.profile, &p.name).clicked() && p.name != s.profile {
+                    actions.push(Action::Profile(p.name.clone()));
+                    st.deleting = false;
+                }
+            }
+        });
+        if ui.small_button("New").on_hover_text("A new profile, starting from these settings").clicked() {
+            (st.profile_name, st.renaming, st.deleting) = (Some(String::new()), false, false);
+        }
+        if ui.small_button("Rename").clicked() {
+            (st.profile_name, st.renaming, st.deleting) = (Some(s.profile.clone()), true, false);
+        }
+        if ui.add_enabled(s.profiles.len() > 1, egui::Button::new("Delete").small()).clicked() {
+            (st.profile_name, st.deleting) = (None, true);
+        }
+    });
+    if st.deleting {
+        ui.horizontal(|ui| {
+            ui.label(format!("Delete \"{}\"?", s.profile));
+            if ui.small_button("Delete").clicked() {
+                actions.push(Action::DeleteProfile);
+                st.deleting = false;
+            }
+            if ui.small_button("Keep").clicked() {
+                st.deleting = false;
+            }
+        });
+    }
+    let renaming = st.renaming;
+    if let Some(name) = &mut st.profile_name {
+        let mut done = false;
+        ui.horizontal(|ui| {
+            let edit = ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(140.0));
+            let typed = name.trim().to_string();
+            let taken = s.profiles.iter().any(|p| p.name == typed);
+            let ok = !typed.is_empty() && !taken;
+            let go = ui.add_enabled(ok, egui::Button::new(if renaming { "Rename" } else { "Make" }).small()).clicked()
+                || (ok && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go {
+                actions.push(if renaming { Action::RenameProfile(typed) } else { Action::NewProfile(typed) });
+                done = true;
+            }
+            if ui.small_button("Cancel").clicked() {
+                done = true;
+            }
+            if taken && !(renaming && name.trim() == s.profile) {
+                ui.label(RichText::new("taken").weak());
+            }
+        });
+        if done {
+            st.profile_name = None;
+        }
+    }
+}
+
+/// The built-in presets: starting points, applied to the profile in use.
+fn presets(ui: &mut Ui, e: &mut Enhance) {
+    let builtin = builtin_presets();
+    let current = builtin.iter().find(|p| p.enhance.same_as(e)).map(|p| p.name.clone());
+    ui.horizontal(|ui| {
+        ui.label("Preset").on_hover_text("Starting points: picking one changes the profile in use.");
         egui::ComboBox::from_id_salt("preset").selected_text(current.as_deref().unwrap_or("Custom")).show_ui(
             ui,
             |ui| {
-                for p in builtin.iter().chain(mine.iter()) {
+                for p in &builtin {
                     if ui.selectable_label(current.as_deref() == Some(&p.name), &p.name).clicked() {
                         let (enabled, hdr, frame_gen, auto) = (e.enabled, e.hdr, e.frame_gen, e.auto);
                         *e = p.enhance.clone();
@@ -1343,22 +1423,5 @@ fn presets(ui: &mut Ui, e: &mut Enhance, mine: &mut Vec<Preset>, st: &mut PanelS
                 }
             },
         );
-        if let Some(name) = &current
-            && let Some(i) = mine.iter().position(|p| &p.name == name)
-            && ui.small_button("Delete").clicked()
-        {
-            mine.remove(i);
-        }
     });
-    if current.is_none() {
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut st.preset_name).hint_text("Name").desired_width(120.0));
-            let name = st.preset_name.trim().to_string();
-            if ui.add_enabled(!name.is_empty(), egui::Button::new("Save as preset")).clicked() {
-                mine.retain(|p| p.name != name);
-                mine.push(Preset { name, enhance: e.clone() });
-                st.preset_name.clear();
-            }
-        });
-    }
 }

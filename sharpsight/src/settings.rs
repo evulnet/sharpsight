@@ -271,8 +271,16 @@ pub fn builtin_presets() -> Vec<Preset> {
 #[serde(default)]
 pub struct Settings {
     pub enhance: Enhance,
-    /// The user's own presets (the built-in ones aren't stored).
+    /// Presets saved by earlier versions: read, and made into profiles.
+    #[serde(skip_serializing)]
     pub presets: Vec<Preset>,
+    /// The user's profiles. The values of the one in use (`profile`) are the live ones
+    /// (`enhance`, `deinterlace`, `hdr_output`, `picture.auto_crop`), and they're written
+    /// back into it on saving or switching.
+    pub profiles: Vec<Profile>,
+    pub profile: String,
+    /// The profile each file was last played with, by path (the most recent `RESUME_KEPT`).
+    pub file_profiles: HashMap<String, FileProfile>,
     pub volume: f32,
     pub muted: bool,
     pub show_panel: bool,
@@ -358,6 +366,48 @@ pub fn delay_label(d: f64) -> String {
 
 fn one() -> f64 {
     1.0
+}
+
+/// What a profile holds: how the picture's made and shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub enhance: Enhance,
+    pub deinterlace: Deinterlace,
+    pub hdr_output: HdrOutput,
+    pub auto_crop: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Settings::default().look()
+    }
+}
+
+/// A named look.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub look: Look,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self { name: DEFAULT_PROFILE.into(), look: Look::default() }
+    }
+}
+
+/// The profile there is before the user makes their own.
+pub const DEFAULT_PROFILE: &str = "Default";
+
+/// The profile a file was played with.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileProfile {
+    pub name: String,
+    /// When, as a count (bigger is later).
+    pub used: u64,
 }
 
 /// Where a file was left.
@@ -502,6 +552,124 @@ impl Settings {
 }
 
 impl Settings {
+    /// The live values a profile holds.
+    pub fn look(&self) -> Look {
+        Look {
+            enhance: self.enhance.clone(),
+            deinterlace: self.deinterlace,
+            hdr_output: self.hdr_output,
+            auto_crop: self.picture.auto_crop,
+        }
+    }
+
+    fn set_look(&mut self, l: &Look) {
+        self.enhance = l.enhance.clone();
+        self.deinterlace = l.deinterlace;
+        self.hdr_output = l.hdr_output;
+        self.picture.auto_crop = l.auto_crop;
+    }
+
+    /// After loading: a profile for the live values if there's none in use, and presets
+    /// from earlier versions made into profiles.
+    pub fn settle_profiles(&mut self) {
+        if self.profile.trim().is_empty() {
+            self.profile = DEFAULT_PROFILE.into();
+        }
+        self.store_profile();
+        for p in std::mem::take(&mut self.presets) {
+            if !self.profiles.iter().any(|q| q.name == p.name) {
+                let look = Look { enhance: p.enhance, ..self.look() };
+                self.profiles.push(Profile { name: p.name, look });
+            }
+        }
+    }
+
+    /// The live values written into the profile in use (made, if it's not there).
+    pub fn store_profile(&mut self) {
+        let look = self.look();
+        match self.profiles.iter_mut().find(|p| p.name == self.profile) {
+            Some(p) => p.look = look,
+            None => self.profiles.push(Profile { name: self.profile.clone(), look }),
+        }
+    }
+
+    /// Switches to the profile `name`, keeping the one in use's values first. False if
+    /// there's no such profile.
+    pub fn use_profile(&mut self, name: &str) -> bool {
+        if name == self.profile {
+            return true;
+        }
+        let Some(look) = self.profiles.iter().find(|p| p.name == name).map(|p| p.look.clone()) else {
+            return false;
+        };
+        self.store_profile();
+        self.set_look(&look);
+        self.profile = name.into();
+        true
+    }
+
+    /// A new profile, `name`, starting from the values in use, and switched to. False if
+    /// the name's empty or taken.
+    pub fn new_profile(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.profiles.iter().any(|p| p.name == name) {
+            return false;
+        }
+        self.store_profile();
+        self.profiles.push(Profile { name: name.into(), look: self.look() });
+        self.profile = name.into();
+        true
+    }
+
+    /// Renames the profile in use. False if the name's empty or taken.
+    pub fn rename_profile(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.profiles.iter().any(|p| p.name == name) {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.profile, name.into());
+        for p in self.profiles.iter_mut().filter(|p| p.name == old) {
+            p.name = name.into();
+        }
+        for f in self.file_profiles.values_mut().filter(|f| f.name == old) {
+            f.name = name.into();
+        }
+        true
+    }
+
+    /// Deletes the profile in use, switching to the one before it. False for the last one.
+    pub fn delete_profile(&mut self) -> bool {
+        let Some(i) = self.profiles.iter().position(|p| p.name == self.profile) else { return false };
+        if self.profiles.len() < 2 {
+            return false;
+        }
+        let gone = self.profiles.remove(i);
+        let next = self.profiles[i.saturating_sub(1)].clone();
+        self.set_look(&next.look);
+        self.profile = next.name;
+        self.file_profiles.retain(|_, f| f.name != gone.name);
+        true
+    }
+
+    /// The profile `video` was last played with, if it's still there.
+    pub fn file_profile(&self, video: &Path) -> Option<&str> {
+        let name = &self.file_profiles.get(&*video.to_string_lossy())?.name;
+        self.profiles.iter().any(|p| &p.name == name).then_some(name.as_str())
+    }
+
+    /// Remembers `video` is played with the profile in use.
+    pub fn played_with_profile(&mut self, video: &Path) {
+        let used = self.file_profiles.values().map(|f| f.used).max().unwrap_or(0) + 1;
+        self.file_profiles
+            .insert(video.to_string_lossy().into_owned(), FileProfile { name: self.profile.clone(), used });
+        while self.file_profiles.len() > RESUME_KEPT {
+            let Some(oldest) = self.file_profiles.iter().min_by_key(|(_, f)| f.used).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.file_profiles.remove(&oldest);
+        }
+    }
+
     /// Where `video` was left, if it's worth going back to.
     pub fn resume_at(&self, video: &Path) -> Option<f64> {
         let at = self.positions.get(&*video.to_string_lossy())?.secs;
@@ -540,6 +708,9 @@ impl Default for Settings {
         Self {
             enhance: Enhance::default(),
             presets: Vec::new(),
+            profiles: Vec::new(),
+            profile: DEFAULT_PROFILE.into(),
+            file_profiles: HashMap::new(),
             volume: 1.0,
             muted: false,
             show_panel: true,
@@ -589,13 +760,15 @@ impl Settings {
     /// The saved settings, or the defaults (with a warning if the file is broken).
     pub fn load() -> Self {
         let path = Self::path();
-        match std::fs::read_to_string(&path) {
+        let mut settings: Self = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 log::warn!("ignoring {}: {e}", path.display());
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        settings.settle_profiles();
+        settings
     }
 
     pub fn save(&self) {
@@ -604,7 +777,10 @@ impl Settings {
             std::fs::create_dir_all(config_dir())?;
             // Written aside, then moved over, so a crash mid-write can't lose the settings.
             let tmp = path.with_extension("toml.new");
-            std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+            // With the profile in use's latest values in it.
+            let mut s = self.clone();
+            s.store_profile();
+            std::fs::write(&tmp, toml::to_string_pretty(&s)?)?;
             std::fs::rename(&tmp, &path)?;
             Ok(())
         };
@@ -624,7 +800,9 @@ mod tests {
         s.night = true;
         s.enhance.restore.kind = RestoreKind::Deblur;
         s.enhance.output = OutputSize::Scale(2.5);
-        s.presets.push(Preset { name: "mine".into(), enhance: s.enhance.clone() });
+        s.settle_profiles();
+        assert!(s.new_profile("mine"));
+        s.played_with_profile(Path::new("/v/a.mkv"));
         let text = toml::to_string_pretty(&s).unwrap();
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
     }
@@ -635,6 +813,70 @@ mod tests {
         assert_eq!(s.volume, 0.5);
         assert!(!s.enhance.enabled);
         assert_eq!(s.enhance.upscale, Upscale::default());
+    }
+
+    #[test]
+    fn profiles_keep_their_own_values() {
+        let mut s = Settings::default();
+        s.settle_profiles();
+        assert_eq!(s.profiles.len(), 1);
+        s.enhance.sharpen = 0.3;
+        assert!(s.new_profile("Anime"));
+        assert!(!s.new_profile("Anime"), "a taken name");
+        assert!(!s.new_profile("  "), "an empty name");
+        s.enhance.sharpen = 0.8;
+        s.picture.auto_crop = true;
+        assert!(s.use_profile(DEFAULT_PROFILE));
+        assert_eq!((s.enhance.sharpen, s.picture.auto_crop), (0.3, false));
+        assert!(s.use_profile("Anime"));
+        assert_eq!((s.enhance.sharpen, s.picture.auto_crop), (0.8, true));
+        assert!(!s.use_profile("Nope"));
+        // Saved and read back, the one in use has its latest values.
+        s.enhance.sharpen = 0.9;
+        let mut saved = s.clone();
+        saved.store_profile();
+        let mut back: Settings = toml::from_str(&toml::to_string_pretty(&saved).unwrap()).unwrap();
+        back.settle_profiles();
+        assert_eq!(back.profile, "Anime");
+        assert_eq!(back.enhance.sharpen, 0.9);
+        assert!(back.use_profile(DEFAULT_PROFILE));
+        assert_eq!(back.enhance.sharpen, 0.3);
+    }
+
+    #[test]
+    fn files_remember_their_profile() {
+        let mut s = Settings::default();
+        s.settle_profiles();
+        let (a, b) = (Path::new("/v/a.mkv"), Path::new("/v/b.mkv"));
+        s.played_with_profile(a);
+        assert!(s.new_profile("Film"));
+        s.played_with_profile(b);
+        assert_eq!(s.file_profile(a), Some(DEFAULT_PROFILE));
+        assert_eq!(s.file_profile(b), Some("Film"));
+        assert_eq!(s.file_profile(Path::new("/v/new.mkv")), None);
+        assert!(s.rename_profile("Films"));
+        assert_eq!(s.file_profile(b), Some("Films"));
+        // Deleted: back to the one before, and the files that used it forget it.
+        assert!(s.delete_profile());
+        assert_eq!(s.profile, DEFAULT_PROFILE);
+        assert_eq!(s.file_profile(b), None);
+        assert!(!s.delete_profile(), "the last one stays");
+        for i in 0..RESUME_KEPT + 5 {
+            s.played_with_profile(Path::new(&format!("/v/{i}.mkv")));
+        }
+        assert_eq!(s.file_profiles.len(), RESUME_KEPT);
+    }
+
+    #[test]
+    fn old_presets_become_profiles() {
+        let mut s = Settings::default();
+        let e = Enhance { sharpen: 0.5, ..Enhance::default() };
+        s.presets.push(Preset { name: "Mine".into(), enhance: e });
+        s.settle_profiles();
+        assert!(s.presets.is_empty());
+        assert!(s.use_profile("Mine"));
+        assert_eq!(s.enhance.sharpen, 0.5);
+        assert!(!toml::to_string(&s).unwrap().contains("[[presets]]"));
     }
 
     #[test]
