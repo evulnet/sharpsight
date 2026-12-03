@@ -478,6 +478,11 @@ fn playback(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) 
             }
         });
     });
+    ui.checkbox(&mut s.variable_refresh, "Variable refresh (G-Sync / FreeSync)").on_hover_text(
+        "Each frame goes to the display when it's due, rather than at its next refresh: with G-Sync or \
+         FreeSync on, the display refreshes then, so 25 fps doesn't judder on a 144 Hz display. Leave \
+         off without it (frames would wait for the fixed refresh anyway).",
+    );
     ui.horizontal(|ui| {
         ui.checkbox(&mut s.resume, "Pick up where I left off")
             .on_hover_text("Each file starts where it was last stopped (unless that was near its start or end).");
@@ -1035,7 +1040,7 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
         ui.label(RichText::new("mean ms").strong());
         ui.label(RichText::new("95% ms").strong());
         ui.end_row();
-        let rows: [(&str, Option<Timing>, &str); 10] = [
+        let rows: [(&str, Option<Timing>, &str); 11] = [
             ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
             ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
             ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
@@ -1046,9 +1051,15 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
             ("Readback", sm.readback, "Copying the result for display"),
             ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
             ("Display", sm.display, "Drawing the window (CPU time)"),
+            (
+                "Shown late",
+                sm.pacing,
+                "How long after it was due each new frame was presented: up to a refresh at a fixed \
+                 refresh rate, near none with variable refresh (G-Sync, FreeSync)",
+            ),
         ];
         for (name, t, hint) in rows {
-            if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR" | "Frame gen") {
+            if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR" | "Frame gen" | "Shown late") {
                 continue;
             }
             let (a, b) = ms(t);

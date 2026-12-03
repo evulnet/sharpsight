@@ -299,6 +299,9 @@ pub struct Settings {
     pub night: bool,
     /// Pick up each file where it was left.
     pub resume: bool,
+    /// The display has variable refresh (G-Sync, FreeSync) on: each frame's drawn when it's
+    /// due, so the display refreshes then, rather than at its own fixed rate.
+    pub variable_refresh: bool,
     /// Where each file was left, by path (the most recent `RESUME_KEPT`).
     pub positions: HashMap<String, Resume>,
     /// Files opened, most recent first (those whose paths are text).
@@ -543,6 +546,7 @@ impl Default for Settings {
             audio_delay: 0.0,
             night: false,
             resume: true,
+            variable_refresh: false,
             positions: HashMap::new(),
             recent: Vec::new(),
             picture: Picture::default(),

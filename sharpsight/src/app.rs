@@ -193,6 +193,10 @@ pub struct Ui {
     sent_screen: Option<engine::Screen>,
     /// When the display was last looked at, and the playing speed then.
     screen_checked: Option<(Instant, f64)>,
+    /// The time of a new picture going on screen this draw (to see how late it's presented).
+    shown_pts: Option<f64>,
+    /// How long drawing takes (smoothed), so pacing by frames wakes that much early.
+    draw_ms: f32,
     /// A message over the video, and when it was put up.
     osd: Option<(String, Instant)>,
     /// The keys, as last worked out from the settings.
@@ -238,7 +242,12 @@ impl ApplicationHandler<Wake> for App {
                 m.engine.send(Command::RetrySdk);
                 ui.refresh();
             }
-            ui.host.request_redraw();
+            if ui.paced_by_frames() && !matches!(w, Wake::Setup) {
+                // Drawn when it's due (see about_to_wait), not as it comes.
+                ui.receive_frames();
+            } else {
+                ui.host.request_redraw();
+            }
         }
     }
 
@@ -294,8 +303,19 @@ impl ApplicationHandler<Wake> for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(ui) = &mut self.ui else { return };
-        // Playing: draw every refresh (presenting waits for vsync).
-        if ui.media.as_ref().is_some_and(|m| m.player.playing) {
+        if ui.paced_by_frames() {
+            // Variable refresh: drawn when the next frame's due, so the display refreshes
+            // then; with none queued, when the engine sends one.
+            match ui.next_due() {
+                Some(due) if due > Instant::now() + Duration::from_micros(500) => {
+                    el.set_control_flow(ControlFlow::WaitUntil(due));
+                    return;
+                }
+                Some(_) => ui.host.request_redraw(),
+                None => {}
+            }
+        } else if ui.media.as_ref().is_some_and(|m| m.player.playing) {
+            // Playing: draw every refresh (presenting waits for vsync).
             ui.host.request_redraw();
         }
         el.set_control_flow(ControlFlow::Wait);
@@ -467,6 +487,8 @@ impl Ui {
             display_state: panel::DisplayState::default(),
             sent_screen: None,
             screen_checked: None,
+            shown_pts: None,
+            draw_ms: 0.0,
             osd: None,
             keys: Default::default(),
             pending_shot: Default::default(),
@@ -1037,7 +1059,22 @@ impl Ui {
     }
 
     /// Takes what the engine has made, and puts what's due on screen.
-    fn take_frames(&mut self) {
+    /// Frames are drawn when they're due (variable refresh), not every refresh.
+    fn paced_by_frames(&self) -> bool {
+        self.settings.variable_refresh && self.media.as_ref().is_some_and(|m| m.player.playing && !m.player.awaiting())
+    }
+
+    /// When to draw next, pacing by frames: as long before the next is due as drawing
+    /// takes, so it's presented on time (None: when the engine sends one).
+    fn next_due(&self) -> Option<Instant> {
+        let due = self.media.as_ref()?.player.next_due()?;
+        // The player takes frames up to 2 ms early.
+        let lead = Duration::from_secs_f32(self.draw_ms.clamp(0.0, 1.8) / 1000.0);
+        Some(due.checked_sub(lead).unwrap_or(due))
+    }
+
+    /// Takes what the engine's sent.
+    fn receive_frames(&mut self) {
         let Some(m) = &mut self.media else { return };
         while let Ok(ev) = m.engine.events.try_recv() {
             match ev {
@@ -1062,6 +1099,11 @@ impl Ui {
                 EngineEvent::Error(e) => self.error = Some(e),
             }
         }
+    }
+
+    fn take_frames(&mut self) {
+        self.receive_frames();
+        let Some(m) = &mut self.media else { return };
         // The sound's the clock, while there's some to go by.
         if m.player.playing
             && !m.player.awaiting()
@@ -1117,6 +1159,7 @@ impl Ui {
             }
             if m.player.playing {
                 self.stats.shown();
+                self.shown_pts = Some(cur.pts);
             }
         }
         if m.player.playing && m.player.finished() {
@@ -1408,14 +1451,20 @@ impl Ui {
             egui_textures: &output.textures_delta,
             pixels_per_point: ppp,
         })?;
-        self.stats.displayed(started.elapsed().as_secs_f32() * 1000.0);
+        let drawn = started.elapsed().as_secs_f32() * 1000.0;
+        self.stats.displayed(drawn);
+        self.draw_ms += (drawn.min(10.0) - self.draw_ms) * 0.1;
+        if let (Some(pts), Some(m)) = (self.shown_pts.take(), &self.media) {
+            let late = (m.player.clock.now() - pts) / m.player.clock.speed.max(0.01);
+            self.stats.paced(late as f32 * 1000.0);
+        }
 
         let delay = output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
         if delay.is_some_and(|d| d.is_zero())
             || setup.is_some()
             || self.pending_target.is_some()
             || self.media.as_ref().is_some_and(|m| m.subs.waiting())
-            || self.media.as_ref().is_some_and(|m| m.player.playing)
+            || (self.media.as_ref().is_some_and(|m| m.player.playing) && !self.paced_by_frames())
             || self.osd.as_ref().is_some_and(|(_, t)| t.elapsed() < OSD_FOR)
             || !self.pending_shot.is_empty()
         {
@@ -1617,6 +1666,9 @@ pub struct Screenshot {
     /// Let Auto choose the level and frame generation quality.
     #[arg(long)]
     auto: bool,
+    /// Variable refresh: draw each frame when it's due.
+    #[arg(long)]
+    vrr: bool,
     /// Play the sound too (muted), so the picture follows its clock.
     #[arg(long)]
     audio: bool,
@@ -1686,6 +1738,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.hdr.enabled = a.rtx_hdr;
     settings.enhance.sharpen = a.sharpen;
     settings.enhance.auto = a.auto;
+    settings.variable_refresh = a.vrr;
     if let Some(q) = &a.frame_gen {
         settings.enhance.frame_gen.enabled = true;
         settings.enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
@@ -1757,6 +1810,18 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
         if let Some(rest) = std::time::Duration::from_secs_f64(frame).checked_sub(drew.elapsed()) {
             std::thread::sleep(rest);
         }
+        // Variable refresh: then when the next frame's due.
+        let waiting = Instant::now();
+        while ui.paced_by_frames() && waiting.elapsed() < Duration::from_millis(200) {
+            ui.receive_frames();
+            match ui.next_due() {
+                Some(due) => {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    break;
+                }
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
     // A couple more so the panel's readouts settle on the last state.
     for _ in 0..3 {
@@ -1774,6 +1839,9 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
             ui.stats.dropped,
             ui.stats.late
         );
+        if let Some(p) = ui.stats.summary().pacing {
+            println!("shown late: mean {:.2} ms, 95% {:.2} ms", p.mean, p.p95);
+        }
     }
     let (w, h, px) = ui.display.capture()?;
     crate::enginetest::save_png(&a.png, w, h, &px)?;

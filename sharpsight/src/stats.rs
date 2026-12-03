@@ -40,6 +40,8 @@ pub struct Summary {
     pub readback: Option<Timing>,
     pub framegen: Option<Timing>,
     pub display: Option<Timing>,
+    /// How long after they were due new pictures were presented.
+    pub pacing: Option<Timing>,
     /// All GPU work for a frame.
     pub gpu: Option<Timing>,
 }
@@ -49,6 +51,8 @@ pub struct Stats {
     frames: VecDeque<(Instant, Stages)>,
     shown: VecDeque<Instant>,
     display: VecDeque<(Instant, f32)>,
+    /// How late new pictures were presented, ms.
+    pacing: VecDeque<(Instant, f32)>,
     pub dropped: u64,
     pub late: u64,
     /// The last timings while frames were coming, shown once they stop (paused).
@@ -85,6 +89,13 @@ impl Stats {
         trim(&mut self.display, now);
     }
 
+    /// A new picture was presented `ms` after it was due.
+    pub fn paced(&mut self, ms: f32) {
+        let now = Instant::now();
+        self.pacing.push_back((now, ms));
+        trim(&mut self.pacing, now);
+    }
+
     pub fn reset_counts(&mut self) {
         self.dropped = 0;
         self.late = 0;
@@ -94,6 +105,7 @@ impl Stats {
         let now = Instant::now();
         trim(&mut self.frames, now);
         trim(&mut self.display, now);
+        trim(&mut self.pacing, now);
         while self.shown.front().is_some_and(|t| now.duration_since(*t) > WINDOW) {
             self.shown.pop_front();
         }
@@ -111,6 +123,7 @@ impl Stats {
             return Summary {
                 fps,
                 display: Timing::of(self.display.iter().map(|(_, m)| *m).collect()),
+                pacing: Timing::of(self.pacing.iter().map(|(_, m)| *m).collect()),
                 ..self.last.clone()
             };
         }
@@ -126,6 +139,7 @@ impl Stats {
             readback: of(&|s| Some(s.readback)),
             framegen: of(&|s| s.framegen),
             display: Timing::of(self.display.iter().map(|(_, m)| *m).collect()),
+            pacing: Timing::of(self.pacing.iter().map(|(_, m)| *m).collect()),
             gpu: of(&|s| Some(s.gpu_total())),
         };
         self.last.clone()
