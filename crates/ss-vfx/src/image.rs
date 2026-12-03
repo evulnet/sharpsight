@@ -76,11 +76,11 @@ impl Image {
         Ok(Self { raw: Box::new(raw), sdk })
     }
 
-    /// A view of tightly packed RGBA (8 bits a component) in CUDA memory at `pointer`.
+    /// A view of RGBA (8 bits a component) in CUDA memory at `pointer`, rows `pitch` bytes apart.
     ///
     /// # Safety
-    /// `pointer` must stay valid, and hold `width * height * 4` bytes, while the view is used.
-    pub unsafe fn rgba_view(sdk: &'static Sdk, pointer: u64, width: u32, height: u32) -> Result<Self> {
+    /// `pointer` must stay valid, and hold `height` rows of `pitch` bytes, while the view is used.
+    pub unsafe fn rgba_view(sdk: &'static Sdk, pointer: u64, width: u32, height: u32, pitch: u32) -> Result<Self> {
         let mut raw = NvCvImage::empty();
         // SAFETY: describes memory the caller vouches for; nothing is allocated.
         let status = unsafe {
@@ -88,7 +88,7 @@ impl Image {
                 &mut raw,
                 width,
                 height,
-                (width * 4) as i32,
+                pitch as i32,
                 pointer as *mut c_void,
                 format::RGBA,
                 component::U8,
@@ -118,10 +118,9 @@ impl Image {
     }
 
     fn fill_opaque(&self) -> Result<()> {
-        self.sdk.enter()?;
         let bytes = self.raw.pitch as usize * self.raw.height as usize;
-        // SAFETY: the image's own allocation, `pitch * height` bytes.
-        crate::cuda(unsafe { (self.sdk.fns.cu_memset_d8)(self.pointer(), 0xff, bytes) }, "clearing a frame")
+        // SAFETY: the image's own allocation, `pitch * height` bytes, not yet in use.
+        unsafe { self.sdk.cuda.memset(self.pointer(), 0xff, bytes) }
     }
 
     /// Copies (and converts) `self` into `dst` on `stream`: NV12 to RGBA, GPU to CPU...

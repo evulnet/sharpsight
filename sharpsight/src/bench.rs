@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use sharpsight_core::{Frame, FrameSource, YuvColour, YuvMatrix};
 use sharpsight_decode::{DecodeOptions, FfmpegSource, HwDecode};
-use sharpsight_vfx::{Colour, Image, Level, Matrix, Mode, Sdk, SuperRes};
+use sharpsight_vfx::{Colour, Image, Level, Matrix, Mode, Sdk, Stream, SuperRes};
 
 #[derive(clap::Args)]
 pub struct Bench {
@@ -19,6 +19,9 @@ pub struct Bench {
     /// How many times bigger the output is (scaling modes).
     #[arg(long, default_value_t = 2.0)]
     pub scale: f32,
+    /// The output's exact size, WIDTHxHEIGHT, instead of a scale.
+    #[arg(long, value_parser = parse_size)]
+    pub size: Option<(u32, u32)>,
     /// 0 to 1.
     #[arg(long, default_value_t = 1.0)]
     pub strength: f32,
@@ -28,6 +31,11 @@ pub struct Bench {
     /// Save the first frame, and each mode's result, as PNGs in this folder.
     #[arg(long)]
     pub png: Option<PathBuf>,
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+    Ok((w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?))
 }
 
 pub fn parse_mode(s: &str) -> Result<Mode> {
@@ -97,7 +105,7 @@ impl Feeder {
         Self { sdk, staging: None, on_gpu: None }
     }
 
-    pub fn feed(&mut self, frame: &Frame, dst: &mut Image, stream: sharpsight_vfx::ffi::CuStream) -> Result<()> {
+    pub fn feed(&mut self, frame: &Frame, dst: &mut Image, stream: sharpsight_cuda::CuStream) -> Result<()> {
         let (w, h) = (frame.width, frame.height);
         if let Some(yuv) = &frame.yuv
             && let Some(cuda) = &yuv.cuda
@@ -158,9 +166,15 @@ fn run_inner(args: Bench) -> Result<()> {
     let mut saved_source = false;
     let mut feeder = Feeder::new(sdk);
     for mode in modes {
-        let (ow, oh) = if mode.scales() { (even(w as f32 * args.scale), even(h as f32 * args.scale)) } else { (w, h) };
+        let (ow, oh) = match args.size {
+            _ if !mode.scales() => (w, h),
+            Some((ow, oh)) => (ow, oh),
+            None => (even(w as f32 * args.scale), even(h as f32 * args.scale)),
+        };
         let started = Instant::now();
-        let mut sr = match SuperRes::new(sdk, Image::rgba(sdk, w, h)?, Image::rgba(sdk, ow, oh)?, mode, args.strength) {
+        let stream = std::sync::Arc::new(Stream::new(sdk.cuda)?);
+        let made = SuperRes::new(sdk, Image::rgba(sdk, w, h)?, Image::rgba(sdk, ow, oh)?, mode, args.strength, stream);
+        let mut sr = match made {
             Ok(sr) => sr,
             Err(e) => {
                 println!("{:<20} unavailable: {e:#}", mode_name(mode));
@@ -179,7 +193,7 @@ fn run_inner(args: Bench) -> Result<()> {
                 log::debug!("got frame 0 (in CUDA memory: {})", frame.yuv.as_ref().is_some_and(|y| y.cuda.is_some()));
             }
             let t = Instant::now();
-            let stream = sr.stream();
+            let stream = sr.stream().raw();
             feeder.feed(&frame, sr.input(), stream).inspect_err(|e| eprintln!("error: {e:#}"))?;
             if first {
                 log::debug!("converted");

@@ -2,17 +2,19 @@
 //! denoise and deblur) and RTX HDR (`TrueHDR`).
 
 use std::ffi::{CStr, CString};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::ffi::{self, CuStream, Handle};
-use crate::{Image, Sdk, check};
+use crate::ffi::{self, Handle};
+use crate::{Image, Sdk, Stream, check};
 
-/// One of the SDK's effects, with the CUDA stream it runs on.
+/// One of the SDK's effects, with the CUDA stream it runs on (shared with the rest of the
+/// frame's work, so it runs in order with it).
 pub struct Effect {
     sdk: &'static Sdk,
     handle: Handle,
-    stream: CuStream,
+    stream: Arc<Stream>,
     selector: &'static str,
 }
 
@@ -20,24 +22,21 @@ pub struct Effect {
 unsafe impl Send for Effect {}
 
 impl Effect {
-    pub fn new(sdk: &'static Sdk, selector: &'static str) -> Result<Self> {
+    pub fn new(sdk: &'static Sdk, selector: &'static str, stream: Arc<Stream>) -> Result<Self> {
+        sdk.enter()?;
         let name = CString::new(selector)?;
         let mut handle = std::ptr::null_mut();
         // SAFETY: an out-parameter.
         check(&sdk.fns, unsafe { (sdk.fns.create_effect)(name.as_ptr(), &mut handle) }, selector)?;
-        let mut effect = Self { sdk, handle, stream: std::ptr::null_mut(), selector };
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: an out-parameter.
-        check(&sdk.fns, unsafe { (sdk.fns.stream_create)(&mut stream) }, "creating a CUDA stream")?;
-        effect.stream = stream;
-        // SAFETY: our effect and stream.
-        let status = unsafe { (sdk.fns.set_cuda_stream)(handle, c"CudaStream".as_ptr(), stream) };
+        let effect = Self { sdk, handle, stream, selector };
+        // SAFETY: our effect, and a stream it keeps.
+        let status = unsafe { (sdk.fns.set_cuda_stream)(handle, c"CudaStream".as_ptr(), effect.stream.raw()) };
         check(&sdk.fns, status, "setting the CUDA stream")?;
         Ok(effect)
     }
 
-    pub fn stream(&self) -> CuStream {
-        self.stream
+    pub fn stream(&self) -> &Arc<Stream> {
+        &self.stream
     }
 
     fn param(name: &str) -> CString {
@@ -88,20 +87,16 @@ impl Effect {
 
     /// Waits for everything queued on its stream.
     pub fn wait(&self) -> Result<()> {
-        self.sdk.enter()?;
-        // SAFETY: our stream.
-        crate::cuda(unsafe { (self.sdk.fns.cu_stream_synchronize)(self.stream) }, "waiting for the GPU")
+        self.stream.sync()
     }
 }
 
 impl Drop for Effect {
     fn drop(&mut self) {
-        // SAFETY: ours, no longer used; the stream is finished with first.
-        unsafe {
-            let _ = (self.sdk.fns.cu_stream_synchronize)(self.stream);
-            (self.sdk.fns.destroy_effect)(self.handle);
-            let _ = (self.sdk.fns.stream_destroy)(self.stream);
-        }
+        // The stream is finished with first: queued runs may still be using the effect.
+        let _ = self.stream.sync();
+        // SAFETY: ours, no longer used.
+        unsafe { (self.sdk.fns.destroy_effect)(self.handle) };
     }
 }
 
@@ -184,13 +179,20 @@ pub struct SuperRes {
 }
 
 impl SuperRes {
-    /// From `input` frames into `output` (which it keeps), sized as each is.
-    pub fn new(sdk: &'static Sdk, input: Image, output: Image, mode: Mode, strength: f32) -> Result<Self> {
+    /// From `input` frames into `output` (which it keeps), sized as each is, on `stream`.
+    pub fn new(
+        sdk: &'static Sdk,
+        input: Image,
+        output: Image,
+        mode: Mode,
+        strength: f32,
+        stream: Arc<Stream>,
+    ) -> Result<Self> {
         if !mode.scales() && (input.width(), input.height()) != (output.width(), output.height()) {
             bail!("{mode:?} keeps the size: its output has to be {}x{}", input.width(), input.height());
         }
         keep_ngx_running(sdk);
-        let mut sr = Self { effect: Effect::new(sdk, "VideoSuperRes")?, input, output, mode, strength };
+        let mut sr = Self { effect: Effect::new(sdk, "VideoSuperRes", stream)?, input, output, mode, strength };
         sr.effect.set_image("SrcImage0", &mut sr.input)?;
         sr.effect.set_image("DstImage0", &mut sr.output)?;
         sr.effect.set_u32("QualityLevel", mode.quality_level())?;
@@ -211,8 +213,12 @@ impl SuperRes {
         &self.output
     }
 
-    pub fn stream(&self) -> CuStream {
+    pub fn stream(&self) -> &Arc<Stream> {
         self.effect.stream()
+    }
+
+    pub fn strength(&self) -> f32 {
+        self.strength
     }
 
     pub fn mode(&self) -> Mode {
@@ -260,7 +266,7 @@ fn keep_ngx_running(sdk: &'static Sdk) {
         let keeper = (|| -> Result<Effect> {
             let mut input = Image::rgba(sdk, 640, 360)?;
             let mut output = Image::rgba(sdk, 1280, 720)?;
-            let mut e = Effect::new(sdk, "VideoSuperRes")?;
+            let mut e = Effect::new(sdk, "VideoSuperRes", Arc::new(Stream::new(sdk.cuda)?))?;
             e.set_image("SrcImage0", &mut input)?;
             e.set_image("DstImage0", &mut output)?;
             e.set_u32("QualityLevel", Mode::Bicubic.quality_level())?;
@@ -303,8 +309,15 @@ pub struct TrueHdr {
 }
 
 impl TrueHdr {
-    pub fn new(sdk: &'static Sdk, input: Image, output: Image, tuning: TrueHdrTuning) -> Result<Self> {
-        let mut t = Self { effect: Effect::new(sdk, "TrueHDR")?, input, output, tuning };
+    pub fn new(
+        sdk: &'static Sdk,
+        input: Image,
+        output: Image,
+        tuning: TrueHdrTuning,
+        stream: Arc<Stream>,
+    ) -> Result<Self> {
+        keep_ngx_running(sdk);
+        let mut t = Self { effect: Effect::new(sdk, "TrueHDR", stream)?, input, output, tuning };
         t.effect.set_image("SrcImage0", &mut t.input)?;
         t.effect.set_image("DstImage0", &mut t.output)?;
         t.apply(tuning, true)?;
@@ -318,6 +331,10 @@ impl TrueHdr {
 
     pub fn output(&self) -> &Image {
         &self.output
+    }
+
+    pub fn tuning(&self) -> TrueHdrTuning {
+        self.tuning
     }
 
     pub fn set_tuning(&mut self, tuning: TrueHdrTuning) -> Result<()> {

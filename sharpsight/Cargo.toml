@@ -7,6 +7,7 @@ repository.workspace = true
 description = "A video player that makes video look better as it plays, with RTX Video Super Resolution"
 
 [dependencies]
+sharpsight-cuda.workspace = true
 sharpsight-core.workspace = true
 sharpsight-decode.workspace = true
 sharpsight-vfx.workspace = true

@@ -9,3 +9,4 @@ description = "The driver's CUDA, loaded at run time: memory, streams, events, a
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+libloading = "0.8"

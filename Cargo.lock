@@ -873,6 +873,7 @@ dependencies = [
  "log",
  "png",
  "sharpsight-core",
+ "sharpsight-cuda",
  "sharpsight-decode",
  "sharpsight-vfx",
 ]
@@ -900,6 +901,7 @@ name = "sharpsight-cuda"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libloading",
  "log",
 ]
 
@@ -924,7 +926,9 @@ name = "sharpsight-subs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libloading",
  "log",
+ "png",
 ]
 
 [[package]]
@@ -935,6 +939,7 @@ dependencies = [
  "hmac-sha256",
  "libloading",
  "log",
+ "sharpsight-cuda",
  "zip",
 ]
 

@@ -86,8 +86,6 @@ pub struct Fns {
     pub get_string: unsafe extern "C" fn(Handle, *const c_char, *mut *const c_char) -> Status,
     pub load: unsafe extern "C" fn(Handle) -> Status,
     pub run: unsafe extern "C" fn(Handle, c_int) -> Status,
-    pub stream_create: unsafe extern "C" fn(*mut CuStream) -> Status,
-    pub stream_destroy: unsafe extern "C" fn(CuStream) -> Status,
 
     pub image_init:
         unsafe extern "C" fn(*mut NvCvImage, c_uint, c_uint, c_int, *mut c_void, i32, i32, c_uint, c_uint) -> Status,
@@ -95,14 +93,4 @@ pub struct Fns {
     pub image_dealloc: unsafe extern "C" fn(*mut NvCvImage),
     pub image_transfer: unsafe extern "C" fn(*const NvCvImage, *mut NvCvImage, f32, CuStream, *mut NvCvImage) -> Status,
     pub error_string: unsafe extern "C" fn(Status) -> *const c_char,
-
-    /// From the driver's CUDA (nvcuda.dll, libcuda.so.1), in the device's primary context:
-    /// the one the SDK's CUDA runtime uses, and the decoder's.
-    pub cu_init: unsafe extern "C" fn(c_uint) -> c_int,
-    pub cu_device_get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int,
-    pub cu_primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int,
-    pub cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> c_int,
-    pub cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> c_int,
-    pub cu_memset_d8: unsafe extern "C" fn(u64, u8, usize) -> c_int,
-    pub cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int,
 }

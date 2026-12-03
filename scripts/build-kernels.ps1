@@ -1,0 +1,18 @@
+# Compiles Sharpsight's CUDA kernels (crates/ss-cuda/kernels/*.cu) to PTX, which is kept in
+# the repo so building Sharpsight doesn't need the CUDA toolkit. PTX for compute 7.5 runs on
+# every GPU from Turing on: the driver compiles it for the GPU it finds.
+# Needs the CUDA toolkit and Visual Studio's C++ tools (nvcc uses them to preprocess).
+param([string]$Cuda = $env:CUDA_PATH)
+$ErrorActionPreference = "Stop"
+if (-not $Cuda) { $Cuda = (Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" | Sort-Object Name | Select-Object -Last 1).FullName }
+$nvcc = Join-Path $Cuda "bin\nvcc.exe"
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+$dir = Join-Path $PSScriptRoot "..\crates\ss-cuda\kernels"
+foreach ($cu in Get-ChildItem $dir -Filter *.cu) {
+    $ptx = [IO.Path]::ChangeExtension($cu.FullName, ".ptx")
+    cmd /c "`"$vcvars`" >nul && `"$nvcc`" -ptx -arch=compute_75 -O3 -allow-unsupported-compiler -o `"$ptx`" `"$($cu.FullName)`""
+    if ($LASTEXITCODE -ne 0) { throw "nvcc failed on $($cu.Name)" }
+    "built $($cu.Name)"
+}
