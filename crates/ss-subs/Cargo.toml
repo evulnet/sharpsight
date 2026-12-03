@@ -9,3 +9,7 @@ description = "Subtitles drawn with libass (text) or from bitmaps (PGS, VobSub),
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+libloading = "0.8"
+
+[dev-dependencies]
+png = "0.18"
