@@ -101,10 +101,29 @@ impl Family {
             Family::HighBitrate => "For clean sources (Blu-ray, high-bitrate files): keeps fine detail and film grain.",
             Family::Streaming => {
                 "For heavily compressed video (low-bitrate streams, old web video): removes blocking more \
-                 aggressively. Only two levels; Low and Medium are the same, as are High and Ultra."
+                 aggressively."
             }
             Family::Bicubic => "Plain bicubic scaling, with no AI: to compare against.",
         }
+    }
+
+    /// The levels that differ, lowest first, each with the level it's kept as and its name.
+    /// Streaming has only two: Low and Medium run the same, as do High and Ultra.
+    pub fn levels(self) -> &'static [(Level, &'static str)] {
+        match self {
+            Family::Streaming => &[(Level::Medium, "Low/Medium"), (Level::Ultra, "High/Ultra")],
+            _ => &[(Level::Low, "Low"), (Level::Medium, "Medium"), (Level::High, "High"), (Level::Ultra, "Ultra")],
+        }
+    }
+
+    /// Which of `levels` a level runs as.
+    pub fn step(self, level: Level) -> usize {
+        let levels = self.levels();
+        levels.iter().position(|&(l, _)| level <= l).unwrap_or(levels.len() - 1)
+    }
+
+    pub fn level_name(self, level: Level) -> &'static str {
+        self.levels()[self.step(level)].1
     }
 }
 
@@ -311,6 +330,9 @@ pub struct Settings {
     /// due, so the display refreshes then, rather than at its own fixed rate.
     pub variable_refresh: bool,
     /// In full screen, switch the display to a refresh rate that fits the video's frame rate.
+    /// The panel's folded details: about the picture, and time by stage.
+    pub show_details: bool,
+    pub show_stages: bool,
     pub match_refresh: bool,
     /// Send Dolby and DTS undecoded to a receiver (Windows, at 1x).
     pub passthrough: bool,
@@ -729,6 +751,8 @@ impl Default for Settings {
             resume: true,
             variable_refresh: false,
             match_refresh: false,
+            show_details: false,
+            show_stages: false,
             passthrough: false,
             check_updates: true,
             update_checked: 0,
@@ -793,6 +817,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_has_two_levels() {
+        let f = Family::Streaming;
+        assert_eq!(f.levels().len(), 2);
+        assert_eq!(f.level_name(Level::Low), "Low/Medium");
+        assert_eq!(f.level_name(Level::Medium), "Low/Medium");
+        assert_eq!(f.level_name(Level::High), "High/Ultra");
+        assert_eq!(f.level_name(Level::Ultra), "High/Ultra");
+        for l in Level::ALL {
+            assert_eq!(Family::Standard.levels()[Family::Standard.step(l)].0, l);
+        }
+    }
 
     #[test]
     fn round_trips() {

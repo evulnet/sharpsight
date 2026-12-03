@@ -18,15 +18,16 @@ pub struct Choice {
 }
 
 impl Choice {
-    pub fn label(&self, vsr: bool) -> String {
+    /// `vsr` is the family VSR runs with, if it does.
+    pub fn label(&self, vsr: Option<Family>) -> String {
         let fg = match self.frame_gen {
             Some(q) => format!("frame generation {}", q.name()),
             None => "no frame generation".into(),
         };
         match (vsr, self.frame_gen.is_some()) {
-            (true, _) => format!("VSR {:?}, {fg}", self.level),
-            (false, true) => fg,
-            (false, false) => "nothing to choose".into(),
+            (Some(f), _) => format!("VSR {}, {fg}", f.level_name(self.level)),
+            (None, true) => fg,
+            (None, false) => "nothing to choose".into(),
         }
     }
 }
@@ -226,8 +227,8 @@ impl Auto {
         }
         log::info!(
             "auto: {} to {} ({total:.1} of {budget:.1} ms a frame)",
-            self.ladder[self.at].label(true),
-            self.ladder[to].label(true)
+            self.ladder[self.at].label(self.situation.map(|s| s.family)),
+            self.ladder[to].label(self.situation.map(|s| s.family))
         );
         self.at = to;
         self.frames = 0;
@@ -241,6 +242,7 @@ impl Auto {
     /// For the panel: the choice, and the GPU time against the time there is.
     pub fn summary(&self, vsr: bool) -> Option<String> {
         let c = self.ladder.get(self.at)?;
+        let vsr = vsr.then(|| self.situation.map(|s| s.family)).flatten();
         Some(match (self.total.0, self.budget.0) {
             (Some(t), Some(b)) => format!("{} ({t:.1} of {b:.1} ms a frame)", c.label(vsr)),
             _ => c.label(vsr),

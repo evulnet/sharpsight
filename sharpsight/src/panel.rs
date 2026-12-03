@@ -403,12 +403,19 @@ fn ms(t: Option<Timing>) -> (String, String) {
     }
 }
 
-fn level_slider(ui: &mut Ui, level: &mut Level) -> egui::Response {
-    let mut i = Level::ALL.iter().position(|l| l == level).unwrap_or(2);
+/// A slider over the levels that differ for `family` (two for Streaming). The level is only
+/// written when the slider moves, so switching families and back keeps it.
+fn level_slider(ui: &mut Ui, level: &mut Level, family: Family) -> egui::Response {
+    let levels = family.levels();
+    let mut i = family.step(*level);
     let r = ui.add(
-        egui::Slider::new(&mut i, 0..=3).text("Level").custom_formatter(|v, _| format!("{:?}", Level::ALL[v as usize])),
+        egui::Slider::new(&mut i, 0..=levels.len() - 1)
+            .text("Level")
+            .custom_formatter(|v, _| levels[v as usize].1.to_string()),
     );
-    *level = Level::ALL[i];
+    if r.changed() {
+        *level = levels[i].0;
+    }
     r
 }
 
@@ -435,9 +442,9 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
             ui.colored_label(RED, e);
             ui.separator();
         }
-        decoding(ui, v);
+        decoding(ui, v, s);
         ui.separator();
-        performance(ui, v, s.speed, actions);
+        performance(ui, v, s, actions);
         ui.separator();
         settings(ui, v, s, st, actions);
         ui.separator();
@@ -1028,7 +1035,7 @@ fn lang_field(ui: &mut Ui, name: &str, langs: &mut Vec<String>, editing: &mut Op
     ui.label(RichText::new(text).weak());
 }
 
-fn decoding(ui: &mut Ui, v: &View) {
+fn decoding(ui: &mut Ui, v: &View, s: &mut Settings) {
     ui.heading("Video");
     let Some(info) = v.video else {
         ui.label("Nothing open. Drop a video on the window, or press Open.");
@@ -1063,36 +1070,50 @@ fn decoding(ui: &mut Ui, v: &View) {
         value(ui, format!("{:.3} fps", info.fps));
         ui.end_row();
         if let Some(f) = v.frame {
-            ui.label("Format");
-            value(ui, &f.format);
-            ui.end_row();
-            ui.label("Colour");
-            value(ui, &f.colour);
-            ui.end_row();
-            ui.label("Precision").on_hover_text(
-                "How finely the colours are carried to the screen. Deeper video goes through VSR in 10 bits \
-                 (all it takes beside 8), or without VSR in 16-bit floats, dithered to the display.",
-            );
-            value(ui, &f.precision);
-            ui.end_row();
-            if let Some(n) = &f.fields {
-                ui.label("Fields").on_hover_text(
-                    "Interlaced video, as found section by section: film (3:2 pulldown) has its frames put \
-                     back together, video shot interlaced has each field made a frame.",
-                );
-                value(ui, &**n);
-                ui.end_row();
-            }
-            ui.label("Shown at");
-            value(ui, format!("{} × {}", f.output_size.0, f.output_size.1));
-            ui.end_row();
             ui.label("Enhancement");
             value(ui, &f.chain);
             ui.end_row();
         }
     });
+    if let Some(f) = v.frame {
+        details(ui, "video-details", "More about the picture", &mut s.show_details, |ui| {
+            egui::Grid::new("video-more").num_columns(2).striped(true).show(ui, |ui| {
+                ui.label("Format");
+                value(ui, &f.format);
+                ui.end_row();
+                ui.label("Colour");
+                value(ui, &f.colour);
+                ui.end_row();
+                ui.label("Precision").on_hover_text(
+                    "How finely the colours are carried to the screen. Deeper video goes through VSR in 10 bits \
+                     (all it takes beside 8), or without VSR in 16-bit floats, dithered to the display.",
+                );
+                value(ui, &f.precision);
+                ui.end_row();
+                if let Some(n) = &f.fields {
+                    ui.label("Fields").on_hover_text(
+                        "Interlaced video, as found section by section: film (3:2 pulldown) has its frames put \
+                         back together, video shot interlaced has each field made a frame.",
+                    );
+                    value(ui, &**n);
+                    ui.end_row();
+                }
+                ui.label("Shown at");
+                value(ui, format!("{} × {}", f.output_size.0, f.output_size.1));
+                ui.end_row();
+            });
+        });
+    }
     if let Some(e) = v.frame.and_then(|f| f.vsr_error.as_deref()) {
         ui.colored_label(AMBER, format!("VSR isn't running: {e}"));
+    }
+}
+
+/// A folded section, open or closed as it was last left.
+fn details(ui: &mut Ui, id: &str, title: &str, open: &mut bool, body: impl FnOnce(&mut Ui)) {
+    let r = egui::CollapsingHeader::new(RichText::new(title).weak()).id_salt(id).default_open(*open).show(ui, body);
+    if r.header_response.clicked() {
+        *open = !*open;
     }
 }
 
@@ -1102,8 +1123,9 @@ fn value(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.add(egui::Label::new(text).wrap());
 }
 
-fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
+fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
     ui.heading("Performance");
+    let speed = s.speed;
     let sm = v.summary;
     // Made from fields, the rate's what that makes (59.94 from 29.97i, 23.976 from film).
     // Played faster or slower, as many more or fewer a second.
@@ -1124,47 +1146,6 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
         ui.label(RichText::new("Paused").size(16.0)).on_hover_text("Timings are from the last second played.");
     }
 
-    egui::Grid::new("stages").num_columns(3).striped(true).show(ui, |ui| {
-        ui.label(RichText::new("Stage").strong());
-        ui.label(RichText::new("mean ms").strong());
-        ui.label(RichText::new("95% ms").strong());
-        ui.end_row();
-        let rows: [(&str, Option<Timing>, &str); 11] = [
-            ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
-            ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
-            ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
-            ("Convert", sm.convert, "YUV to RGB on the GPU"),
-            ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
-            ("Upscale", sm.upscale, "VSR upscaling"),
-            ("RTX HDR", sm.hdr, "SDR made HDR (RTX HDR)"),
-            ("Readback", sm.readback, "Copying the result for display"),
-            ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
-            ("Display", sm.display, "Drawing the window (CPU time)"),
-            (
-                "Shown late",
-                sm.pacing,
-                "How long after it was due each new frame was presented: up to a refresh at a fixed \
-                 refresh rate, near none with variable refresh (G-Sync, FreeSync)",
-            ),
-        ];
-        for (name, t, hint) in rows {
-            if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR" | "Frame gen" | "Shown late") {
-                continue;
-            }
-            let (a, b) = ms(t);
-            ui.label(name).on_hover_text(hint);
-            ui.label(RichText::new(a).monospace());
-            ui.label(RichText::new(b).monospace());
-            ui.end_row();
-        }
-        if let Some(t) = v.subs_ms {
-            ui.label("Subtitles").on_hover_text("Drawing the last change of subtitles (CPU time)");
-            ui.label(RichText::new(format!("{t:.2}")).monospace());
-            ui.label("");
-            ui.end_row();
-        }
-    });
-
     if fps > 0.0 {
         let budget = 1000.0 / fps;
         if let Some(gpu) = sm.gpu {
@@ -1183,16 +1164,6 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
                 share * 100.0
             )));
         }
-        let vsr = sm.upscale.map_or(0.0, |t| t.mean) + sm.restore.map_or(0.0, |t| t.mean);
-        if vsr > 0.0 {
-            ui.label(format!("VSR takes {:.0}% of each frame's time", vsr / budget * 100.0));
-        }
-        if let Some(t) = sm.hdr {
-            ui.label(format!("RTX HDR takes {:.0}% of each frame's time", t.mean / budget * 100.0));
-        }
-        if let Some(t) = sm.framegen {
-            ui.label(format!("Frame generation takes {:.0}% of each frame's time", t.mean / budget * 100.0));
-        }
     }
     ui.horizontal(|ui| {
         ui.label(format!("Dropped {}", v.dropped))
@@ -1201,6 +1172,64 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
             .on_hover_text("Frames shown after they were due, because they weren't ready");
         if ui.small_button("Reset").clicked() {
             actions.push(Action::ResetCounts);
+        }
+    });
+    details(ui, "stage-details", "Time by stage", &mut s.show_stages, |ui| {
+        egui::Grid::new("stages").num_columns(3).striped(true).show(ui, |ui| {
+            ui.label(RichText::new("Stage").strong());
+            ui.label(RichText::new("mean ms").strong());
+            ui.label(RichText::new("95% ms").strong());
+            ui.end_row();
+            let rows: [(&str, Option<Timing>, &str); 11] = [
+                ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
+                ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
+                ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
+                ("Convert", sm.convert, "YUV to RGB on the GPU"),
+                ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
+                ("Upscale", sm.upscale, "VSR upscaling"),
+                ("RTX HDR", sm.hdr, "SDR made HDR (RTX HDR)"),
+                ("Readback", sm.readback, "Copying the result for display"),
+                ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
+                ("Display", sm.display, "Drawing the window (CPU time)"),
+                (
+                    "Shown late",
+                    sm.pacing,
+                    "How long after it was due each new frame was presented: up to a refresh at a fixed \
+                     refresh rate, near none with variable refresh (G-Sync, FreeSync)",
+                ),
+            ];
+            for (name, t, hint) in rows {
+                if t.is_none()
+                    && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR" | "Frame gen" | "Shown late")
+                {
+                    continue;
+                }
+                let (a, b) = ms(t);
+                ui.label(name).on_hover_text(hint);
+                ui.label(RichText::new(a).monospace());
+                ui.label(RichText::new(b).monospace());
+                ui.end_row();
+            }
+            if let Some(t) = v.subs_ms {
+                ui.label("Subtitles").on_hover_text("Drawing the last change of subtitles (CPU time)");
+                ui.label(RichText::new(format!("{t:.2}")).monospace());
+                ui.label("");
+                ui.end_row();
+            }
+        });
+
+        if fps > 0.0 {
+            let budget = 1000.0 / fps;
+            let vsr = sm.upscale.map_or(0.0, |t| t.mean) + sm.restore.map_or(0.0, |t| t.mean);
+            if vsr > 0.0 {
+                ui.label(format!("VSR takes {:.0}% of each frame's time", vsr / budget * 100.0));
+            }
+            if let Some(t) = sm.hdr {
+                ui.label(format!("RTX HDR takes {:.0}% of each frame's time", t.mean / budget * 100.0));
+            }
+            if let Some(t) = sm.framegen {
+                ui.label(format!("Frame generation takes {:.0}% of each frame's time", t.mean / budget * 100.0));
+            }
         }
     });
 }
@@ -1259,7 +1288,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         if e.upscale.family != Family::Bicubic {
             // Auto chooses the level (shown above).
             if !e.auto {
-                level_slider(ui, &mut e.upscale.level)
+                level_slider(ui, &mut e.upscale.level, e.upscale.family)
                     .on_hover_text("Higher levels clean up more and cost more GPU time.");
             }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
@@ -1301,7 +1330,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             ui.radio_value(&mut e.restore.kind, RestoreKind::Deblur, "Deblur").on_hover_text("Sharpens soft video");
         });
         if e.restore.kind != RestoreKind::Off {
-            level_slider(ui, &mut e.restore.level);
+            level_slider(ui, &mut e.restore.level, Family::Standard);
             ui.add(egui::Slider::new(&mut e.restore.strength, 0.0..=1.0).text("Strength"));
         }
     });
