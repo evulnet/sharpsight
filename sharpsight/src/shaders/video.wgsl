@@ -1,5 +1,5 @@
 // Draws the video into its rectangle: the enhanced picture, and with the before/after
-// wipe, the original (bicubic-scaled, as an ordinary player shows it) left of the line.
+// wipe, the original (scaled the same way, but without VSR) left of the line.
 
 struct View {
     // The video's rectangle on the surface, in pixels: x, y, width, height.
@@ -70,6 +70,68 @@ fn bicubic(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     return r;
 }
 
+// Catmull-Rom's kernel.
+fn cr(x: f32) -> f32 {
+    let a = abs(x);
+    if (a < 1.0) {
+        return (1.5 * a - 2.5) * a * a + 1.0;
+    }
+    if (a < 2.0) {
+        return ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0;
+    }
+    return 0.0;
+}
+
+// The most a picture is shrunk with the full kernel; beyond, it's the kernel for this (a
+// window far smaller than the picture is rare, and 4x already takes 16 x 16 taps).
+const MOST_SHRINK: f32 = 4.0;
+
+// Shrinking by `r` texels a screen pixel: Catmull-Rom widened r times, so detail finer than
+// a screen pixel is averaged away rather than aliasing (moire on fine patterns, crawling
+// edges) as point or bilinear taps would. Weights are normalised, so edges are kept.
+fn downscaled(t: texture_2d<f32>, uv: vec2<f32>, ratio: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t));
+    let r = clamp(ratio, vec2<f32>(1.0), vec2<f32>(MOST_SHRINK));
+    let p = uv * size - 0.5;
+    let base = vec2<i32>(floor(p));
+    let reach = vec2<i32>(ceil(2.0 * r));
+    let last = vec2<i32>(size) - 1;
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var j = 1 - reach.y; j <= reach.y; j++) {
+        let wy = cr((f32(base.y + j) - p.y) / r.y);
+        if (wy == 0.0) {
+            continue;
+        }
+        let y = clamp(base.y + j, 0, last.y);
+        for (var i = 1 - reach.x; i <= reach.x; i++) {
+            let w = cr((f32(base.x + i) - p.x) / r.x) * wy;
+            sum += textureLoad(t, vec2<i32>(clamp(base.x + i, 0, last.x), y), 0) * w;
+            total += w;
+        }
+    }
+    return sum / total;
+}
+
+// The texels of `t` (the part of it cropped) to a screen pixel, across and down.
+fn shrink(t: texture_2d<f32>) -> vec2<f32> {
+    var shown = view.rect.zw;
+    if ((view.turn.x & 1u) == 1u) {
+        shown = view.rect.wz;
+    }
+    return vec2<f32>(textureDimensions(t)) * view.crop.zw / shown;
+}
+
+// `t` at `uv`, shown at the rectangle's size: bicubic when it's enlarged, widened when it's
+// shrunk.
+fn scaled(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let r = shrink(t);
+    if (any(r > vec2<f32>(1.01))) {
+        return downscaled(t, uv, r);
+    }
+    return bicubic(t, uv);
+}
+
 fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
     let m1 = 0.1593017578125;
     let m2 = 78.84375;
@@ -107,7 +169,7 @@ fn enhanced_at(uv: vec2<f32>, p: vec2<i32>, one: bool) -> vec3<f32> {
         return cas(c, texel(enhanced, p - vec2<i32>(0, 1)), texel(enhanced, p + vec2<i32>(0, 1)),
                    texel(enhanced, p + vec2<i32>(1, 0)), texel(enhanced, p - vec2<i32>(1, 0)), amount);
     }
-    let c = bicubic(enhanced, uv).rgb;
+    let c = scaled(enhanced, uv).rgb;
     if (amount <= 0.0) {
         return c;
     }
@@ -209,7 +271,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         if (px.x < view.wipe.x) {
-            return vec4<f32>(shown(bicubic(source, uv).rgb, view.source_decode.xy), 1.0);
+            return vec4<f32>(shown(scaled(source, uv).rgb, view.source_decode.xy), 1.0);
         }
     }
     let p = pi + vec2<i32>(view.flags.zw);

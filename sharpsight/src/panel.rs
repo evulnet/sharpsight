@@ -1341,21 +1341,21 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \
              so it adds little ringing. Nearly free, at any size.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Output size");
-            let mut fit = matches!(e.output, OutputSize::Fit);
+            let scale = matches!(e.output, OutputSize::Scale(_));
+            ui.radio_value(&mut e.output, OutputSize::Fit, "Fit the window")
+                .on_hover_text("VSR makes frames exactly the size shown");
+            ui.radio_value(&mut e.output, OutputSize::Supersample, "Supersample").on_hover_text(
+                "Shown at an in-between size (1080p on a 1440p screen), VSR makes the next whole multiple \
+                 (4K), which is then shrunk to fit with a filter that keeps it clean. Often crisper than \
+                 VSR at the in-between size; costs more GPU time. Up to 4K; otherwise as Fit.",
+            );
             if ui
-                .radio_value(&mut fit, true, "Fit the window")
-                .on_hover_text("VSR makes frames exactly the size shown")
-                .clicked()
-            {
-                e.output = OutputSize::Fit;
-            }
-            if ui
-                .radio_value(&mut fit, false, "Multiple")
+                .radio(scale, "Multiple")
                 .on_hover_text("VSR makes a fixed multiple of the video's size; the display scales it to fit")
                 .clicked()
-                && matches!(e.output, OutputSize::Fit)
+                && !scale
             {
                 e.output = OutputSize::Scale(2.0);
             }

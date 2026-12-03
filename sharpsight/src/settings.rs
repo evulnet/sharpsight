@@ -247,6 +247,10 @@ pub enum OutputSize {
     Fit,
     /// A multiple of the video's size; the display then scales that to fit.
     Scale(f32),
+    /// The next whole multiple of the video's size above the size shown (2x for 1080p on a
+    /// 1440p screen), up to 4K, shrunk to fit; where it's shown at a whole multiple already,
+    /// or that would pass 4K, as `Fit`.
+    Supersample,
 }
 
 /// RTX HDR (TrueHDR): SDR video turned into HDR, for HDR displays.

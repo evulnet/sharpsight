@@ -1119,6 +1119,7 @@ fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(
     let (w, h) = match e.output {
         OutputSize::Fit => target,
         OutputSize::Scale(s) => ((source.0 as f32 * s).round() as u32, (source.1 as f32 * s).round() as u32),
+        OutputSize::Supersample => supersample(source, target).unwrap_or(target),
     };
     // Even sizes, as the SDK prefers; at most 4K-ish times two, to bound memory.
     let (w, h) = ((w / 2 * 2).min(8192), (h / 2 * 2).min(8192));
@@ -1131,6 +1132,21 @@ fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(
     } else {
         None
     }
+}
+
+/// The most pixels supersampling makes (4K's): past it, VSR's time grows for little gain.
+const SUPERSAMPLE_MOST: u64 = 3840 * 2160;
+
+/// The size to supersample to: the next whole multiple of `source` above `target`, if it's
+/// shown at an in-between size, and that's no more than 4K.
+fn supersample(source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
+    let r = (target.0 as f64 / source.0.max(1) as f64).max(target.1 as f64 / source.1.max(1) as f64);
+    if r <= 1.0 || (r - r.round()).abs() < 0.05 {
+        return None;
+    }
+    let k = r.ceil();
+    let size = ((source.0 as f64 * k) as u32, (source.1 as f64 * k) as u32);
+    (size.0 as u64 * size.1 as u64 <= SUPERSAMPLE_MOST).then_some(size)
 }
 
 impl Gpu {
@@ -1710,6 +1726,22 @@ pub fn read_back(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supersampling_goes_to_the_next_whole_multiple() {
+        // 1080p on a 1440p screen: made at 4K, shrunk to fit.
+        assert_eq!(supersample((1920, 1080), (2560, 1440)), Some((3840, 2160)));
+        // 720p in 1080p: made at 1440p.
+        assert_eq!(supersample((1280, 720), (1920, 1080)), Some((2560, 1440)));
+        // Shown at 2x already, or not enlarged: as Fit.
+        assert_eq!(supersample((1920, 1080), (3840, 2160)), None);
+        assert_eq!(supersample((3840, 2160), (1920, 1080)), None);
+        // 1440p on a 4K screen would be 5K: as Fit.
+        assert_eq!(supersample((2560, 1440), (3840, 2160)), None);
+        let e = Enhance { output: OutputSize::Supersample, ..Enhance::default() };
+        assert_eq!(upscale_size(&e, (1920, 1080), (2560, 1440)), Some((3840, 2160)));
+        assert_eq!(upscale_size(&e, (2560, 1440), (3840, 2160)), Some((3840, 2160)));
+    }
 
     #[test]
     fn in_betweens_fit_each_gap() {
