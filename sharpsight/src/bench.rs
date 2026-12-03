@@ -194,7 +194,8 @@ fn next_picture(source: &mut FfmpegSource) -> Result<Option<Picture>> {
 /// plane was made anew.
 fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream) -> Result<bool> {
     let (ptrs, pitches, _) = conv.upload(pic, stream)?;
-    let fresh = conv.convert(pic, &ptrs, &pitches, stream, &sharpsight_cuda::kernels::Target::SDR, false)?;
+    let fresh =
+        conv.convert(pic, &ptrs, &pitches, stream, &sharpsight_cuda::kernels::Target::SDR, false, pic.layout.colours)?;
     stream.sync()?;
     Ok(fresh)
 }

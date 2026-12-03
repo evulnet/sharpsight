@@ -10,6 +10,10 @@ struct View {
     // x: the enhanced picture is exactly the rectangle's size (draw it 1:1); y: a frame
     // counter, to vary the dither.
     flags: vec4<u32>,
+    // Drawing HDR (scRGB): x, how the pictures are encoded (0 as the surface wants, 1 gamma
+    // 2.4, 2 sRGB, 3 PQ BT.2020); y, what decoded 1.0 is in scRGB; z, 1 in HDR (values over
+    // 1 are kept); w, SDR white in scRGB (for the wipe line).
+    decode: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -55,7 +59,44 @@ fn bicubic(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     r += textureSampleLevel(t, linear, vec2<f32>(t0.x, t3.y), 0.0) * w0.x * w3.y;
     r += textureSampleLevel(t, linear, vec2<f32>(t12.x, t3.y), 0.0) * w12.x * w3.y;
     r += textureSampleLevel(t, linear, vec2<f32>(t3.x, t3.y), 0.0) * w3.x * w3.y;
-    return clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));
+    return r;
+}
+
+fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let p = pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / m2));
+    return pow(max(p - c1, vec3<f32>(0.0)) / (c2 - c3 * p), vec3<f32>(1.0 / m1));
+}
+
+// A picture's values as the surface takes them.
+fn shown(raw: vec3<f32>) -> vec3<f32> {
+    let mode = u32(view.decode.x);
+    if (mode == 0u) {
+        if (view.decode.z == 0.0) {
+            return clamp(raw, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        return raw;
+    }
+    let c = clamp(raw, vec3<f32>(0.0), vec3<f32>(1.0));
+    var lin: vec3<f32>;
+    if (mode == 1u) {
+        lin = pow(c, vec3<f32>(2.4));
+    } else if (mode == 2u) {
+        lin = select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+    } else {
+        // BT.2020 to BT.709 (negative where it's outside 709: scRGB keeps those).
+        let m = mat3x3<f32>(
+            vec3<f32>(1.6605, -0.1246, -0.0182),
+            vec3<f32>(-0.5876, 1.1329, -0.1006),
+            vec3<f32>(-0.0728, -0.0083, 1.1187),
+        );
+        lin = m * pq_eotf(c);
+    }
+    return lin * view.decode.y;
 }
 
 // A hash to dither with: different every pixel and every frame, 0 to 1.
@@ -97,17 +138,17 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         // White with a dark edge, so it shows on bright pictures and dark ones.
         let d = abs(px.x - view.wipe.x);
         if (d < view.wipe.y * 0.5) {
-            return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+            return vec4<f32>(vec3<f32>(view.decode.w), 1.0);
         }
         if (d < view.wipe.y * 0.5 + 1.0) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         if (px.x < view.wipe.x) {
-            return vec4<f32>(bicubic(source, uv).rgb, 1.0);
+            return vec4<f32>(shown(bicubic(source, uv).rgb), 1.0);
         }
     }
     if (view.flags.x != 0u) {
-        return vec4<f32>(dither(textureLoad(enhanced, vec2<i32>(local), 0).rgb, px), 1.0);
+        return vec4<f32>(dither(shown(textureLoad(enhanced, vec2<i32>(local), 0).rgb), px), 1.0);
     }
-    return vec4<f32>(dither(bicubic(enhanced, uv).rgb, px), 1.0);
+    return vec4<f32>(dither(shown(bicubic(enhanced, uv).rgb), px), 1.0);
 }

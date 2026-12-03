@@ -447,14 +447,11 @@ pub struct ColourStage {
 
 impl ColourStage {
     pub fn plan(colours: &Colours, target: &Target) -> Option<Self> {
-        let out_tf = match (target.transfer, colours.transfer.is_hdr()) {
+        let out_tf = match (target.transfer, colours.transfer) {
             (Some(t), _) => t,
-            (None, true) => Transfer::Gamma,
-            (None, false) => colours.transfer,
+            (None, Transfer::Pq | Transfer::Hlg | Transfer::Linear) => Transfer::Gamma,
+            (None, t) => t,
         };
-        if colours.transfer == out_tf && colours.primaries == target.primaries {
-            return None;
-        }
         // HLG is shown as BT.2100 has it for a 1000-nit display, unless the display's dimmer.
         let hlg_peak = target.peak.clamp(target.sdr_white, 1000.0);
         let src_peak = match colours.transfer {
@@ -464,6 +461,9 @@ impl ColourStage {
         };
         let tone_map = (target.tone_map && colours.transfer.is_hdr() && src_peak > target.peak * 1.01)
             .then_some((src_peak, target.peak));
+        if colours.transfer == out_tf && colours.primaries == target.primaries && tone_map.is_none() {
+            return None;
+        }
         Some(Self {
             in_tf: colours.transfer,
             out_tf,
@@ -564,11 +564,39 @@ impl YuvPicture {
     }
 }
 
+/// The blocks [`Kernels::measure_pq`] measures, across and down.
+pub fn measure_blocks(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(8), height.div_ceil(8))
+}
+
+/// A PQ signal's brightness, nits.
+pub fn pq_nits(e: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.84375;
+    const C1: f32 = 0.8359375;
+    const C2: f32 = 18.851_563;
+    const C3: f32 = 18.6875;
+    let p = e.max(0.0).powf(1.0 / M2);
+    ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1) * 10000.0
+}
+
+/// Nits as a PQ signal.
+pub fn nits_pq(nits: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.84375;
+    const C1: f32 = 0.8359375;
+    const C2: f32 = 18.851_563;
+    const C3: f32 = 18.6875;
+    let p = (nits / 10000.0).max(0.0).powf(M1);
+    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
+}
+
 /// Sharpsight's kernels, loaded.
 pub struct Kernels {
     yuv_to_rgba8: Function,
     yuv_to_rgbaf16: Function,
     yuv_to_rgba8_thumb: Function,
+    measure_pq: Function,
     _convert: Module,
 }
 
@@ -585,6 +613,7 @@ impl Kernels {
             yuv_to_rgba8: convert.function("yuv_to_rgba8")?,
             yuv_to_rgbaf16: convert.function("yuv_to_rgbaf16")?,
             yuv_to_rgba8_thumb: convert.function("yuv_to_rgba8_thumb")?,
+            measure_pq: convert.function("measure_pq")?,
             _convert: convert,
         })
     }
@@ -631,6 +660,24 @@ impl Kernels {
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
         unsafe { self.yuv_to_rgbaf16.launch_2d(stream, src.width, src.height, &mut args) }
+    }
+
+    /// Measures how bright `src` (PQ) is into `out`: two 32-bit floats, the largest 8x8
+    /// block's mean of max(R, G, B) as a PQ signal, and the sum of all the blocks' (divide
+    /// by [`measure_blocks`]). Zeroes `out` first.
+    ///
+    /// # Safety
+    /// `src`'s planes must stay valid until the stream gets past this.
+    pub unsafe fn measure_pq(&self, stream: &Stream, src: &YuvPicture, out: &crate::DeviceBuffer) -> Result<()> {
+        anyhow::ensure!(out.len() >= 8, "the measurement needs 8 bytes");
+        let mut a = src.args(&Target::SDR);
+        a.manage = 0;
+        out.fill(0, stream)?;
+        let mut out = out.ptr();
+        let mut args = [arg(&mut a), arg(&mut out)];
+        let (bw, bh) = measure_blocks(src.width, src.height);
+        // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
+        unsafe { self.measure_pq.launch_2d(stream, bw, bh, &mut args) }
     }
 
     /// A `width` x `height` 8-bit RGBA picture of `src`, for a thumbnail.
@@ -757,6 +804,20 @@ mod tests {
         assert_eq!((s.in_tf, s.out_tf, s.tone_map), (Transfer::Pq, Transfer::Gamma, Some((1000.0, 203.0))));
         let off = Target { tone_map: false, ..Target::SDR };
         assert_eq!(ColourStage::plan(&hdr10, &off).unwrap().tone_map, None);
+        // HDR to an HDR display of its own kind: only tone mapped if it's brighter.
+        let pq = |peak| Target { primaries: Primaries::Bt2020, transfer: Some(Transfer::Pq), peak, ..Target::SDR };
+        assert_eq!(ColourStage::plan(&hdr10, &pq(1000.0)), None);
+        let s = ColourStage::plan(&hdr10, &pq(600.0)).unwrap();
+        assert_eq!((s.in_tf, s.out_tf, s.tone_map), (Transfer::Pq, Transfer::Pq, Some((1000.0, 600.0))));
+    }
+
+    #[test]
+    fn pq_round_trip() {
+        assert!((pq_nits(1.0) - 10000.0).abs() < 1.0);
+        assert!((nits_pq(100.0) - 0.508).abs() < 1e-3);
+        for n in [1.0, 100.0, 203.0, 1000.0, 4000.0] {
+            assert!((pq_nits(nits_pq(n)) - n).abs() / n < 1e-3, "{n}");
+        }
     }
 
     #[test]

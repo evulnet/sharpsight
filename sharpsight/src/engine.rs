@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sharpsight_cuda::kernels::{ColourStage, Kernels, Target, Transfer, YuvPicture};
+use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvPicture};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
 use sharpsight_vfx::{Image, Mode, Sdk, SuperRes};
 
@@ -35,6 +35,93 @@ pub enum Command {
     },
     /// Try loading NVIDIA's SDK again (it's just been set up).
     RetrySdk,
+    /// What the display shows and how HDR's to be shown on it.
+    Screen(Screen),
+}
+
+/// The display, and how HDR is shown on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Screen {
+    /// An HDR display to show HDR on: its peak and SDR white, nits.
+    pub hdr: Option<(f32, f32)>,
+    pub tone_map: bool,
+    pub measure: bool,
+    /// For SDR displays: the HDR brightness shown as white, nits.
+    pub sdr_white: f32,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self { hdr: None, tone_map: true, measure: true, sdr_white: 203.0 }
+    }
+}
+
+impl Screen {
+    /// What to convert to, for a picture of `colours`; `vsr` if it's going through VSR
+    /// (8-bit only, so HDR goes as PQ, not scRGB).
+    fn target(&self, colours: &Colours, vsr: bool) -> (Target, Encoding) {
+        if colours.transfer.is_hdr()
+            && let Some((peak, white)) = self.hdr
+        {
+            let t = |primaries, transfer| Target {
+                primaries,
+                transfer: Some(transfer),
+                peak,
+                sdr_white: white,
+                tone_map: self.tone_map,
+            };
+            return if vsr {
+                (t(Primaries::Bt2020, Transfer::Pq), Encoding::Pq)
+            } else {
+                (t(Primaries::Bt709, Transfer::Linear), Encoding::ScRgb)
+            };
+        }
+        let t = Target {
+            primaries: Primaries::Bt709,
+            transfer: None,
+            peak: self.sdr_white,
+            sdr_white: self.sdr_white,
+            tone_map: self.tone_map,
+        };
+        (t, if colours.transfer == Transfer::Srgb { Encoding::Srgb } else { Encoding::Gamma })
+    }
+}
+
+/// Follows how bright an HDR video's scenes are: quickly up (so highlights aren't
+/// clipped), slowly down (so it doesn't pump), and at once on a cut.
+#[derive(Debug, Default)]
+struct PeakMeter {
+    /// PQ signal.
+    peak: Option<f32>,
+    average: f32,
+}
+
+impl PeakMeter {
+    /// Takes a frame's largest block and average (PQ signals); returns the peak to use.
+    fn update(&mut self, max: f32, average: f32) -> f32 {
+        let cut = (average - self.average).abs() > 0.08;
+        self.average = average;
+        let p = match self.peak {
+            Some(p) if !cut => p + (max - p) * if max > p { 0.3 } else { 0.04 },
+            _ => max,
+        };
+        self.peak = Some(p);
+        p
+    }
+}
+
+/// What an RGBA picture's numbers mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encoding {
+    /// SDR: BT.709 with gamma 2.4, what an SDR display shows as it is.
+    #[default]
+    Gamma,
+    /// SDR: BT.709 with sRGB's curve.
+    Srgb,
+    /// scRGB: linear BT.709, 1.0 being 80 nits (half floats only).
+    ScRgb,
+    /// HDR10: PQ, BT.2020.
+    Pq,
 }
 
 /// An RGBA picture in page-locked memory, ready to upload.
@@ -44,6 +131,7 @@ pub struct Rgba {
     pub pitch: usize,
     /// Half floats (8 bytes a pixel) rather than 8-bit.
     pub deep: bool,
+    pub encoding: Encoding,
     pub pixels: PinnedBuffer,
 }
 
@@ -89,6 +177,12 @@ pub struct FrameInfo {
     pub colour: String,
     /// How precisely it's carried to the display: "16-bit float", "8-bit, dithered".
     pub precision: String,
+    /// HDR: the scene's measured brightness, nits.
+    pub measured_peak: Option<f32>,
+    /// HDR video, shown in HDR.
+    pub hdr_out: bool,
+    /// The video's HDR (PQ or HLG).
+    pub hdr_source: bool,
     /// What the enhancement chain did, or why it didn't ("VSR Standard High", "VSR needs
     /// NVIDIA's SDK: run setup").
     pub chain: String,
@@ -237,6 +331,7 @@ impl Engine {
                 Command::Refresh { pts, serial } =>
                     format!("refresh {pts:.3} serial {serial} (holding {:?})", self.last.as_ref().map(|p| p.pts)),
                 Command::RetrySdk => "retry sdk".to_string(),
+                Command::Screen(s) => format!("screen {s:?}"),
             }
         );
         match c {
@@ -254,10 +349,12 @@ impl Engine {
                 self.last = None;
                 self.ended = false;
                 self.source.seek(secs).context("seeking")?;
+                self.gpu.meter = PeakMeter::default();
                 // The first frame after it is shown even while paused.
                 self.refresh = true;
             }
             Command::Play(p) => self.playing = p,
+            Command::Screen(s) => self.gpu.screen = s,
             Command::RetrySdk => {
                 if let Some(g) = &mut self.gpu.state {
                     g.sdk = Sdk::get().map_err(|e| format!("{e:#}"));
@@ -432,13 +529,15 @@ struct Gpu {
     state: Option<GpuState>,
     /// Why the GPU can't be used at all.
     failed: Option<String>,
+    screen: Screen,
+    meter: PeakMeter,
 }
 
 /// Turns decoded pictures into RGBA in CUDA memory: uploading those decoded on the CPU,
 /// then converting from YUV.
 pub struct Converter {
     cuda: &'static Cuda,
-    kernels: &'static Kernels,
+    pub kernels: &'static Kernels,
     /// Host pictures' planes, uploaded.
     uploads: Vec<(DeviceBuffer, usize)>,
     pub rgba: Option<Plane>,
@@ -488,27 +587,14 @@ impl Converter {
     /// Queues the conversion of `pic`'s planes (at `ptrs`, from `upload`) into `self.rgba`,
     /// for `target`: in half floats if `deep`, else 8-bit. Returns true if that had to be
     /// made anew (a new size or depth).
-    pub fn convert(
-        &mut self,
-        pic: &Picture,
-        ptrs: &[u64],
-        pitches: &[usize],
-        stream: &Stream,
-        target: &Target,
-        deep: bool,
-    ) -> Result<bool> {
+    /// `pic`'s planes, at `ptrs` (from `upload`), as the kernels take them.
+    pub fn picture(pic: &Picture, ptrs: &[u64], pitches: &[usize]) -> YuvPicture {
         let l = pic.layout;
-        let (w, h) = (l.width, l.height);
-        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height, p.deep) != (w, h, deep));
-        if fresh {
-            self.rgba = Some(Plane::with_depth(self.cuda, w, h, deep)?);
-        }
-        let rgba = self.rgba.as_ref().expect("just made");
-        let yuv = YuvPicture {
+        YuvPicture {
             planes: [ptrs[0], ptrs[1], ptrs.get(2).copied().unwrap_or(0)],
             pitches: [pitches[0], pitches[1], pitches.get(2).copied().unwrap_or(0)],
-            width: w,
-            height: h,
+            width: l.width,
+            height: l.height,
             bytes: l.bytes,
             bits: l.bits,
             msb_aligned: l.msb_aligned,
@@ -518,7 +604,29 @@ impl Converter {
             full_range: l.full_range,
             chroma_location: l.chroma_location,
             colours: l.colours,
-        };
+        }
+    }
+
+    /// `colours` overrides the picture's (with a measured peak).
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert(
+        &mut self,
+        pic: &Picture,
+        ptrs: &[u64],
+        pitches: &[usize],
+        stream: &Stream,
+        target: &Target,
+        deep: bool,
+        colours: Colours,
+    ) -> Result<bool> {
+        let l = pic.layout;
+        let (w, h) = (l.width, l.height);
+        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height, p.deep) != (w, h, deep));
+        if fresh {
+            self.rgba = Some(Plane::with_depth(self.cuda, w, h, deep)?);
+        }
+        let rgba = self.rgba.as_ref().expect("just made");
+        let yuv = YuvPicture { colours, ..Self::picture(pic, ptrs, pitches) };
         self.frame = self.frame.wrapping_add(1);
         // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours,
         // w x h at its depth.
@@ -541,8 +649,9 @@ struct GpuState {
     conv: Converter,
     chain: Option<Chain>,
     chain_error: Option<String>,
-    /// The display's colours.
-    target: Target,
+    /// Where HDR brightness is measured: on the GPU, and copied back.
+    measured: DeviceBuffer,
+    measured_host: PinnedBuffer,
 }
 
 impl GpuState {
@@ -556,7 +665,17 @@ impl GpuState {
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
-        Ok(Self { cuda, sdk, stream, events, conv, chain: None, chain_error: None, target: Target::SDR })
+        Ok(Self {
+            cuda,
+            sdk,
+            stream,
+            events,
+            conv,
+            chain: None,
+            chain_error: None,
+            measured: DeviceBuffer::new(cuda, 8)?,
+            measured_host: PinnedBuffer::new(cuda, 8)?,
+        })
     }
 }
 
@@ -609,13 +728,37 @@ impl Gpu {
             upscale: upscale_size(enhance, (w, h), target),
         };
         let vsr = enhance.enabled && g.sdk.is_ok() && (key.restore || key.upscale.is_some());
-        let stage = ColourStage::plan(&l.colours, &g.target);
-        let deep = !vsr && (l.bits > 8 || stage.is_some());
 
-        // Upload, for pictures decoded on the CPU, then convert to RGBA.
+        // Upload, for pictures decoded on the CPU.
         let (ptrs, pitches, uploaded) = g.conv.upload(pic, &stream)?;
         ev[1].record(&stream)?;
-        if g.conv.convert(pic, &ptrs, &pitches, &stream, &g.target, deep)? {
+
+        // HDR: how bright this scene is, to tone map for it.
+        let mut colours = l.colours;
+        let mut measured_peak = None;
+        if colours.transfer == Transfer::Pq && self.screen.measure {
+            let yuv = Converter::picture(pic, &ptrs, &pitches);
+            // SAFETY: the planes stay valid till the stream's synced, just below.
+            unsafe { g.conv.kernels.measure_pq(&stream, &yuv, &g.measured)? };
+            let copy = Copy2d { src: g.measured.mem(8), dst: g.measured_host.mem(8), row_bytes: 8, rows: 1 };
+            // SAFETY: our buffers, 8 bytes each.
+            unsafe { copy.enqueue(&stream)? };
+            stream.sync()?;
+            let b = g.measured_host.bytes();
+            let max = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let sum = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let (bw, bh) = sharpsight_cuda::kernels::measure_blocks(w, h);
+            let peak = self.meter.update(max, sum / (bw * bh).max(1) as f32);
+            let nits = sharpsight_cuda::kernels::pq_nits(peak).clamp(10.0, 10000.0);
+            colours.peak = nits;
+            measured_peak = Some(nits);
+        }
+        let (colour_target, encoding) = self.screen.target(&colours, vsr);
+        let stage = ColourStage::plan(&colours, &colour_target);
+        let deep = !vsr && (l.bits > 8 || stage.is_some());
+
+        // Convert to RGBA.
+        if g.conv.convert(pic, &ptrs, &pitches, &stream, &colour_target, deep, colours)? {
             g.chain = None;
         }
         let rgba = g.conv.rgba.as_ref().expect("converted");
@@ -704,9 +847,13 @@ impl Gpu {
             _ => rgba,
         };
         let shown_is_source = std::ptr::eq(last, rgba);
-        slot.enhanced = Some(read_back(g.cuda, &stream, last, slot.enhanced.take())?);
+        let mut enhanced = read_back(g.cuda, &stream, last, slot.enhanced.take())?;
+        enhanced.encoding = encoding;
+        slot.enhanced = Some(enhanced);
         slot.source = if compare && !shown_is_source {
-            Some(read_back(g.cuda, &stream, rgba, slot.source.take())?)
+            let mut s = read_back(g.cuda, &stream, rgba, slot.source.take())?;
+            s.encoding = encoding;
+            Some(s)
         } else {
             None
         };
@@ -741,8 +888,11 @@ impl Gpu {
             output_size: (last.width, last.height),
             path,
             format,
-            colour: describe_colour(&l.colours, &g.target, stage.as_ref()),
+            colour: describe_colour(&colours, &colour_target, stage.as_ref()),
             precision,
+            measured_peak,
+            hdr_out: matches!(encoding, Encoding::ScRgb | Encoding::Pq),
+            hdr_source: colours.transfer.is_hdr(),
             chain: chain_desc,
             vsr_error: g.chain_error.clone(),
             rebuilt,
@@ -784,10 +934,16 @@ fn describe_colour(c: &sharpsight_cuda::kernels::Colours, t: &Target, stage: Opt
         Transfer::Pq => format!("{} PQ (peak {:.0} nits)", c.primaries.name(), c.peak),
         tf => format!("{} {}", c.primaries.name(), tf.name()),
     };
-    let Some(s) = stage else { return format!("{source}, shown as it is") };
+    let Some(s) = stage else {
+        return if t.transfer == Some(Transfer::Pq) {
+            format!("{source}, shown as it is in HDR")
+        } else {
+            format!("{source}, shown as it is")
+        };
+    };
     let shown = match s.out_tf {
-        Transfer::Pq => "HDR10".to_string(),
-        Transfer::Linear => "scRGB".to_string(),
+        Transfer::Pq => "HDR (PQ, for VSR)".to_string(),
+        Transfer::Linear => "HDR (scRGB)".to_string(),
         tf if t.transfer.is_none() => {
             if c.transfer.is_hdr() {
                 "SDR".to_string()
@@ -823,7 +979,14 @@ pub fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Opt
     let len = pitch * plane.height as usize;
     let mut out = match reuse {
         Some(r) if r.pixels.len() >= len => r,
-        _ => Rgba { width: 0, height: 0, pitch, deep: false, pixels: PinnedBuffer::new(cuda, len)? },
+        _ => Rgba {
+            width: 0,
+            height: 0,
+            pitch,
+            deep: false,
+            encoding: Encoding::Gamma,
+            pixels: PinnedBuffer::new(cuda, len)?,
+        },
     };
     (out.width, out.height, out.pitch, out.deep) = (plane.width, plane.height, pitch, plane.deep);
     let copy = Copy2d {

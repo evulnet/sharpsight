@@ -254,6 +254,40 @@ extern "C" __global__ void yuv_to_rgbaf16(Yuv p, unsigned long long out, int out
     o[1] = __floats2half2_rn(rgb[2], 1.0f);
 }
 
+// How bright a PQ picture is, for tone mapping by scene: the largest and the sum of the
+// means of max(R, G, B) (PQ signal) over 8x8 blocks, each sampled at 16 points. Blocks rather
+// than pixels, so single hot pixels don't count. `out` is two 32-bit words, zeroed first:
+// the largest mean (a float, compared as bits: they're positive) and the sum (a float).
+// The host turns the colour stage off for this: it reads the signal as it is.
+extern "C" __global__ void measure_pq(Yuv p, unsigned long long out) {
+    int bx = blockIdx.x * blockDim.x + threadIdx.x, by = blockIdx.y * blockDim.y + threadIdx.y;
+    int x0 = bx * 8, y0 = by * 8;
+    float mean = 0.0f;
+    bool in = x0 < p.width && y0 < p.height;
+    if (in) {
+        float sum = 0.0f;
+        for (int j = 0; j < 8; j += 2)
+            for (int i = 0; i < 8; i += 2) {
+                float rgb[3];
+                rgb_at(p, min(x0 + i, p.width - 1), min(y0 + j, p.height - 1), rgb);
+                sum += fmaxf(fmaxf(rgb[0], rgb[1]), rgb[2]);
+            }
+        mean = fminf(fmaxf(sum / 16.0f, 0.0f), 1.0f);
+    }
+    // Reduce across the warp first: one atomic a warp, not one a thread.
+    float mx = mean, total = mean;
+    for (int o = 16; o > 0; o >>= 1) {
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, o));
+        total += __shfl_down_sync(0xffffffffu, total, o);
+    }
+    int lane = (threadIdx.y * blockDim.x + threadIdx.x) & 31;
+    if (lane == 0) {
+        unsigned* o = (unsigned*)out;
+        atomicMax(o, __float_as_uint(mx));
+        atomicAdd((float*)(o + 1), total);
+    }
+}
+
 // A small RGBA8 picture of the whole frame (for seek-bar thumbnails): each output pixel
 // averages the source pixels it covers.
 extern "C" __global__ void yuv_to_rgba8_thumb(Yuv p, unsigned long long out, int out_pitch, int ow, int oh) {

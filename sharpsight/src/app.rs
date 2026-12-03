@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use winit::application::ApplicationHandler;
@@ -157,6 +157,11 @@ pub struct Ui {
     force_mute: bool,
     /// A new video size waiting to settle before it's sent.
     pending_target: Option<((u32, u32), Instant)>,
+    /// The display, as last looked at, and how HDR's to be shown on it.
+    screen: engine::Screen,
+    display_state: panel::DisplayState,
+    sent_screen: Option<engine::Screen>,
+    screen_checked: Option<Instant>,
 }
 
 impl ApplicationHandler<Wake> for App {
@@ -286,6 +291,10 @@ impl Ui {
             wipe: 0.5,
             last_save: Instant::now(),
             pending_target: None,
+            screen: engine::Screen::default(),
+            display_state: panel::DisplayState::default(),
+            sent_screen: None,
+            screen_checked: None,
             audio_off: false,
             force_mute: std::env::var_os("SHARPSIGHT_MUTE").is_some_and(|v| v == "1"),
         }
@@ -348,6 +357,9 @@ impl Ui {
         // The size it's shown at is sent once it's laid out, on the next redraw.
         let engine = engine::start(source, self.settings.enhance.clone(), None, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
+        self.check_screen(true);
+        engine.send(Command::Screen(self.screen));
+        self.sent_screen = Some(self.screen);
         // Serial 0, waiting for the engine's first frame.
         let mut player = Player::new(info.fps);
         player.playing = true;
@@ -678,6 +690,7 @@ impl Ui {
                 subs_error: self.media.as_ref().and_then(|m| m.subs.error.as_deref()),
                 subs_ms: self.media.as_ref().filter(|m| m.subs.showing()).map(|m| m.subs.draw_ms),
                 has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
+                display: self.display_state,
             };
             let settings = &mut self.settings;
             let state = &mut self.panel;
@@ -830,10 +843,62 @@ impl Ui {
         Ok(())
     }
 
+    /// Looks at the display (every couple of seconds, or `now`): whether it's in HDR mode,
+    /// how bright it is, and so how HDR video's to be shown.
+    fn check_screen(&mut self, now: bool) {
+        if !now && self.screen_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        self.screen_checked = Some(Instant::now());
+        let o = self.settings.hdr_output;
+        let info = match std::env::var("SHARPSIGHT_TEST_HDR").ok().and_then(|v| v.parse::<f32>().ok()) {
+            // Checks without an HDR display: as if there were one.
+            Some(white) => Some(wgpu::DisplayHdrInfo {
+                luminance: Some(wgpu::DisplayLuminance {
+                    max_nits: Some(
+                        std::env::var("SHARPSIGHT_TEST_HDR_PEAK").ok().and_then(|v| v.parse().ok()).unwrap_or(1000.0),
+                    ),
+                    sdr_white_nits: Some(white),
+                    ..Default::default()
+                }),
+                coarse: Some(wgpu::DisplayCoarseRange { high_dynamic_range: Some(true), gamut: None }),
+                ..Default::default()
+            }),
+            None => self.display.display_hdr(),
+        };
+        let hdr_mode = info.as_ref().and_then(|i| i.coarse).and_then(|c| c.high_dynamic_range);
+        let lum = info.as_ref().and_then(|i| i.luminance);
+        let reported_peak = lum.and_then(|l| l.max_nits).filter(|n| (100.0..=10000.0).contains(n));
+        let reported_white = lum.and_then(|l| l.sdr_white_nits).filter(|n| (40.0..=1000.0).contains(n));
+        let peak = if o.display_peak > 0.0 { o.display_peak } else { reported_peak.unwrap_or(1000.0) };
+        let white = if o.hdr_sdr_white > 0.0 { o.hdr_sdr_white } else { reported_white.unwrap_or(203.0) };
+        let use_hdr = hdr_mode == Some(true) && self.display.hdr_capable() && o.use_hdr_display;
+        self.display.hdr_white = white;
+        self.display_state = panel::DisplayState {
+            hdr_mode,
+            capable: self.display.hdr_capable(),
+            peak: reported_peak,
+            sdr_white: reported_white,
+            drawing_hdr: self.display.hdr().is_some(),
+        };
+        self.screen = engine::Screen {
+            hdr: use_hdr.then_some((peak, white)),
+            tone_map: o.tone_map,
+            measure: o.measure,
+            sdr_white: o.sdr_white,
+        };
+    }
+
     /// Tells the engine about changed settings, sizes and comparing.
     fn send_changes(&mut self) {
+        self.check_screen(false);
         let Some(m) = &self.media else { return };
         let mut changed = false;
+        if self.sent_screen != Some(self.screen) {
+            m.engine.send(Command::Screen(self.screen));
+            self.sent_screen = Some(self.screen);
+            changed = true;
+        }
         if self.sent_enhance.as_ref() != Some(&self.settings.enhance) {
             m.engine.send(Command::Enhance(self.settings.enhance.clone()));
             self.sent_enhance = Some(self.settings.enhance.clone());

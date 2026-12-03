@@ -53,6 +53,21 @@ pub struct View<'a> {
     pub subs_ms: Option<f32>,
     /// There's a sound output (so volume means something).
     pub has_sound: bool,
+    pub display: DisplayState,
+}
+
+/// What the window's display is, as last looked at.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisplayState {
+    /// In HDR mode (None: the system doesn't say).
+    pub hdr_mode: Option<bool>,
+    /// The window can be drawn in HDR.
+    pub capable: bool,
+    /// As it reports them, nits.
+    pub peak: Option<f32>,
+    pub sdr_white: Option<f32>,
+    /// Drawing in HDR now.
+    pub drawing_hdr: bool,
 }
 
 /// State the panel keeps between frames.
@@ -295,10 +310,113 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         ui.separator();
         settings(ui, v, s, st, actions);
         ui.separator();
+        hdr(ui, v, s);
+        ui.separator();
         subtitles(ui, v, s, actions);
         ui.separator();
         languages(ui, s, st);
     });
+}
+
+/// How HDR video's shown: on the display as HDR, or tone mapped, and how.
+fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
+    ui.heading("HDR");
+    let d = v.display;
+    let o = &mut s.hdr_output;
+    let nits = |n: Option<f32>| n.map_or("?".to_string(), |n| format!("{n:.0}"));
+    match d.hdr_mode {
+        Some(true) if d.capable => {
+            badge(ui, GREEN, "HDR display");
+            ui.label(
+                RichText::new(format!(
+                    "Peak {} nits, SDR white {} nits (as it reports them)",
+                    nits(d.peak),
+                    nits(d.sdr_white)
+                ))
+                .weak(),
+            );
+        }
+        Some(true) => {
+            badge(ui, AMBER, "HDR display, but this window can't be drawn in HDR");
+            ui.label(RichText::new("HDR video is tone mapped to SDR.").weak());
+        }
+        Some(false) => {
+            ui.label("SDR display: HDR video is tone mapped to it.");
+        }
+        None => {
+            ui.label("Taken as an SDR display: HDR video is tone mapped to it.");
+        }
+    }
+    if let Some(f) = v.frame {
+        if f.hdr_out && d.drawing_hdr {
+            badge(ui, GREEN, "This video is shown in HDR");
+        } else if f.hdr_source {
+            ui.label(RichText::new("This HDR video is tone mapped to SDR.").weak());
+        }
+        if let Some(p) = f.measured_peak {
+            ui.label(format!("This scene: {p:.0} nits at its brightest"));
+        }
+    }
+    egui::Grid::new("hdr").num_columns(2).show(ui, |ui| {
+        ui.label("On HDR displays");
+        ui.checkbox(&mut o.use_hdr_display, "Show HDR as HDR").on_hover_text(
+            "With Windows' HDR on, HDR video goes to the display as HDR. Off, it's tone mapped to SDR \
+             as on any display.",
+        );
+        ui.end_row();
+        ui.label("Highlights");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut o.tone_map, true, "Tone map")
+                .on_hover_text("BT.2390: highlights brighter than the display are rolled off smoothly.");
+            ui.radio_value(&mut o.tone_map, false, "Clip")
+                .on_hover_text("Shown as they are, up to the display's brightest; beyond that, clipped.");
+        });
+        ui.end_row();
+        ui.label("Brightness");
+        ui.checkbox(&mut o.measure, "Measure each scene").on_hover_text(
+            "Tone maps for how bright each scene really is, rather than the whole film's metadata: dark \
+             scenes aren't dimmed for highlights they don't have.",
+        );
+        ui.end_row();
+        ui.label("SDR displays").on_hover_text(
+            "The HDR brightness shown as the display's white. Lower is brighter; 203 nits is the \
+             reference (BT.2408).",
+        );
+        ui.add(egui::Slider::new(&mut o.sdr_white, 80.0..=500.0).suffix(" nits as white").fixed_decimals(0));
+        ui.end_row();
+        ui.label("Display peak").on_hover_text("What an HDR display can show, if it reports it wrong.");
+        ui.horizontal(|ui| {
+            let mut own = o.display_peak > 0.0;
+            if ui.checkbox(&mut own, "").changed() {
+                o.display_peak = if own { d.peak.unwrap_or(1000.0) } else { 0.0 };
+            }
+            if own {
+                ui.add(egui::Slider::new(&mut o.display_peak, 200.0..=4000.0).suffix(" nits").fixed_decimals(0));
+            } else {
+                ui.label(RichText::new(format!("as reported ({})", nits(d.peak))).weak());
+            }
+        });
+        ui.end_row();
+        ui.label("SDR white").on_hover_text(
+            "On an HDR display: how bright the controls and subtitles are. Normally Windows' \
+             \"SDR content brightness\".",
+        );
+        ui.horizontal(|ui| {
+            let mut own = o.hdr_sdr_white > 0.0;
+            if ui.checkbox(&mut own, "").changed() {
+                o.hdr_sdr_white = if own { d.sdr_white.unwrap_or(203.0) } else { 0.0 };
+            }
+            if own {
+                ui.add(egui::Slider::new(&mut o.hdr_sdr_white, 80.0..=480.0).suffix(" nits").fixed_decimals(0));
+            } else {
+                ui.label(RichText::new(format!("Windows' ({})", nits(d.sdr_white))).weak());
+            }
+        });
+        ui.end_row();
+    });
+    if ui.small_button("Default HDR settings").clicked() {
+        *o = Default::default();
+    }
 }
 
 /// Subtitle timing, size, place and look, and second subtitles.

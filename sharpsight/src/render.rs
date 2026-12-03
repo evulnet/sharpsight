@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use winit::window::Window;
 
-use crate::engine::Rgba;
+use crate::engine::{Encoding, Rgba};
 
 pub struct Display {
     /// None when drawing offscreen.
@@ -16,9 +16,23 @@ pub struct Display {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
+    adapter: wgpu::Adapter,
     video: Video,
     subs: Subs,
     pub egui: egui_wgpu::Renderer,
+    /// The format the controls and subtitles are drawn in: the window's SDR format.
+    ui_format: wgpu::TextureFormat,
+    /// The window can be drawn in scRGB (HDR).
+    hdr_capable: bool,
+    /// Drawing in scRGB, with SDR white at this many nits.
+    hdr: Option<f32>,
+    /// SDR white when drawing HDR, nits: switched to when HDR pictures come.
+    pub hdr_white: f32,
+    /// Always drawing HDR (SHARPSIGHT_TEST_HDR).
+    hdr_forced: bool,
+    /// In HDR, the controls and subtitles are drawn here, then put over the video.
+    overlay: Option<wgpu::Texture>,
+    composite: Composite,
 }
 
 /// Pixel rectangle on the surface.
@@ -48,9 +62,12 @@ struct ViewUniform {
     rect: [f32; 4],
     wipe: [f32; 4],
     flags: [u32; 4],
+    decode: [f32; 4],
 }
 
 struct Video {
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -62,6 +79,8 @@ struct Video {
     blank: wgpu::Texture,
     /// Counts draws, to vary the dither.
     frame: u32,
+    /// What the pictures' values mean.
+    encoding: Encoding,
 }
 
 /// What to draw this frame.
@@ -119,6 +138,10 @@ impl Display {
                 let alpha = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
                 (format, alpha, (size.width, size.height))
             }
+            // SHARPSIGHT_TEST_HDR draws offscreen as an HDR window would be drawn.
+            _ if std::env::var_os("SHARPSIGHT_TEST_HDR").is_some() => {
+                (wgpu::TextureFormat::Rgba8Unorm, wgpu::CompositeAlphaMode::Auto, size)
+            }
             // SHARPSIGHT_TEST_10BIT draws offscreen as a 10-bit window would be drawn.
             _ if std::env::var_os("SHARPSIGHT_TEST_10BIT").is_some() => {
                 (wgpu::TextureFormat::Rgb10a2Unorm, wgpu::CompositeAlphaMode::Auto, size)
@@ -139,16 +162,86 @@ impl Display {
         if let Some(s) = &surface {
             s.configure(&device, &config);
         }
-        let offscreen = surface.is_none().then(|| offscreen_texture(&device, &config));
+        let hdr_capable = match &surface {
+            Some(s) => s.get_capabilities(&adapter).format_capabilities.iter().any(|c| {
+                c.format == wgpu::TextureFormat::Rgba16Float
+                    && c.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+            }),
+            None => std::env::var_os("SHARPSIGHT_TEST_HDR").is_some(),
+        };
         let video = Video::new(&device, format);
         let subs = Subs::new(&device, format);
         let egui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        Ok(Self { surface, offscreen, device, queue, config, video, subs, egui })
+        let composite = Composite::new(&device);
+        let mut display = Self {
+            surface,
+            offscreen: None,
+            device,
+            queue,
+            config,
+            adapter,
+            video,
+            subs,
+            egui,
+            ui_format: format,
+            hdr_capable,
+            hdr: None,
+            hdr_white: 203.0,
+            hdr_forced: false,
+            overlay: None,
+            composite,
+        };
+        if display.surface.is_none() {
+            let white = std::env::var("SHARPSIGHT_TEST_HDR").ok().and_then(|v| v.parse().ok());
+            display.hdr_forced = display.set_hdr(white).is_some();
+            display.offscreen = Some(offscreen_texture(&display.device, &display.config));
+        }
+        Ok(display)
+    }
+
+    /// The window's display's HDR state, as the system reports it (None: unknown).
+    pub fn display_hdr(&self) -> Option<wgpu::DisplayHdrInfo> {
+        let s = self.surface.as_ref()?;
+        Some(s.display_hdr_info(&self.adapter))
+    }
+
+    /// The window can be drawn in HDR (scRGB).
+    pub fn hdr_capable(&self) -> bool {
+        self.hdr_capable
+    }
+
+    /// Draws in scRGB, with SDR white (the controls, subtitles and SDR video) at `white`
+    /// nits; or None, in SDR. Returns the SDR white in effect, if HDR is on.
+    pub fn set_hdr(&mut self, white: Option<f32>) -> Option<f32> {
+        let want = white.filter(|_| self.hdr_capable);
+        if want.is_some() == self.hdr.is_some() {
+            self.hdr = want;
+            return want;
+        }
+        let (format, space) = match want {
+            Some(_) => (wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::ExtendedSrgbLinear),
+            None => (self.ui_format, wgpu::SurfaceColorSpace::Srgb),
+        };
+        log::info!("drawing in {format:?} {space:?}");
+        (self.config.format, self.config.color_space) = (format, space);
+        match &self.surface {
+            Some(s) => s.configure(&self.device, &self.config),
+            None => self.offscreen = Some(offscreen_texture(&self.device, &self.config)),
+        }
+        self.video.set_format(&self.device, format);
+        self.overlay = None;
+        self.hdr = want;
+        want
+    }
+
+    pub fn hdr(&self) -> Option<f32> {
+        self.hdr
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
         if (w, h) != (self.config.width, self.config.height) && w > 0 && h > 0 {
             (self.config.width, self.config.height) = (w, h);
+            self.overlay = None;
             match &self.surface {
                 Some(s) => s.configure(&self.device, &self.config),
                 None => self.offscreen = Some(offscreen_texture(&self.device, &self.config)),
@@ -167,7 +260,17 @@ impl Display {
 
     /// Uploads a frame: the enhanced picture and, when comparing, the original.
     pub fn upload(&mut self, enhanced: &Rgba, source: Option<&Rgba>) {
+        // HDR pictures switch the window to HDR, and SDR ones back.
+        let hdr = matches!(enhanced.encoding, Encoding::ScRgb | Encoding::Pq);
+        if self.hdr_forced {
+            self.hdr = Some(self.hdr_white);
+        } else if hdr != self.hdr.is_some() || self.hdr.is_some_and(|w| w != self.hdr_white) {
+            if self.set_hdr(hdr.then_some(self.hdr_white)).is_none() && hdr {
+                log::warn!("HDR pictures, but the window can't be drawn in HDR");
+            }
+        }
         let v = &mut self.video;
+        v.encoding = enhanced.encoding;
         let changed_a = upload(&self.device, &self.queue, &mut v.enhanced, enhanced);
         let changed_b = match source {
             Some(s) => upload(&self.device, &self.queue, &mut v.source, s),
@@ -236,7 +339,9 @@ impl Display {
                 frame.wipe.filter(|_| v.source.is_some()).unwrap_or(-1.0),
                 2.0,
                 // Deep pictures are dithered to the surface's steps.
-                if v.enhanced.as_ref().is_some_and(|t| t.format() == wgpu::TextureFormat::Rgba16Float) {
+                if self.hdr.is_none()
+                    && v.enhanced.as_ref().is_some_and(|t| t.format() == wgpu::TextureFormat::Rgba16Float)
+                {
                     ((1u32 << surface_bits(self.config.format)) - 1) as f32
                 } else {
                     0.0
@@ -255,34 +360,60 @@ impl Display {
                 0,
                 0,
             ],
+            decode: match self.hdr {
+                None => [0.0, 1.0, 0.0, 1.0],
+                Some(white) => {
+                    let sdr = white / 80.0;
+                    match v.encoding {
+                        Encoding::Gamma => [1.0, sdr, 1.0, sdr],
+                        Encoding::Srgb => [2.0, sdr, 1.0, sdr],
+                        Encoding::ScRgb => [0.0, 1.0, 1.0, sdr],
+                        Encoding::Pq => [3.0, 10000.0 / 80.0, 1.0, sdr],
+                    }
+                }
+            },
         };
         self.queue.write_buffer(&v.uniform, 0, bytemuck::bytes_of(&uniform));
         if v.bind.is_none() && v.enhanced.is_some() {
             v.bind = Some(v.bind_group(&self.device));
         }
+        let size = (self.config.width, self.config.height);
         {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("video"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
+            let mut pass = begin(&mut encoder, &target, "video", wgpu::LoadOp::Clear(wgpu::Color::BLACK));
             if let Some(bind) = &v.bind {
                 pass.set_pipeline(&v.pipeline);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.subs.draw(&mut pass, &self.queue, (self.config.width, self.config.height));
-            self.egui.render(&mut pass, frame.egui, &screen);
+            if self.hdr.is_none() {
+                self.subs.draw(&mut pass, &self.queue, size);
+                self.egui.render(&mut pass, frame.egui, &screen);
+            }
+        }
+        if let Some(white) = self.hdr {
+            // The controls and subtitles, drawn in SDR, then put over the video at SDR white.
+            if self.overlay.as_ref().is_none_or(|t| (t.width(), t.height()) != size) {
+                self.overlay = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("overlay"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.ui_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }));
+                self.composite.bind = None;
+            }
+            let overlay = self.overlay.as_ref().expect("just made");
+            let view = overlay.create_view(&wgpu::TextureViewDescriptor::default());
+            {
+                let mut pass = begin(&mut encoder, &view, "overlay", wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+                self.subs.draw(&mut pass, &self.queue, size);
+                self.egui.render(&mut pass, frame.egui, &screen);
+            }
+            let mut pass = begin(&mut encoder, &target, "composite", wgpu::LoadOp::Load);
+            self.composite.draw(&self.device, &self.queue, &mut pass, &view, white / 80.0);
         }
         self.queue.submit(extra.into_iter().chain([encoder.finish()]));
         if let Some(t) = texture {
@@ -292,6 +423,131 @@ impl Display {
             self.egui.free_texture(id);
         }
         Ok(())
+    }
+}
+
+/// A render pass onto `view`.
+fn begin(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    label: &str,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'static> {
+    encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        })
+        .forget_lifetime()
+}
+
+/// Puts the SDR overlay (controls and subtitles) over HDR video: its sRGB values to linear
+/// light at SDR white.
+struct Composite {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    bind: Option<wgpu::BindGroup>,
+}
+
+impl Composite {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("composite"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("composite"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("composite"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("composite"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { pipeline, layout, uniform, bind: None }
+    }
+
+    fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'static>,
+        overlay: &wgpu::TextureView,
+        scale: f32,
+    ) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[scale, 0.0, 0.0, 0.0]));
+        let bind = self.bind.get_or_insert_with(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("composite"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(overlay) },
+                ],
+            })
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &*bind, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
@@ -320,7 +576,8 @@ impl Display {
     pub fn capture(&self) -> Result<(u32, u32, Vec<u8>)> {
         let Some(tex) = &self.offscreen else { anyhow::bail!("not drawing offscreen") };
         let (w, h) = (tex.width(), tex.height());
-        let pitch = (w as usize * 4).next_multiple_of(256);
+        let bpp = if tex.format() == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+        let pitch = (w as usize * bpp).next_multiple_of(256);
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("capture"),
             size: (pitch * h as usize) as u64,
@@ -347,6 +604,20 @@ impl Display {
         let data = slice.get_mapped_range()?;
         let mut px = Vec::with_capacity(w as usize * 4 * h as usize);
         for row in data.chunks(pitch).take(h as usize) {
+            if tex.format() == wgpu::TextureFormat::Rgba16Float {
+                // scRGB, shown as SDR (SDR white as white, brighter clipped) to look at.
+                let white = self.hdr.unwrap_or(80.0) / 80.0;
+                for p in row[..w as usize * 8].chunks_exact(8) {
+                    let c = |i: usize| {
+                        let v = half_to_f32(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]])) / white;
+                        let v = v.clamp(0.0, 1.0);
+                        let e = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                        (e * 255.0).round() as u8
+                    };
+                    px.extend_from_slice(&[c(0), c(1), c(2), 255]);
+                }
+                continue;
+            }
             let row = &row[..w as usize * 4];
             if tex.format() == wgpu::TextureFormat::Rgb10a2Unorm {
                 for p in row.chunks_exact(4) {
@@ -359,6 +630,18 @@ impl Display {
             }
         }
         Ok((w, h, px))
+    }
+}
+
+/// An IEEE half float's value.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = (h & 0x3ff) as f32;
+    sign * match exp {
+        0 => frac * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        e => (1.0 + frac / 1024.0) * 2f32.powi(e as i32 - 15),
     }
 }
 
@@ -585,6 +868,35 @@ impl Subs {
     }
 }
 
+fn video_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("video"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl Video {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -629,27 +941,7 @@ impl Video {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("video"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = video_pipeline(device, &shader, &pipeline_layout, format);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -674,7 +966,25 @@ impl Video {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        Self { pipeline, layout, sampler, uniform, enhanced: None, source: None, bind: None, blank, frame: 0 }
+        Self {
+            shader,
+            pipeline_layout,
+            pipeline,
+            layout,
+            sampler,
+            uniform,
+            enhanced: None,
+            source: None,
+            bind: None,
+            blank,
+            frame: 0,
+            encoding: Encoding::Gamma,
+        }
+    }
+
+    /// Draws into `format` from now on.
+    fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.pipeline = video_pipeline(device, &self.shader, &self.pipeline_layout, format);
     }
 
     fn bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {

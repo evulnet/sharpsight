@@ -242,6 +242,40 @@ pub struct Settings {
     pub subtitle_mode: SubMode,
     /// What was last picked by hand in each folder (a series, usually), by folder path.
     pub folders: HashMap<String, FolderChoice>,
+    pub hdr_output: HdrOutput,
+}
+
+/// How HDR video is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HdrOutput {
+    /// On a display in HDR mode, show HDR video in HDR (off: tone map it to SDR, as for an
+    /// SDR display).
+    pub use_hdr_display: bool,
+    /// Compress highlights brighter than the display can show (BT.2390); off clips them.
+    pub tone_map: bool,
+    /// Measure each scene's brightness, rather than going by the file's metadata.
+    pub measure: bool,
+    /// On an SDR display, the HDR brightness (nits) shown as white: lower is brighter.
+    pub sdr_white: f32,
+    /// On an HDR display, the brightest it shows, nits (0: what it reports).
+    pub display_peak: f32,
+    /// On an HDR display, where SDR white is, nits, for the controls and subtitles (0:
+    /// Windows' "SDR content brightness").
+    pub hdr_sdr_white: f32,
+}
+
+impl Default for HdrOutput {
+    fn default() -> Self {
+        Self {
+            use_hdr_display: true,
+            tone_map: true,
+            measure: true,
+            sdr_white: 203.0,
+            display_peak: 0.0,
+            hdr_sdr_white: 0.0,
+        }
+    }
 }
 
 /// Folders remembered at most.
@@ -291,6 +325,7 @@ impl Default for Settings {
             subtitle_languages: Vec::new(),
             subtitle_mode: SubMode::default(),
             folders: HashMap::new(),
+            hdr_output: HdrOutput::default(),
         }
     }
 }
