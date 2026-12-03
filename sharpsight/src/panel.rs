@@ -1039,7 +1039,13 @@ fn decoding(ui: &mut Ui, v: &View) {
             ui.end_row();
         }
         ui.label("Size");
-        value(ui, format!("{} × {}", info.width, info.height));
+        let turned = match info.turns {
+            1 => ", turned 90° clockwise",
+            2 => ", turned upside down",
+            3 => ", turned 90° anticlockwise",
+            _ => "",
+        };
+        value(ui, format!("{} × {}{turned}", info.width, info.height));
         ui.end_row();
         ui.label("Frame rate");
         value(ui, format!("{:.3} fps", info.fps));
@@ -1224,10 +1230,16 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         ui.add_space(6.0);
         ui.label(RichText::new("Upscaling").strong());
-        egui::ComboBox::from_id_salt("family").selected_text(e.upscale.family.label()).show_ui(ui, |ui| {
-            for f in Family::ALL {
-                ui.selectable_value(&mut e.upscale.family, f, f.label()).on_hover_text(f.hint());
-            }
+        ui.horizontal(|ui| {
+            ui.label("Source type").on_hover_text(
+                "What the video is like, so VSR is tuned for it: compressed, clean (high bitrate) or \
+                 streamed. Or no AI at all, to compare against.",
+            );
+            egui::ComboBox::from_id_salt("family").selected_text(e.upscale.family.label()).show_ui(ui, |ui| {
+                for f in Family::ALL {
+                    ui.selectable_value(&mut e.upscale.family, f, f.label()).on_hover_text(f.hint());
+                }
+            });
         });
         ui.label(RichText::new(e.upscale.family.hint()).weak().small());
         if e.upscale.family != Family::Bicubic {

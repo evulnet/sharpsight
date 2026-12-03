@@ -641,7 +641,7 @@ impl Ui {
         let wake = self.host.wake();
         let thumbs = info.duration.filter(|&d| d > 2.0).map(|d| {
             let wake = wake.clone();
-            crate::thumbs::Thumbs::start(path.to_path_buf(), d, info.aspect, move || wake(Wake::Engine))
+            crate::thumbs::Thumbs::start(path.to_path_buf(), d, info.aspect, info.turns, move || wake(Wake::Engine))
         });
         // The size it's shown at is sent once it's laid out, on the next redraw.
         let share = self.display.sharer.clone();
@@ -1273,7 +1273,8 @@ impl Ui {
             let original = original.transpose()?;
             let original = if same { Some(&enhanced) } else { original.as_ref() };
             let sharpen = if self.settings.enhance.enabled { self.settings.enhance.sharpen } else { 0.0 };
-            crate::shot::take(kind, &enhanced, original, sharpen, &crate::shot::default_folder(), &path, at)
+            let look = crate::shot::Look { sharpen, turns: m.info.turns };
+            crate::shot::take(kind, &enhanced, original, look, &crate::shot::default_folder(), &path, at)
         })();
         match result {
             Ok(p) => {
@@ -1549,6 +1550,7 @@ impl Ui {
         self.display.draw(&Frame {
             rect: self.rect,
             crop: self.crop,
+            turns: self.media.as_ref().map_or(0, |m| m.info.turns),
             wipe,
             sharpen: if self.settings.enhance.enabled { self.settings.enhance.sharpen } else { 0.0 },
             egui: &primitives,
@@ -1610,8 +1612,10 @@ impl Ui {
             _ => [0.0, 0.0, 1.0, 1.0],
         };
         let c = self.crop;
+        // The crop and the aspect are the file's way up; the rectangle's as shown.
+        let side = m.info.turns % 2 == 1;
         let aspect = p.aspect.unwrap_or(m.info.aspect) as f32 * c[2] / c[3];
-        let fit = Rect::fit(area, aspect);
+        let fit = Rect::fit(area, if side { 1.0 / aspect } else { aspect });
         let (w, h) = ((fit.w * p.zoom).round().max(1.0), (fit.h * p.zoom).round().max(1.0));
         let (cx, cy) = (area.x + area.w / 2.0 - p.pan.0 * w, area.y + area.h / 2.0 - p.pan.1 * h);
         self.rect = Rect { x: (cx - w / 2.0).round(), y: (cy - h / 2.0).round(), w, h };
@@ -1621,7 +1625,8 @@ impl Ui {
         );
         // VSR makes the whole picture at the scale shown (so the part shown is 1:1), but
         // not more than twice the window's area's size (zoomed far in, it's scaled up after).
-        let (fw, fh) = (w / c[2], h / c[3]);
+        let (sw, sh) = if side { (h, w) } else { (w, h) };
+        let (fw, fh) = (sw / c[2], sh / c[3]);
         let k = (2.0 * area.w / w).min(2.0 * area.h / h).min(1.0);
         self.target = ((fw * k).round() as u32, (fh * k).round() as u32);
     }

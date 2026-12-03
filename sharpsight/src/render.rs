@@ -70,6 +70,8 @@ struct ViewUniform {
     source_decode: [f32; 4],
     /// The part of the picture shown (cropped): left, top, width, height, as fractions.
     crop: [f32; 4],
+    /// x: quarter turns clockwise to show it upright.
+    turn: [u32; 4],
 }
 
 struct Video {
@@ -96,6 +98,8 @@ pub struct Frame<'a> {
     pub rect: Rect,
     /// The part of the picture in `rect`: left, top, width and height, as fractions of it.
     pub crop: [f32; 4],
+    /// Quarter turns clockwise to show the picture upright (the crop's the picture's way up).
+    pub turns: u32,
     /// The wipe line's x, in pixels, if comparing.
     pub wipe: Option<f32>,
     /// Sharpening for the enhanced picture, 0 (none) to 1.
@@ -393,9 +397,11 @@ impl Display {
             flags: {
                 // Drawn 1:1 when the picture, cropped, is exactly the rectangle's size.
                 let c = frame.crop;
+                let shown =
+                    if frame.turns % 2 == 1 { (frame.rect.h, frame.rect.w) } else { (frame.rect.w, frame.rect.h) };
                 let one = v.enhanced.as_ref().filter(|t| {
                     let (w, h) = (t.width() as f32, t.height() as f32);
-                    ((w * c[2]).round(), (h * c[3]).round()) == (frame.rect.w, frame.rect.h)
+                    ((w * c[2]).round(), (h * c[3]).round()) == shown
                 });
                 let offset = one.map_or((0, 0), |t| {
                     ((t.width() as f32 * c[0]).round() as u32, (t.height() as f32 * c[1]).round() as u32)
@@ -406,6 +412,7 @@ impl Display {
             decode: decode(self.hdr, v.encoding),
             source_decode: decode(self.hdr, v.source_encoding),
             crop: frame.crop,
+            turn: [frame.turns % 4, 0, 0, 0],
         };
         self.queue.write_buffer(&v.uniform, 0, bytemuck::bytes_of(&uniform));
         if v.bind.is_none() && v.enhanced.is_some() {

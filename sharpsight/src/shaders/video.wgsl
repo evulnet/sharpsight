@@ -20,6 +20,8 @@ struct View {
     // The part of the picture in the rectangle (cropped): left, top, width, height, as
     // fractions of it.
     crop: vec4<f32>,
+    // x: quarter turns clockwise to show it upright (the crop is the picture's way up).
+    turn: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -110,7 +112,10 @@ fn enhanced_at(uv: vec2<f32>, p: vec2<i32>, one: bool) -> vec3<f32> {
         return c;
     }
     // Neighbours a screen pixel away (bilinear is enough for them).
-    let d = view.crop.zw / view.rect.zw;
+    var d = view.crop.zw / view.rect.zw;
+    if ((view.turn.x & 1u) == 1u) {
+        d = view.crop.zw / view.rect.wz;
+    }
     return cas(c,
         textureSampleLevel(enhanced, linear, uv - vec2<f32>(0.0, d.y), 0.0).rgb,
         textureSampleLevel(enhanced, linear, uv + vec2<f32>(0.0, d.y), 0.0).rgb,
@@ -181,7 +186,19 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     if (any(local < vec2<f32>(0.0)) || any(local >= view.rect.zw)) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let uv = view.crop.xy + local / view.rect.zw * view.crop.zw;
+    // Where in the picture, its own way up, this point of the turned rectangle is.
+    let n = local / view.rect.zw;
+    var s = n;
+    let last = vec2<i32>(view.rect.zw) - 1;
+    let li = vec2<i32>(local);
+    var pi = li;
+    switch view.turn.x {
+        case 1u: { s = vec2<f32>(n.y, 1.0 - n.x); pi = vec2<i32>(li.y, last.x - li.x); }
+        case 2u: { s = vec2<f32>(1.0 - n.x, 1.0 - n.y); pi = last - li; }
+        case 3u: { s = vec2<f32>(1.0 - n.y, n.x); pi = vec2<i32>(last.y - li.y, li.x); }
+        default: {}
+    }
+    let uv = view.crop.xy + s * view.crop.zw;
     if (view.wipe.x >= 0.0) {
         // White with a dark edge, so it shows on bright pictures and dark ones.
         let d = abs(px.x - view.wipe.x);
@@ -195,6 +212,6 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
             return vec4<f32>(shown(bicubic(source, uv).rgb, view.source_decode.xy), 1.0);
         }
     }
-    let p = vec2<i32>(local) + vec2<i32>(view.flags.zw);
+    let p = pi + vec2<i32>(view.flags.zw);
     return vec4<f32>(dither(shown(enhanced_at(uv, p, view.flags.x != 0u), view.decode.xy), px), 1.0);
 }

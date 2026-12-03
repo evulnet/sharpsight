@@ -83,6 +83,9 @@ pub struct VideoInfo {
     pub height: u32,
     /// Width over height as it's meant to be shown (with the pixels' aspect ratio).
     pub aspect: f64,
+    /// Quarter turns clockwise to show it upright (0 to 3), from the file's display matrix:
+    /// phones' portrait video is often stored on its side.
+    pub turns: u32,
     pub fps: f64,
     pub duration: Option<f64>,
     /// "H.264 (High)".
@@ -228,6 +231,7 @@ pub mod ffmpeg {
                 width: vi.width,
                 height: vi.height,
                 aspect: vi.width as f64 * sar / vi.height.max(1) as f64,
+                turns: vi.rotation.map_or(0, quarter_turns),
                 fps,
                 duration,
                 codec,
@@ -461,5 +465,64 @@ pub mod ffmpeg {
         fn path(&self) -> DecodePath {
             self.decoder.path()
         }
+    }
+}
+
+/// Clockwise degrees as quarter turns (0 to 3); a stray angle goes to the nearest.
+pub fn quarter_turns(degrees: f64) -> u32 {
+    if !degrees.is_finite() {
+        return 0;
+    }
+    ((degrees / 90.0).round() as i64).rem_euclid(4) as u32
+}
+
+/// An image of `w` x `h` items turned `turns` quarter turns clockwise, and its new size.
+pub fn turned<T: Copy>(data: &[T], w: u32, h: u32, turns: u32) -> (Vec<T>, u32, u32) {
+    let (w, h) = (w as usize, h as usize);
+    let turns = turns % 4;
+    if turns == 0 {
+        return (data.to_vec(), w as u32, h as u32);
+    }
+    let (nw, nh) = if turns == 2 { (w, h) } else { (h, w) };
+    let mut out = Vec::with_capacity(data.len());
+    for y in 0..nh {
+        for x in 0..nw {
+            // Where the new picture's (x, y) was in the old.
+            let (sx, sy) = match turns {
+                1 => (y, h - 1 - x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (w - 1 - y, x),
+            };
+            out.push(data[sy * w + sx]);
+        }
+    }
+    (out, nw as u32, nh as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angles_as_quarter_turns() {
+        assert_eq!(quarter_turns(0.0), 0);
+        assert_eq!(quarter_turns(90.0), 1);
+        assert_eq!(quarter_turns(-90.0), 3);
+        assert_eq!(quarter_turns(180.0), 2);
+        assert_eq!(quarter_turns(270.000_001), 3);
+        assert_eq!(quarter_turns(360.0), 0);
+        assert_eq!(quarter_turns(f64::NAN), 0);
+    }
+
+    #[test]
+    fn turning() {
+        // 1 2 3
+        // 4 5 6
+        let d = [1, 2, 3, 4, 5, 6];
+        assert_eq!(turned(&d, 3, 2, 0), (d.to_vec(), 3, 2));
+        // A quarter turn clockwise: the left column becomes the top row.
+        assert_eq!(turned(&d, 3, 2, 1), (vec![4, 1, 5, 2, 6, 3], 2, 3));
+        assert_eq!(turned(&d, 3, 2, 2), (vec![6, 5, 4, 3, 2, 1], 3, 2));
+        assert_eq!(turned(&d, 3, 2, 3), (vec![3, 6, 2, 5, 1, 4], 2, 3));
     }
 }

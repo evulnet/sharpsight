@@ -228,28 +228,41 @@ fn save(img: &Image, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Saves a screenshot of `kind` from the pictures read back (the enhanced one sharpened by
-/// `sharpen`, as it's drawn), to `folder`, named after the video and the time. Returns where.
+/// How the picture's drawn on screen, so a screenshot matches.
+pub struct Look {
+    /// The enhanced picture's sharpening.
+    pub sharpen: f32,
+    /// Quarter turns clockwise to stand it upright.
+    pub turns: u32,
+}
+
+/// Saves a screenshot of `kind` from the pictures read back (sharpened and turned as
+/// `look` says, as on screen), to `folder`, named after the video and the time. Returns where.
 pub fn take(
     kind: ShotKind,
     enhanced: &Picture,
     original: Option<&Picture>,
-    sharpen_by: f32,
+    look: Look,
     folder: &Path,
     video: &Path,
     at: f64,
 ) -> Result<PathBuf> {
+    // Upright, as shown.
+    let upright = |img: Image| -> Image {
+        let (rgb, width, height) = crate::source::turned(&img.rgb, img.width, img.height, look.turns);
+        Image { width, height, rgb, ..img }
+    };
     let shown = || -> Result<Image> {
         let mut img = image(enhanced)?;
-        sharpen(&mut img, sharpen_by);
-        Ok(img)
+        sharpen(&mut img, look.sharpen);
+        Ok(upright(img))
     };
     let img = match kind {
         ShotKind::Enhanced => shown()?,
-        ShotKind::Original => image(original.ok_or_else(|| anyhow::anyhow!("the original isn't to hand"))?)?,
+        ShotKind::Original => upright(image(original.ok_or_else(|| anyhow::anyhow!("the original isn't to hand"))?)?),
         ShotKind::SideBySide => {
             let o = original.ok_or_else(|| anyhow::anyhow!("the original isn't to hand"))?;
-            let (mut a, mut b) = (image(o)?, shown()?);
+            let (mut a, mut b) = (upright(image(o)?), shown()?);
             if a.pq != b.pq {
                 to_pq(&mut a, o.encoding);
                 to_pq(&mut b, enhanced.encoding);

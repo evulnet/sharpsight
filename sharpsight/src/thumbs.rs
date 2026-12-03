@@ -41,7 +41,7 @@ pub struct Thumbs {
 
 impl Thumbs {
     /// For `path`, `duration` long; `wake` is called when a thumbnail's ready.
-    pub fn start(path: PathBuf, duration: f64, aspect: f64, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn start(path: PathBuf, duration: f64, aspect: f64, turns: u32, wake: impl Fn() + Send + 'static) -> Self {
         let (requests, rx) = channel::<(u64, f64)>();
         let (tx, results) = channel();
         std::thread::Builder::new()
@@ -63,7 +63,7 @@ impl Thumbs {
                         }
                     }
                     let s = stills.as_mut().expect("opened");
-                    let thumb = match s.at(req.1).and_then(|p| p.map(|p| thumbnail(&p, aspect)).transpose()) {
+                    let thumb = match s.at(req.1).and_then(|p| p.map(|p| thumbnail(&p, aspect, turns)).transpose()) {
                         Ok(t) => t,
                         Err(e) => {
                             log::debug!("thumbnail at {:.1}: {e:#}", req.1);
@@ -125,7 +125,7 @@ impl Thumbs {
 }
 
 /// `p` made [`WIDTH`] wide, as RGBA (sRGB-ish: HDR is tone mapped roughly).
-fn thumbnail(p: &Picture, aspect: f64) -> Result<Thumb> {
+fn thumbnail(p: &Picture, aspect: f64, turns: u32) -> Result<Thumb> {
     let l = p.layout;
     let planes = host_planes(p)?;
     let (w, h) = (WIDTH, ((WIDTH as f64 / aspect.max(0.1)).round() as u32).clamp(8, 4 * WIDTH));
@@ -196,7 +196,9 @@ fn thumbnail(p: &Picture, aspect: f64) -> Result<Thumb> {
             rgba.push(255);
         }
     }
-    Ok(Thumb { pts: p.pts, width: w, height: h, rgba })
+    // Turned upright.
+    let (px, w, h) = crate::source::turned(rgba.as_chunks::<4>().0, w, h, turns);
+    Ok(Thumb { pts: p.pts, width: w, height: h, rgba: px.concat() })
 }
 
 /// HDR as SDR, roughly: to light (BT.2020 primaries made BT.709's if `bt2020`), SDR white
