@@ -49,6 +49,9 @@ pub enum Command {
     /// What the display shows and how HDR's to be shown on it.
     Screen(Screen),
     Deinterlace(Deinterlace),
+    /// Only this part of the picture (left, top, width, height, as fractions of it, the
+    /// file's way up) goes on to be converted and enhanced; `None` for all of it.
+    Region(Option<[f32; 4]>),
 }
 
 /// The display, and how HDR is shown on it.
@@ -250,7 +253,10 @@ impl Stages {
 #[derive(Debug, Clone)]
 pub struct FrameInfo {
     pub stages: Stages,
+    /// The picture's size, or its region's when only that's worked on.
     pub source_size: (u32, u32),
+    /// The region worked on (as in [`Command::Region`], snapped to whole samples).
+    pub region: Option<[f32; 4]>,
     pub output_size: (u32, u32),
     pub path: DecodePath,
     /// "4:2:0 8-bit BT.709 limited".
@@ -474,6 +480,7 @@ impl Engine {
                 Command::Seek { secs, serial, before } => format!("seek {secs:.3} serial {serial} before {before:?}"),
                 Command::Step => "step".to_string(),
                 Command::AutoCrop(c) => format!("auto crop {c}"),
+                Command::Region(r) => format!("region {r:?}"),
                 Command::Play(p) => format!("play {p}"),
                 Command::Refresh { pts, serial } =>
                     format!("refresh {pts:.3} serial {serial} (holding {:?})", self.last.as_ref().map(|f| f.pts)),
@@ -539,6 +546,7 @@ impl Engine {
                 self.measured = None;
             }
             Command::Screen(s) => self.gpu.screen = s,
+            Command::Region(r) => self.gpu.region = r,
             Command::Deinterlace(d) => {
                 self.deinterlace = d;
                 // Kept frames were made the old way.
@@ -914,6 +922,34 @@ struct Gpu {
     auto: crate::auto::Auto,
     /// Auto's clock started.
     epoch: Option<Instant>,
+    /// The part of the picture worked on (see [`Command::Region`]).
+    region: Option<[f32; 4]>,
+}
+
+/// `region` (fractions) of a picture laid out as `l`, in whole samples: left, top, width,
+/// height, on chroma's grid (so its siting is the same) and at least 64 by 64.
+pub fn region_pixels(l: &Layout, region: [f32; 4]) -> (u32, u32, u32, u32) {
+    let (sx, sy) = l.chroma_shift;
+    let (ax, ay) = (1u32 << sx.max(1), 1u32 << sy.max(1));
+    let snap = |v: f32, a: u32| ((v / a as f32).round().max(0.0) as u32) * a;
+    let (fw, fh) = (l.width as f32, l.height as f32);
+    let w = snap(region[2] * fw, ax).clamp(64.min(l.width / ax * ax), l.width / ax * ax);
+    let h = snap(region[3] * fh, ay).clamp(64.min(l.height / ay * ay), l.height / ay * ay);
+    let x = snap(region[0] * fw, ax).min((l.width - w) / ax * ax);
+    let y = snap(region[1] * fh, ay).min((l.height - h) / ay * ay);
+    (x, y, w, h)
+}
+
+/// Moves `ptrs` (planes laid out as `l`, `pitches` apart) to start at `(x, y)` (on chroma's grid).
+fn offset_planes(l: &Layout, ptrs: &mut [u64], pitches: &[usize], x: u32, y: u32) {
+    let (sx, sy) = l.chroma_shift;
+    let b = l.bytes as u64;
+    ptrs[0] += y as u64 * pitches[0] as u64 + x as u64 * b;
+    let (cx, cy) = ((x >> sx) as u64, (y >> sy) as u64);
+    let step = if l.interleaved { 2 * b } else { b };
+    for i in 1..ptrs.len().min(pitches.len()) {
+        ptrs[i] += cy * pitches[i] as u64 + cx * step;
+    }
 }
 
 /// How many pictures to show for a gap of `gap` seconds between two frames (the frame and
@@ -1263,7 +1299,13 @@ impl Gpu {
             anyhow::bail!("the GPU can't be used: {}", self.failed.as_deref().unwrap_or("?"));
         };
         g.cuda.enter()?;
-        let l = frame.layout;
+        // Only the region's worked on: the planes are read from its corner, at its size.
+        let mut l = frame.layout;
+        let region = self.region.map(|r| region_pixels(&l, r));
+        let full = (l.width, l.height);
+        if let Some((_, _, rw, rh)) = region {
+            (l.width, l.height) = (rw, rh);
+        }
         let (w, h) = (l.width, l.height);
         let stream = g.stream.clone();
         let ev = &g.events;
@@ -1312,10 +1354,13 @@ impl Gpu {
         };
 
         // Upload, for pictures decoded on the CPU.
-        let (ptrs, pitches, uploaded) = match &frame.src {
+        let (mut ptrs, pitches, uploaded) = match &frame.src {
             Src::Picture(pic) => g.conv.upload(pic, &stream)?,
             Src::Gpu(buf) => (buf.ptrs(), buf.pitches(), false),
         };
+        if let Some((x, y, _, _)) = region {
+            offset_planes(&l, &mut ptrs, &pitches, x, y);
+        }
         ev[1].record(&stream)?;
 
         // HDR: how bright this scene is, to tone map for it.
@@ -1695,6 +1740,10 @@ impl Gpu {
         let info = FrameInfo {
             stages,
             source_size: (w, h),
+            region: region.map(|(x, y, rw, rh)| {
+                let (fw, fh) = (full.0 as f32, full.1 as f32);
+                [x as f32 / fw, y as f32 / fh, rw as f32 / fw, rh as f32 / fh]
+            }),
             output_size: (last.width, last.height),
             path,
             format,
@@ -1932,6 +1981,32 @@ mod tests {
         // A whole multiple: even over each gap, every frame shown.
         let (ts, real) = between_times(0.0, 1.0 / 30.0, 60.0, 30.0);
         assert_eq!((ts, real), (vec![0.5], true));
+    }
+
+    #[test]
+    fn regions_go_on_chroma_s_grid() {
+        use sharpsight_cuda::kernels::{ChromaLocation, YuvMatrix};
+        let l = Layout {
+            width: 1920,
+            height: 1080,
+            bytes: 1,
+            bits: 8,
+            msb_aligned: false,
+            chroma_shift: (1, 1),
+            interleaved: true,
+            matrix: YuvMatrix::Bt709,
+            full_range: false,
+            chroma_location: ChromaLocation::Left,
+            colours: Colours::default(),
+        };
+        assert_eq!(region_pixels(&l, [0.25, 0.25, 0.5, 0.5]), (480, 270, 960, 540));
+        let (x, y, w, h) = region_pixels(&l, [0.1, 0.1, 0.333, 0.333]);
+        assert!([x, y, w, h].iter().all(|v| v % 2 == 0), "{:?}", (x, y, w, h));
+        // Kept on the picture, and not too small.
+        assert_eq!(region_pixels(&l, [0.99, 0.99, 0.001, 0.5]), (1856, 540, 64, 540));
+        let mut ptrs = [1000u64, 9000];
+        offset_planes(&l, &mut ptrs, &[2048, 2048], 480, 270);
+        assert_eq!(ptrs, [1000 + 270 * 2048 + 480, 9000 + 135 * 2048 + 480]);
     }
 
     #[test]

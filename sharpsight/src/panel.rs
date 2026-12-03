@@ -54,6 +54,14 @@ pub enum Action {
     SourceType(Option<Family>),
 }
 
+/// A crop of the user's choosing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CropView {
+    None,
+    Choosing,
+    Cropped,
+}
+
 /// The open video's source type, when the profile leaves it to Auto.
 #[derive(Debug, Clone)]
 pub struct SourceView {
@@ -65,6 +73,8 @@ pub struct SourceView {
 
 /// What the panel shows that isn't a setting.
 pub struct View<'a> {
+    /// A crop of the user's: being chosen, or chosen.
+    pub crop: CropView,
     pub video: Option<&'a VideoInfo>,
     pub frame: Option<&'a FrameInfo>,
     pub summary: &'a Summary,
@@ -599,6 +609,7 @@ fn playback(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) 
 /// The picture's shape, black bars, zoom and pan, and screenshots.
 fn picture(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
     ui.heading("Picture");
+    let hint = s.shortcuts.hint(Act::Crop);
     let p = &mut s.picture;
     ui.horizontal(|ui| {
         ui.label("Shape");
@@ -613,8 +624,42 @@ fn picture(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
         }
     });
     ui.checkbox(&mut p.auto_crop, "Cut off black bars").on_hover_text(
-        "Letterboxing and pillarboxing are found as it plays (a few seconds' looking) and cut off, so the          picture fills more of the window. If the picture's seen where the bars were, they come back at once.",
+        "Letterboxing and pillarboxing are found as it plays (a few seconds' looking) and cut off, so the \
+         picture fills more of the window. If the picture's seen where the bars were, they come back at once.",
     );
+    ui.horizontal(|ui| match v.crop {
+        CropView::Choosing => {
+            ui.label("Drag across the picture…");
+            if ui.small_button("Cancel").clicked() {
+                actions.push(Action::Act(Act::Crop));
+            }
+        }
+        CropView::Cropped => {
+            let size = v.frame.filter(|f| f.region.is_some()).map(|f| f.source_size);
+            let of = v.video.map(|i| (i.width, i.height));
+            if let (Some((w, h)), Some((fw, fh))) = (size, of) {
+                ui.label(format!("Cropped to {w} × {h} of {fw} × {fh}"));
+            } else {
+                ui.label("Cropped");
+            }
+            if ui.small_button("Uncrop").on_hover_text(format!("The whole picture again{hint}")).clicked() {
+                actions.push(Action::Act(Act::Crop));
+            }
+        }
+        CropView::None => {
+            if ui
+                .add_enabled(v.video.is_some(), egui::Button::new("Crop…"))
+                .on_hover_text(format!(
+                    "Pauses, for you to drag across the part of the picture to see. Only that part is \
+                         enhanced, at the window's size, and the window takes its shape. Drag the picture \
+                         to look around it. It's for this video only{hint}."
+                ))
+                .clicked()
+            {
+                actions.push(Action::Act(Act::Crop));
+            }
+        }
+    });
     if p.auto_crop {
         let text = match v.bars {
             Some(b) if !b.is_none() => {

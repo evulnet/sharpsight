@@ -52,11 +52,12 @@ pub enum Act {
     PanDown,
     NextAspect,
     AutoCrop,
+    Crop,
     Quit,
 }
 
 impl Act {
-    pub const ALL: [Act; 43] = [
+    pub const ALL: [Act; 44] = [
         Act::PlayPause,
         Act::BackSmall,
         Act::ForwardSmall,
@@ -99,6 +100,7 @@ impl Act {
         Act::PanDown,
         Act::NextAspect,
         Act::AutoCrop,
+        Act::Crop,
         Act::Quit,
     ];
 
@@ -146,6 +148,7 @@ impl Act {
             Act::PanDown => "Pan down",
             Act::NextAspect => "Next aspect ratio",
             Act::AutoCrop => "Black bars cropped on / off",
+            Act::Crop => "Crop to a part of the picture / uncrop",
             Act::Quit => "Quit",
         }
     }
@@ -226,6 +229,7 @@ const SHARPSIGHT: &[(&str, Act)] = &[
     ("Num2", Act::PanDown),
     ("R", Act::NextAspect),
     ("K", Act::AutoCrop),
+    ("Shift+C", Act::Crop),
 ];
 
 /// MPC-HC's default keys, where it has the same thing (and Sharpsight's own for what it
@@ -266,6 +270,7 @@ const MPC_HC: &[(&str, Act)] = &[
     ("Num6", Act::PanRight),
     ("Num8", Act::PanUp),
     ("Num2", Act::PanDown),
+    ("Shift+C", Act::Crop),
     ("Alt+X", Act::Quit),
 ];
 

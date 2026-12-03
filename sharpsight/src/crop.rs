@@ -114,9 +114,71 @@ impl Finder {
     }
 }
 
+/// A point on the picture as shown (fractions across and down its rectangle), in the
+/// picture its own way up, when it's shown turned `turns` quarter turns clockwise (as the
+/// display shader does it).
+pub fn unturn(n: (f32, f32), turns: u32) -> (f32, f32) {
+    match turns % 4 {
+        1 => (n.1, 1.0 - n.0),
+        2 => (1.0 - n.0, 1.0 - n.1),
+        3 => (1.0 - n.1, n.0),
+        _ => n,
+    }
+}
+
+/// A move across the picture as shown, in the picture its own way up.
+pub fn unturn_move(d: (f32, f32), turns: u32) -> (f32, f32) {
+    match turns % 4 {
+        1 => (d.1, -d.0),
+        2 => (-d.0, -d.1),
+        3 => (-d.1, d.0),
+        _ => d,
+    }
+}
+
+/// The crop a drag from `a` to `b` (fractions of the picture as shown) picks, as fractions
+/// of the whole picture (left, top, width, height) when `shown` is the part of it on
+/// screen; None for too small a one (a click).
+pub fn chosen(a: (f32, f32), b: (f32, f32), turns: u32, shown: [f32; 4]) -> Option<[f32; 4]> {
+    let c = |p: (f32, f32)| unturn((p.0.clamp(0.0, 1.0), p.1.clamp(0.0, 1.0)), turns);
+    let (p, q) = (c(a), c(b));
+    let (x0, y0, x1, y1) = (p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1));
+    let r = [shown[0] + x0 * shown[2], shown[1] + y0 * shown[3], (x1 - x0) * shown[2], (y1 - y0) * shown[3]];
+    (r[2] >= 0.02 && r[3] >= 0.02).then_some(r)
+}
+
+/// `region` dragged by `d` (fractions of itself, its own way up), kept on the picture.
+pub fn dragged(region: [f32; 4], d: (f32, f32)) -> [f32; 4] {
+    let x = (region[0] - d.0 * region[2]).clamp(0.0, (1.0 - region[2]).max(0.0));
+    let y = (region[1] - d.1 * region[3]).clamp(0.0, (1.0 - region[3]).max(0.0));
+    [x, y, region[2], region[3]]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crops_are_chosen_the_picture_s_way_up() {
+        let all = [0.0, 0.0, 1.0, 1.0];
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        // Upright: as dragged, either way.
+        assert!(near(chosen((0.6, 0.5), (0.1, 0.2), 0, all).unwrap(), [0.1, 0.2, 0.5, 0.3]));
+        // Shown a quarter turn clockwise, the shown top right is the picture's top left.
+        let r = chosen((0.5, 0.0), (1.0, 0.5), 1, all).unwrap();
+        assert!(near(r, [0.0, 0.0, 0.5, 0.5]), "{r:?}");
+        let r = chosen((0.0, 0.0), (0.5, 0.25), 2, all).unwrap();
+        assert!(near(r, [0.5, 0.75, 0.5, 0.25]), "{r:?}");
+        // Within the part shown (black bars cut off).
+        let r = chosen((0.0, 0.0), (0.5, 0.5), 0, [0.0, 0.1, 1.0, 0.8]).unwrap();
+        assert!(near(r, [0.0, 0.1, 0.5, 0.4]), "{r:?}");
+        assert_eq!(chosen((0.3, 0.3), (0.305, 0.4), 0, all), None);
+        // Dragging right shows more of the left, up to the edge.
+        let r = dragged([0.2, 0.2, 0.5, 0.5], (0.2, 0.0));
+        assert!(near(r, [0.1, 0.2, 0.5, 0.5]), "{r:?}");
+        assert!(near(dragged([0.2, 0.2, 0.5, 0.5], (-3.0, 3.0)), [0.5, 0.0, 0.5, 0.5]));
+        assert_eq!(unturn_move((0.1, 0.0), 1), (0.0, -0.1));
+    }
 
     fn picture(w: u32, h: u32, bars: Bars, value: impl Fn(u32, u32) -> u8) -> impl Fn(u32, u32) -> u8 {
         move |x, y| {

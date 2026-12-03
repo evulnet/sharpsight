@@ -165,6 +165,29 @@ impl Host {
         }
     }
 
+    /// The window's inside, physical pixels (None without a window, or maximised).
+    fn resizable_size(&self) -> Option<(f32, f32)> {
+        let Host::Window { window, .. } = self else { return None };
+        if window.is_maximized() || window.fullscreen().is_some() {
+            return None;
+        }
+        let s = window.inner_size();
+        Some((s.width as f32, s.height as f32))
+    }
+
+    /// Room for the window on its monitor, physical pixels.
+    fn monitor_size(&self) -> Option<(f32, f32)> {
+        let Host::Window { window, .. } = self else { return None };
+        let s = window.current_monitor()?.size();
+        Some((s.width as f32, s.height as f32))
+    }
+
+    fn resize(&self, size: (f32, f32)) {
+        if let Host::Window { window, .. } = self {
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(size.0.round(), size.1.round()));
+        }
+    }
+
     fn take_input(&mut self) -> egui::RawInput {
         match self {
             Host::Window { window, egui_winit, .. } => egui_winit.take_egui_input(window),
@@ -185,6 +208,14 @@ impl Host {
             egui_winit.handle_platform_output(window, out);
         }
     }
+}
+
+/// Choosing a crop: the drag across the picture, in points, and whether to play on after.
+#[derive(Debug, Clone, Copy)]
+struct Choosing {
+    from: Option<egui::Pos2>,
+    to: Option<egui::Pos2>,
+    resume: bool,
 }
 
 pub struct Ui {
@@ -252,6 +283,16 @@ pub struct Ui {
     /// Screenshots asked for, taken in turn (one may wait for the original).
     pending_shot: std::collections::VecDeque<ShotKind>,
     sent_crop: Option<bool>,
+    /// A crop of the user's choosing, for this video only: fractions of the picture (its own
+    /// way up), left, top, width, height. Only it is converted and enhanced.
+    region: Option<[f32; 4]>,
+    sent_region: Option<[f32; 4]>,
+    /// Choosing a crop.
+    choosing: Option<Choosing>,
+    /// The window's size before it was fitted to the crop (physical pixels), to go back to.
+    before_crop: Option<(f32, f32)>,
+    /// The window's to be fitted to the crop, once a frame of it's in.
+    fit_crop: bool,
     /// The part of the picture shown (cropped), as fractions: left, top, width, height.
     crop: [f32; 4],
     /// The size VSR's asked for: the whole picture at the scale it's shown.
@@ -572,6 +613,11 @@ impl Ui {
             keys: Default::default(),
             pending_shot: Default::default(),
             sent_crop: None,
+            region: None,
+            sent_region: None,
+            choosing: None,
+            before_crop: None,
+            fit_crop: false,
             crop: [0.0, 0.0, 1.0, 1.0],
             target: (0, 0),
             rect_points: egui::Rect::NOTHING,
@@ -671,6 +717,9 @@ impl Ui {
         self.sent_deint = Some(self.settings.deinterlace);
         engine.send(Command::AutoCrop(self.settings.picture.auto_crop));
         self.sent_crop = Some(self.settings.picture.auto_crop);
+        // A crop's for the video it was chosen on (the window keeps its shape).
+        (self.region, self.sent_region, self.choosing, self.fit_crop) = (None, None, None, false);
+        self.before_crop = None;
         self.pending_shot.clear();
         self.check_screen(true);
         engine.send(Command::Screen(self.screen));
@@ -954,6 +1003,62 @@ impl Ui {
         self.host.request_redraw();
     }
 
+    /// Starts choosing a crop (paused), or stops choosing, or uncrops.
+    fn crop_or_uncrop(&mut self) {
+        if let Some(c) = self.choosing.take() {
+            self.osd = None;
+            if c.resume {
+                self.toggle_play();
+            }
+        } else if self.region.take().is_some() {
+            if let Some(size) = self.before_crop.take() {
+                self.host.resize(size);
+            }
+            self.say("Uncropped");
+        } else if let Some(m) = &self.media {
+            let resume = m.player.playing;
+            if resume {
+                self.toggle_play();
+            }
+            self.choosing = Some(Choosing { from: None, to: None, resume });
+        }
+        self.host.request_redraw();
+    }
+
+    /// Crops to `region` (chosen with the mouse).
+    fn crop_to(&mut self, region: [f32; 4]) {
+        let resume = self.choosing.take().is_some_and(|c| c.resume);
+        self.region = Some(region);
+        self.fit_crop = true;
+        let p = &mut self.settings.picture;
+        (p.zoom, p.pan) = (1.0, (0.0, 0.0));
+        let hint = self.settings.shortcuts.hint(Act::Crop);
+        self.say(format!("Cropped: drag the picture to look around; Crop again to uncrop{hint}"));
+        if resume {
+            self.toggle_play();
+        }
+    }
+
+    /// Fits the window to the crop's shape, keeping about the picture's area, once.
+    fn fit_to_crop(&mut self, central: egui::Rect, ppp: f32) {
+        let made = self.media.as_ref().and_then(|m| m.frame.as_ref()).is_some_and(|f| f.region.is_some());
+        if !self.fit_crop || !made || !self.rect.w.is_finite() || self.rect.h <= 0.0 {
+            return;
+        }
+        self.fit_crop = false;
+        let Some(inner) = self.host.resizable_size() else { return };
+        let (cw, ch) = (central.width() * ppp, central.height() * ppp);
+        let aspect = self.rect.w / self.rect.h;
+        let (extra_w, extra_h) = (inner.0 - cw, inner.1 - ch);
+        let (mut w, mut h) = ((cw * ch * aspect).sqrt(), (cw * ch / aspect).sqrt());
+        if let Some((mw, mh)) = self.host.monitor_size() {
+            let k = ((mw * 0.9 - extra_w) / w).min((mh * 0.85 - extra_h) / h).min(1.0);
+            (w, h) = (w * k, h * k);
+        }
+        self.before_crop.get_or_insert(inner);
+        self.host.resize((w + extra_w, h + extra_h));
+    }
+
     fn release_hold(&mut self) {
         self.hold = None;
         self.osd = None;
@@ -1037,6 +1142,8 @@ impl Ui {
                 self.say(text);
             }
             Act::Fullscreen => self.toggle_fullscreen(),
+            Act::Crop => self.crop_or_uncrop(),
+            Act::LeaveFullscreen if self.choosing.is_some() => self.crop_or_uncrop(),
             Act::LeaveFullscreen => {
                 if self.host.fullscreen() {
                     self.toggle_fullscreen();
@@ -1351,12 +1458,21 @@ impl Ui {
         let video_rect = self.rect_points;
         let zoomed = self.settings.picture.zoom != 1.0 || self.settings.picture.pan != (0.0, 0.0);
         let mut pan_drag = egui::Vec2::ZERO;
+        let mut crop_drag = egui::Vec2::ZERO;
+        let mut choosing = self.choosing;
+        let mut chose: Option<(egui::Pos2, egui::Pos2)> = None;
+        let cropped = self.region.is_some();
         let mut wheel = (0.0f32, false);
         let osd = self.osd.as_ref().filter(|(_, t)| t.elapsed() < OSD_FOR).map(|(s, t)| (s.clone(), t.elapsed()));
         let thumb = self.thumb();
         let panel_open = self.panel_open();
         let output = {
             let view = panel::View {
+                crop: match (self.choosing, self.region) {
+                    (Some(_), _) => panel::CropView::Choosing,
+                    (None, Some(_)) => panel::CropView::Cropped,
+                    (None, None) => panel::CropView::None,
+                },
                 video: self.media.as_ref().map(|m| &m.info),
                 frame: self.media.as_ref().and_then(|m| m.frame.as_ref()),
                 summary: &summary,
@@ -1410,12 +1526,63 @@ impl Ui {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     central = ui.max_rect();
                     let r = ui.allocate_rect(central, egui::Sense::click_and_drag());
-                    double_clicked = r.double_clicked();
-                    if r.clicked() && !compare {
+                    double_clicked = r.double_clicked() && choosing.is_none();
+                    if r.clicked() && !compare && choosing.is_none() {
                         actions.push(Action::TogglePlay);
                     }
-                    // Zoomed in: dragged around.
-                    if !compare && zoomed && r.dragged() {
+                    if let Some(c) = &mut choosing {
+                        // Choosing a crop: dragged across.
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        if r.drag_started() {
+                            c.from = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos());
+                        }
+                        if r.dragged()
+                            && let Some(p) = r.interact_pointer_pos()
+                        {
+                            c.to = Some(p);
+                        }
+                        if r.drag_stopped()
+                            && let (Some(a), Some(b)) = (c.from, c.to)
+                        {
+                            chose = Some((a, b));
+                        }
+                        let painter = ui.painter();
+                        let dim = egui::Color32::from_black_alpha(150);
+                        match (c.from, c.to) {
+                            (Some(a), Some(b)) if r.dragged() && video_rect.is_positive() => {
+                                let sel = egui::Rect::from_two_pos(a, b).intersect(video_rect);
+                                let v = video_rect;
+                                for part in [
+                                    egui::Rect::from_min_max(v.min, egui::pos2(v.max.x, sel.min.y)),
+                                    egui::Rect::from_min_max(egui::pos2(v.min.x, sel.max.y), v.max),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(v.min.x, sel.min.y),
+                                        egui::pos2(sel.min.x, sel.max.y),
+                                    ),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(sel.max.x, sel.min.y),
+                                        egui::pos2(v.max.x, sel.max.y),
+                                    ),
+                                ] {
+                                    painter.rect_filled(part, 0.0, dim);
+                                }
+                                painter.rect_stroke(sel, 0.0, (1.5, egui::Color32::WHITE), egui::StrokeKind::Outside);
+                            }
+                            _ => {}
+                        }
+                        let area = if video_rect.is_positive() { video_rect.intersect(central) } else { central };
+                        let text = "Drag across the part of the picture to crop to (Esc: cancel)";
+                        let galley =
+                            painter.layout_no_wrap(text.into(), egui::FontId::proportional(18.0), egui::Color32::WHITE);
+                        let pos = egui::pos2(area.center().x - galley.size().x / 2.0, area.top() + 20.0);
+                        let bg = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(10.0, 6.0));
+                        painter.rect_filled(bg, 6.0, dim);
+                        painter.galley(pos, galley, egui::Color32::WHITE);
+                    } else if !compare && cropped && r.dragged() {
+                        // Cropped: dragged to look around the picture.
+                        crop_drag += r.drag_delta();
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if !compare && zoomed && r.dragged() {
                         pan_drag += r.drag_delta();
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
@@ -1506,6 +1673,27 @@ impl Ui {
         if double_clicked {
             self.toggle_fullscreen();
         }
+        self.choosing = choosing.filter(|_| self.choosing.is_some());
+        if let Some((a, b)) = chose
+            && video_rect.is_positive()
+            && let Some(m) = &self.media
+        {
+            let at = |p: egui::Pos2| {
+                ((p.x - video_rect.left()) / video_rect.width(), (p.y - video_rect.top()) / video_rect.height())
+            };
+            match crate::crop::chosen(at(a), at(b), m.info.turns, self.crop) {
+                Some(r) => self.crop_to(r),
+                // Too small: try again.
+                None => self.choosing = self.choosing.map(|c| Choosing { from: None, to: None, ..c }),
+            }
+        }
+        if crop_drag != egui::Vec2::ZERO
+            && video_rect.is_positive()
+            && let (Some(r), Some(m)) = (self.region, &self.media)
+        {
+            let d = (crop_drag.x / video_rect.width(), crop_drag.y / video_rect.height());
+            self.region = Some(crate::crop::dragged(r, crate::crop::unturn_move(d, m.info.turns)));
+        }
         if pan_drag != egui::Vec2::ZERO && video_rect.is_positive() {
             let p = &mut self.settings.picture;
             p.pan.0 = (p.pan.0 - pan_drag.x / video_rect.width()).clamp(-0.5, 0.5);
@@ -1591,6 +1779,7 @@ impl Ui {
         // The video's rectangle, in physical pixels.
         let ppp = output.pixels_per_point;
         self.place_video(central, ppp);
+        self.fit_to_crop(central, ppp);
         self.send_changes();
 
         // Subtitles, drawn for the screen's pixels.
@@ -1670,8 +1859,10 @@ impl Ui {
             h: central.height() * ppp,
         };
         let p = &self.settings.picture;
+        // A frame made from a crop is all shown (its shape is the crop's).
+        let made_from = m.frame.as_ref().and_then(|f| f.region);
         // Black bars cut off, as fractions of the picture.
-        self.crop = match (p.auto_crop, m.frame.as_ref()) {
+        self.crop = match (p.auto_crop && made_from.is_none(), m.frame.as_ref()) {
             (true, Some(f)) if f.bars.is_some_and(|b| !b.is_none()) => {
                 let b = f.bars.expect("checked");
                 let (w, h) = (f.source_size.0.max(1) as f32, f.source_size.1.max(1) as f32);
@@ -1684,7 +1875,7 @@ impl Ui {
         let c = self.crop;
         // The crop and the aspect are the file's way up; the rectangle's as shown.
         let side = m.info.turns % 2 == 1;
-        let aspect = p.aspect.unwrap_or(m.info.aspect) as f32 * c[2] / c[3];
+        let aspect = p.aspect.unwrap_or(m.info.aspect) as f32 * c[2] / c[3] * made_from.map_or(1.0, |r| r[2] / r[3]);
         let fit = Rect::fit(area, if side { 1.0 / aspect } else { aspect });
         let (w, h) = ((fit.w * p.zoom).round().max(1.0), (fit.h * p.zoom).round().max(1.0));
         let (cx, cy) = (area.x + area.w / 2.0 - p.pan.0 * w, area.y + area.h / 2.0 - p.pan.1 * h);
@@ -1857,6 +2048,11 @@ impl Ui {
             m.engine.send(Command::AutoCrop(self.settings.picture.auto_crop));
             self.sent_crop = Some(self.settings.picture.auto_crop);
         }
+        if self.sent_region != self.region {
+            m.engine.send(Command::Region(self.region));
+            self.sent_region = self.region;
+            changed = true;
+        }
         if changed {
             self.refresh();
         }
@@ -1922,6 +2118,7 @@ pub struct Screenshot {
     audio: bool,
     /// Things to do on the way, as SECS:ACTION, where ACTION is seek=S, pause, play,
     /// audio=TRACK (the menu's, from 0; or audio=none), click=X,Y, hover=X,Y, speed=S,
+    /// press=X,Y and release=X,Y (the mouse button, for drags: hover=X,Y between),
     /// shot=KIND (Enhanced, Original, SideBySide: what act=Screenshot takes),
     /// or act=NAME (what a key does: StepBack, Screenshot, ZoomIn...).
     /// Repeatable.
@@ -1931,6 +2128,7 @@ pub struct Screenshot {
 
 enum Step {
     Click(f32, f32),
+    Button(f32, f32, bool),
     Hover(f32, f32),
     Seek(f64),
     Pause,
@@ -1948,10 +2146,14 @@ fn parse_step(s: &str) -> Result<(f64, Step)> {
     let (name, arg) = a.split_once('=').unwrap_or((a, ""));
     let step = match name {
         "seek" => Step::Seek(arg.parse()?),
-        "click" | "hover" => {
+        "click" | "hover" | "press" | "release" => {
             let (x, y) = anyhow::Context::context(arg.split_once(','), "expected X,Y")?;
             let (x, y) = (x.parse()?, y.parse()?);
-            if name == "click" { Step::Click(x, y) } else { Step::Hover(x, y) }
+            match name {
+                "click" => Step::Click(x, y),
+                "hover" => Step::Hover(x, y),
+                _ => Step::Button(x, y, name == "press"),
+            }
         }
         "pause" => Step::Pause,
         "act" => Step::Act(
@@ -2019,6 +2221,14 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
             let (t, step) = steps.pop_front().expect("checked");
             let was = ui.media.as_ref().map(|m| m.player.position());
             match step {
+                Step::Button(x, y, pressed) => {
+                    if let Host::Headless { events, .. } = &mut ui.host {
+                        let pos = egui::pos2(x, y);
+                        events.push(egui::Event::PointerMoved(pos));
+                        let button = egui::PointerButton::Primary;
+                        events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() });
+                    }
+                }
                 Step::Click(x, y) | Step::Hover(x, y) => {
                     if let Host::Headless { events, .. } = &mut ui.host {
                         let pos = egui::pos2(x, y);
