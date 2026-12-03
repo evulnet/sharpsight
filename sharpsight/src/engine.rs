@@ -977,7 +977,15 @@ fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(
     };
     // Even sizes, as the SDK prefers; at most 4K-ish times two, to bound memory.
     let (w, h) = ((w / 2 * 2).min(8192), (h / 2 * 2).min(8192));
-    (w > source.0 && h > source.1).then_some((w, h))
+    if w > source.0 && h > source.1 {
+        Some((w, h))
+    } else if e.upscale.mode() != Mode::Bicubic && source.0 <= 8192 && source.1 <= 8192 {
+        // Shown no bigger than the video (4K on a 4K screen, say): VSR still cleans it up,
+        // at the video's own size, as it won't make pictures smaller; the display scales.
+        Some(source)
+    } else {
+        None
+    }
 }
 
 impl Gpu {
@@ -1124,16 +1132,20 @@ impl Gpu {
                             stream.sync()?;
                             upscale_cpu = t.elapsed().as_secs_f32() * 1000.0;
                             ran_upscale = true;
-                            parts.push(mode_label(mode));
+                            parts.push(if c.key.upscale == Some(c.key.source) {
+                                format!("{} at the video's own size", mode_label(mode))
+                            } else {
+                                mode_label(mode)
+                            });
                         }
                         chain_desc = parts.join(", then ");
                     }
                 }
                 Ok(_) => {
-                    // Nothing to do: no restoring, and shown no bigger than the video.
+                    // Nothing to do: bicubic, no restoring, and shown no bigger than the video.
                     g.chain = None;
                     g.chain_error = None;
-                    chain_desc = "no upscaling (shown no bigger than the video)".into();
+                    chain_desc = "none (bicubic, and shown no bigger than the video)".into();
                 }
             }
         }
@@ -1371,11 +1383,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upscales_only_when_bigger() {
+    fn upscales_when_bigger_else_keeps_the_size() {
         let e = Enhance::default();
         assert_eq!(upscale_size(&e, (1280, 720), (2560, 1440)), Some((2560, 1440)));
-        assert_eq!(upscale_size(&e, (1920, 1080), (1280, 720)), None);
-        assert_eq!(upscale_size(&e, (1280, 720), (1281, 721)), None);
+        // No bigger: VSR at the video's own size, unless it's bicubic.
+        assert_eq!(upscale_size(&e, (1920, 1080), (1280, 720)), Some((1920, 1080)));
+        assert_eq!(upscale_size(&e, (1280, 720), (1281, 721)), Some((1280, 720)));
+        let mut b = e.clone();
+        b.upscale.family = crate::settings::Family::Bicubic;
+        assert_eq!(upscale_size(&b, (1920, 1080), (1280, 720)), None);
         let e = Enhance { output: OutputSize::Scale(2.0), ..Enhance::default() };
         assert_eq!(upscale_size(&e, (960, 540), (100, 100)), Some((1920, 1080)));
     }

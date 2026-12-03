@@ -68,6 +68,8 @@ pub struct View<'a> {
     /// The thumbnail for where the pointer's over the seek bar: its time, the texture and
     /// its size in pixels.
     pub thumb: Option<(f64, egui::TextureId, egui::Vec2)>,
+    /// The panel's showing (docked, or over the video in full screen).
+    pub panel_open: bool,
 }
 
 /// What the window's display is, as last looked at.
@@ -153,7 +155,17 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
             {
                 actions.push(Action::Fullscreen);
             }
-            ui.toggle_value(&mut s.show_panel, "Enhance").on_hover_text("The enhancement panel (Tab)");
+            if ui
+                .selectable_label(v.panel_open, "Panel")
+                .on_hover_text(if v.fullscreen {
+                    "The panel, over the video (Tab); it also comes out at the screen's right edge"
+                } else {
+                    "Show or hide the panel (Tab)"
+                })
+                .clicked()
+            {
+                actions.push(Action::Act(Act::Panel));
+            }
             if !s.recent.is_empty() {
                 ui.menu_button("Recent", |ui| {
                     for p in &s.recent {
@@ -379,6 +391,12 @@ fn level_slider(ui: &mut Ui, level: &mut Level) -> egui::Response {
 
 /// The Enhance panel.
 pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.small_button("Hide").on_hover_text("Hide the panel (Tab)").clicked() {
+            actions.push(Action::Act(Act::Panel));
+        }
+    });
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if let Some(e) = v.error {
             ui.colored_label(RED, e);

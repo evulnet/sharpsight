@@ -163,6 +163,13 @@ pub struct Ui {
     wipe: f32,
     /// The key held down to see the original (all of it, unenhanced) while it's held.
     hold: Option<winit::keyboard::PhysicalKey>,
+    /// Full screen: the panel's over the video because the pointer went to the right edge
+    /// (`peek`, till it leaves), or because it was asked for (`pinned`, Tab).
+    peek: bool,
+    pinned: bool,
+    /// Where the panel and the controls were last drawn over the video, in points.
+    over_panel: egui::Rect,
+    over_bar: egui::Rect,
     last_save: Instant,
     /// No sound at all (checks without a screen).
     audio_off: bool,
@@ -302,6 +309,89 @@ fn window_icon() -> Option<winit::window::Icon> {
     }
 }
 
+/// The panel's width to start with, docked, and over the video in full screen.
+const PANEL_WIDTH: f32 = 340.0;
+/// Full screen: the controls go once the pointer's been still this long (playing).
+const BAR_IDLE: f32 = 2.5;
+/// Full screen: the pointer this near the right edge brings the panel out.
+const EDGE: f32 = 8.0;
+
+/// Full screen's controls and panel, over the video rather than beside it: the controls
+/// while the pointer moves (or it's paused), the panel at the right edge or asked for.
+struct Overlays<'a> {
+    peek: &'a mut bool,
+    pinned: bool,
+    /// Where each was drawn, for the next frame's hit tests.
+    panel: &'a mut egui::Rect,
+    bar: &'a mut egui::Rect,
+}
+
+impl Overlays<'_> {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &panel::View,
+        s: &mut Settings,
+        st: &mut PanelState,
+        actions: &mut Vec<Action>,
+    ) {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let (pointer, idle) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.time_since_last_movement()));
+        // A menu or a drag that started in the panel keeps it out.
+        let busy = egui::Popup::is_any_open(&ctx) || ctx.dragged_id().is_some();
+        if let Some(p) = pointer {
+            if p.x >= screen.right() - EDGE && !self.bar.contains(p) {
+                *self.peek = true;
+            } else if *self.peek && !busy && !self.panel.expand(24.0).contains(p) {
+                *self.peek = false;
+            }
+        }
+        let panel = self.pinned || *self.peek;
+        let bar = panel
+            || busy
+            || !view.playing
+            || idle < BAR_IDLE
+            || pointer.is_some_and(|p| p.y >= screen.bottom() - 80.0 || self.bar.contains(p));
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("controls-over-shown"), bar, 0.2);
+        *self.bar = egui::Rect::NOTHING;
+        if shown > 0.0 {
+            let r = egui::Area::new(egui::Id::unique("controls-over"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.multiply_opacity(shown);
+                    let frame = egui::Frame::side_top_panel(ui.style());
+                    frame.show(ui, |ui| {
+                        ui.set_width(screen.width() - frame.total_margin().sum().x);
+                        panel::controls(ui, view, s, st, actions);
+                    });
+                });
+            *self.bar = r.response.rect;
+        }
+        *self.panel = egui::Rect::NOTHING;
+        if panel {
+            let bottom = if self.bar.is_positive() { self.bar.top() } else { screen.bottom() };
+            let r = egui::Area::new(egui::Id::unique("enhance-over"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    let frame = egui::Frame::side_top_panel(ui.style());
+                    frame.show(ui, |ui| {
+                        let m = frame.total_margin().sum();
+                        ui.set_width(PANEL_WIDTH - m.x);
+                        ui.set_height((bottom - screen.top() - m.y).max(100.0));
+                        panel::enhance(ui, view, s, st, actions);
+                    });
+                });
+            *self.panel = r.response.rect;
+        }
+        if !bar && !panel {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+}
+
 impl Ui {
     fn new(el: &ActiveEventLoop, proxy: EventLoopProxy<Wake>) -> Result<Self> {
         let window = Arc::new(
@@ -356,6 +446,10 @@ impl Ui {
             sent_compare: false,
             wipe: 0.5,
             hold: None,
+            peek: false,
+            pinned: false,
+            over_panel: egui::Rect::NOTHING,
+            over_bar: egui::Rect::NOTHING,
             last_save: Instant::now(),
             pending_target: None,
             screen: engine::Screen::default(),
@@ -646,6 +740,13 @@ impl Ui {
     fn toggle_fullscreen(&mut self) {
         let full = self.host.fullscreen();
         self.host.set_fullscreen(!full);
+        self.peek = false;
+        self.pinned = false;
+    }
+
+    /// The panel's showing: docked beside the video, or over it in full screen.
+    fn panel_open(&self) -> bool {
+        if self.host.fullscreen() { self.pinned || self.peek } else { self.settings.show_panel }
     }
 
     fn open_dialog(&mut self) {
@@ -802,7 +903,14 @@ impl Ui {
                     self.toggle_fullscreen();
                 }
             }
-            Act::Panel => s.show_panel = !s.show_panel,
+            Act::Panel => {
+                if self.host.fullscreen() {
+                    self.pinned = !(self.pinned || self.peek);
+                    self.peek = false;
+                } else {
+                    s.show_panel = !s.show_panel;
+                }
+            }
             Act::Vsr => {
                 s.enhance.enabled = !s.enhance.enabled;
                 let text = if s.enhance.enabled { "VSR on" } else { "VSR off" };
@@ -1066,6 +1174,7 @@ impl Ui {
         let mut wheel = (0.0f32, false);
         let osd = self.osd.as_ref().filter(|(_, t)| t.elapsed() < OSD_FOR).map(|(s, t)| (s.clone(), t.elapsed()));
         let thumb = self.thumb();
+        let panel_open = self.panel_open();
         let output = {
             let view = panel::View {
                 video: self.media.as_ref().map(|m| &m.info),
@@ -1088,20 +1197,28 @@ impl Ui {
                 has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
                 display: self.display_state,
                 thumb,
+                panel_open,
             };
             let settings = &mut self.settings;
             let state = &mut self.panel;
             let wipe = self.wipe;
+            let (peek, pinned) = (&mut self.peek, self.pinned);
+            let (over_panel, over_bar) = (&mut self.over_panel, &mut self.over_bar);
             let compare = settings.compare && self.hold.is_none();
             let enhanced = view.frame.is_some_and(|f| f.enhanced);
             self.egui.run_ui(raw, |ui| {
-                egui::Panel::bottom("controls").show(ui, |ui| {
-                    panel::controls(ui, &view, settings, state, &mut actions);
-                });
-                if settings.show_panel {
-                    egui::Panel::right("enhance").default_size(340.0).resizable(true).show(ui, |ui| {
-                        panel::enhance(ui, &view, settings, state, &mut actions);
+                if fullscreen {
+                    let mut o = Overlays { peek, pinned, panel: over_panel, bar: over_bar };
+                    o.show(ui, &view, settings, state, &mut actions);
+                } else {
+                    egui::Panel::bottom("controls").show(ui, |ui| {
+                        panel::controls(ui, &view, settings, state, &mut actions);
                     });
+                    if settings.show_panel {
+                        egui::Panel::right("enhance").default_size(PANEL_WIDTH).resizable(true).show(ui, |ui| {
+                            panel::enhance(ui, &view, settings, state, &mut actions);
+                        });
+                    }
                 }
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     central = ui.max_rect();
