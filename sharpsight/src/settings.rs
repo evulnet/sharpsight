@@ -468,6 +468,8 @@ pub struct Settings {
     /// The playlist, in order (paths that are text), and whether its drawer's out.
     pub playlist: Vec<String>,
     pub show_playlist: bool,
+    /// Loop: the video (or, playing a playlist, the whole list) starts again at its end.
+    pub repeat: bool,
     pub picture: Picture,
     pub shortcuts: crate::shortcuts::Shortcuts,
     /// What a screenshot's of.
@@ -904,6 +906,7 @@ impl Default for Settings {
             recent: Vec::new(),
             playlist: Vec::new(),
             show_playlist: false,
+            repeat: false,
             picture: Picture::default(),
             shortcuts: Default::default(),
             shot: Default::default(),

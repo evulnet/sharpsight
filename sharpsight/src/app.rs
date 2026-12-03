@@ -38,6 +38,8 @@ pub enum Wake {
 
 /// How long a message stays over the video.
 const OSD_FOR: Duration = Duration::from_millis(1800);
+/// Sound whose position hasn't moved for this long has stopped being the clock.
+const SOUND_STALLED: Duration = Duration::from_millis(400);
 
 /// How long the video's size has to stay put before VSR's rebuilt for it.
 const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -287,6 +289,8 @@ pub struct Ui {
     list: Option<crate::playlist::Cursor>,
     /// The video's ended, and the playlist goes on to the next.
     list_ended: bool,
+    /// The sound clock's last position, and when it got there (to tell it's stopped).
+    sound_seen: Option<(f64, Instant)>,
     /// A crop of the user's choosing, for this video only: fractions of the picture (its own
     /// way up), left, top, width, height. Only it is converted and enhanced.
     region: Option<[f32; 4]>,
@@ -617,6 +621,7 @@ impl Ui {
             sent_crop: None,
             list: None,
             list_ended: false,
+            sound_seen: None,
             region: None,
             sent_region: None,
             choosing: None,
@@ -869,10 +874,15 @@ impl Ui {
             self.seek(p);
         }
         let Some(m) = &mut self.media else { return };
-        if m.player.finished() {
-            let serial = m.player.restart().0;
-            m.engine.send(Command::Seek { secs: 0.0, serial, before: None });
+        // At the end (or as good as: everything's decoded and the last frame's showing),
+        // play starts again from the beginning, whatever the button showed.
+        let last = m.info.duration.map(|d| d - 2.0 / m.info.fps.max(1.0));
+        if m.player.finished() || m.player.ended && last.is_some_and(|l| m.player.position() >= l) {
+            self.seek(0.0);
+            let Some(m) = &mut self.media else { return };
+            m.player.playing = false;
         }
+        let Some(m) = &mut self.media else { return };
         m.player.playing = !m.player.playing;
         m.player.resumed = m.player.playing;
         m.player.clock.run(m.player.playing);
@@ -1239,6 +1249,11 @@ impl Ui {
             }
             Act::Fullscreen => self.toggle_fullscreen(),
             Act::Crop => self.crop_or_uncrop(),
+            Act::Loop => {
+                s.repeat = !s.repeat;
+                let on = s.repeat;
+                self.say(if on { "Loop on" } else { "Loop off" });
+            }
             Act::Playlist => {
                 if self.host.fullscreen() {
                     self.say("The playlist's shown in a window (leave full screen for it)");
@@ -1421,12 +1436,27 @@ impl Ui {
     fn take_frames(&mut self) {
         self.receive_frames();
         let Some(m) = &mut self.media else { return };
-        // The sound's the clock, while there's some to go by.
+        // The sound's the clock, while there's some to go by. Sound that's stopped moving
+        // (a device still saying it has some queued at the very end) isn't: the picture
+        // goes on by the wall clock from there.
+        if !m.player.playing || m.player.awaiting() {
+            self.sound_seen = None;
+        }
         if m.player.playing
             && !m.player.awaiting()
             && let Some(p) = m.audio.as_ref().and_then(|a| a.position())
         {
-            m.player.clock.set(p);
+            let now = Instant::now();
+            let moving = match self.sound_seen {
+                Some((was, since)) if was == p => now.duration_since(since) < SOUND_STALLED,
+                _ => {
+                    self.sound_seen = Some((p, now));
+                    true
+                }
+            };
+            if moving {
+                m.player.clock.set(p);
+            }
         }
         if m.player.clock.speed != self.settings.speed {
             m.player.clock.set_speed(self.settings.speed);
@@ -1483,10 +1513,17 @@ impl Ui {
             }
         }
         if m.player.playing && m.player.finished() {
+            if self.list.is_some() {
+                // The playlist goes on (or, looping, round again) from redraw.
+                self.list_ended = true;
+            } else if self.settings.repeat {
+                self.seek(0.0);
+                return;
+            }
+            let Some(m) = &mut self.media else { return };
             m.player.playing = false;
             m.player.clock.run(false);
             m.engine.send(Command::Play(false));
-            self.list_ended = self.list.is_some();
         }
     }
 
@@ -1555,6 +1592,8 @@ impl Ui {
         {
             if c.next < self.settings.playlist.len() {
                 self.play_entry(c.next, true);
+            } else if self.settings.repeat && !self.settings.playlist.is_empty() {
+                self.play_entry(0, true);
             } else {
                 self.list = None;
                 self.say("End of the playlist");

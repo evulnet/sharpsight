@@ -271,6 +271,16 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 actions.push(Action::Act(Act::Panel));
             }
             if ui
+                .selectable_label(s.repeat, "Loop")
+                .on_hover_text(format!(
+                    "Play the video again from the start when it ends (the whole list, playing a playlist){}",
+                    s.shortcuts.hint(Act::Loop)
+                ))
+                .clicked()
+            {
+                actions.push(Action::Act(Act::Loop));
+            }
+            if ui
                 .selectable_label(s.show_playlist && !v.fullscreen, "Playlist")
                 .on_hover_text(format!("Show or hide the playlist{}", s.shortcuts.hint(Act::Playlist)))
                 .clicked()

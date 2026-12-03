@@ -54,13 +54,14 @@ pub enum Act {
     AutoCrop,
     Crop,
     Playlist,
+    Loop,
     NextInList,
     PreviousInList,
     Quit,
 }
 
 impl Act {
-    pub const ALL: [Act; 47] = [
+    pub const ALL: [Act; 48] = [
         Act::PlayPause,
         Act::BackSmall,
         Act::ForwardSmall,
@@ -105,6 +106,7 @@ impl Act {
         Act::AutoCrop,
         Act::Crop,
         Act::Playlist,
+        Act::Loop,
         Act::NextInList,
         Act::PreviousInList,
         Act::Quit,
@@ -156,6 +158,7 @@ impl Act {
             Act::AutoCrop => "Black bars cropped on / off",
             Act::Crop => "Crop to a part of the picture / uncrop",
             Act::Playlist => "Show / hide the playlist",
+            Act::Loop => "Loop: play the video (or the playlist) again and again",
             Act::NextInList => "Next in the playlist",
             Act::PreviousInList => "Previous in the playlist",
             Act::Quit => "Quit",
@@ -240,6 +243,7 @@ const SHARPSIGHT: &[(&str, Act)] = &[
     ("K", Act::AutoCrop),
     ("Shift+C", Act::Crop),
     ("L", Act::Playlist),
+    ("Ctrl+L", Act::Loop),
     ("Ctrl+PageDown", Act::NextInList),
     ("Ctrl+PageUp", Act::PreviousInList),
 ];
@@ -284,6 +288,7 @@ const MPC_HC: &[(&str, Act)] = &[
     ("Num2", Act::PanDown),
     ("Shift+C", Act::Crop),
     ("L", Act::Playlist),
+    ("Ctrl+L", Act::Loop),
     ("Ctrl+PageDown", Act::NextInList),
     ("Ctrl+PageUp", Act::PreviousInList),
     ("Alt+X", Act::Quit),
