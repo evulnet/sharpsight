@@ -3,7 +3,9 @@
 A video player for Windows and Linux that makes video look better as it plays, using
 NVIDIA RTX Video Super Resolution, and shows you exactly what it's doing.
 
-NVIDIA RTX GPUs only.
+NVIDIA RTX GPUs only. Any RTX card plays with VSR, and Auto picks the most it can keep up
+with. The full settings on 4K60 video (VSR's top levels with frame generation) need an
+RTX 4080 or 5070 Ti, or faster; lower frame rates and sizes ask much less.
 
 ## What's different
 
@@ -17,9 +19,10 @@ best. Sharpsight is built around it.
   Where VSR only switches on when a picture is being scaled up, a 4K file on a 4K screen
   gets nothing; here it gets the full treatment.
 - **Upscaling you can steer.** The quality level, strength, a denoise or deblur pass
-  before upscaling, and TrueHDR are sliders, not a buried on/off toggle. Presets save
-  combinations. A before/after wipe, and a key you hold to see the original, show what
-  each setting changes.
+  before upscaling, and TrueHDR are sliders, not a buried on/off toggle. Profiles keep
+  whole sets of settings: switch between them from a drop-down, and each video remembers
+  the profile it was played with (a new one gets the last one used). A before/after wipe,
+  and a key you hold to see the original, show what each setting changes.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to
@@ -47,7 +50,8 @@ best. Sharpsight is built around it.
   changes, playback carries on and the sound comes back on the new device.
 - **No set-up.** There are no codec packs, filter chains or renderer menus. FFmpeg (LGPL)
   ships inside, and subtitles (including styled ASS with embedded fonts) render with
-  libass. Deinterlacing, inverse telecine and black-bar detection happen automatically.
+  libass. Deinterlacing, inverse telecine and black-bar detection happen automatically,
+  and phone video stored on its side plays upright.
 - **Respectful by default.** The installer is per-user and needs no admin. Sharpsight is
   offered under "Open with" for video files, but it never takes over your defaults; you
   choose it in Settings if you want it. The once-a-day update check (which you can turn
