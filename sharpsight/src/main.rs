@@ -6,6 +6,7 @@
 
 mod app;
 mod audio;
+mod auto;
 mod bench;
 mod crop;
 mod deint;

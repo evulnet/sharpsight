@@ -24,6 +24,9 @@ pub struct Enhance {
     pub sharpen: f32,
     /// Frames made in between the video's, up to the display's refresh rate.
     pub frame_gen: FrameGen,
+    /// The best VSR level (and frame generation quality) the GPU keeps up with, chosen as
+    /// it plays, in place of the ones set.
+    pub auto: bool,
 }
 
 /// Video Frame Generation: in-between frames, as many as the display has room for (60 fps
@@ -63,6 +66,7 @@ impl Default for Enhance {
             hdr: Hdr::default(),
             sharpen: 0.0,
             frame_gen: FrameGen::default(),
+            auto: false,
         }
     }
 }
@@ -214,8 +218,13 @@ impl Enhance {
     /// The same VSR settings, whether or not enhancement is on (presets don't hold RTX HDR's,
     /// which are kept as they are when one's chosen).
     pub fn same_as(&self, other: &Enhance) -> bool {
-        let vsr =
-            |e: &Enhance| Enhance { enabled: true, hdr: Hdr::default(), frame_gen: FrameGen::default(), ..e.clone() };
+        let vsr = |e: &Enhance| Enhance {
+            enabled: true,
+            hdr: Hdr::default(),
+            frame_gen: FrameGen::default(),
+            auto: false,
+            ..e.clone()
+        };
         vsr(self) == vsr(other)
     }
 }

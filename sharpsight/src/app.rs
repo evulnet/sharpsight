@@ -1519,6 +1519,7 @@ impl Ui {
             sdr_white: o.sdr_white,
             // Played faster, each frame's on screen for fewer refreshes.
             refresh_hz: self.host.refresh_hz() / self.settings.speed.max(0.1),
+            speed: self.settings.speed.max(0.1),
         };
     }
 
@@ -1613,6 +1614,9 @@ pub struct Screenshot {
     /// VSR's level: low, medium, high or ultra.
     #[arg(long)]
     level: Option<String>,
+    /// Let Auto choose the level and frame generation quality.
+    #[arg(long)]
+    auto: bool,
     /// Play the sound too (muted), so the picture follows its clock.
     #[arg(long)]
     audio: bool,
@@ -1681,6 +1685,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.enabled = !a.off;
     settings.enhance.hdr.enabled = a.rtx_hdr;
     settings.enhance.sharpen = a.sharpen;
+    settings.enhance.auto = a.auto;
     if let Some(q) = &a.frame_gen {
         settings.enhance.frame_gen.enabled = true;
         settings.enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)

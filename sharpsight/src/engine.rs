@@ -62,11 +62,13 @@ pub struct Screen {
     pub sdr_white: f32,
     /// Pictures it shows a second (its refresh rate), over the playing speed.
     pub refresh_hz: f64,
+    /// The playing speed.
+    pub speed: f64,
 }
 
 impl Default for Screen {
     fn default() -> Self {
-        Self { hdr: None, tone_map: true, measure: true, sdr_white: 203.0, refresh_hz: 60.0 }
+        Self { hdr: None, tone_map: true, measure: true, sdr_white: 203.0, refresh_hz: 60.0, speed: 1.0 }
     }
 }
 
@@ -282,6 +284,8 @@ pub struct FrameInfo {
     pub generated: u32,
     /// What frame generation's doing, or why it isn't, when it's on.
     pub framegen: Option<String>,
+    /// Auto's choice, when it's choosing.
+    pub auto: Option<String>,
 }
 
 pub struct Output {
@@ -898,6 +902,9 @@ struct Gpu {
     meter: PeakMeter,
     /// Frames go to the display in memory shared with it, while that works.
     share: Option<Arc<Sharer>>,
+    auto: crate::auto::Auto,
+    /// Auto's clock started.
+    epoch: Option<Instant>,
 }
 
 /// About the frame being processed, beyond the frame itself.
@@ -1152,6 +1159,33 @@ impl Gpu {
         };
         let vsr = enhance.enabled && g.sdk.is_ok() && (key.restore || key.upscale.is_some());
 
+        // Auto: its choice of level and frame generation, in place of the ones set.
+        let auto = enhance.auto && enhance.enabled;
+        // Frame generation wanted, with room on the display for it.
+        let wants_frame_gen =
+            enhance.frame_gen.multiplier(1.0 / run.frame_time, self.screen.refresh_hz) > 1 && enhance.enabled;
+        let now = self.epoch.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+        let chosen;
+        let enhance = if auto {
+            let s = crate::auto::Situation {
+                family: enhance.upscale.family,
+                multiplier: enhance.frame_gen.multiplier(1.0 / run.frame_time, self.screen.refresh_hz),
+                output: key.upscale.filter(|_| vsr),
+            };
+            let budget = (run.frame_time / self.screen.speed.max(0.1)) as f32 * 1000.0;
+            let c = self.auto.choose(s, budget, now);
+            let mut e = enhance.clone();
+            e.upscale.level = c.level;
+            match c.frame_gen {
+                Some(q) => e.frame_gen.quality = q,
+                None => e.frame_gen.enabled = false,
+            }
+            chosen = e;
+            &chosen
+        } else {
+            enhance
+        };
+
         // Upload, for pictures decoded on the CPU.
         let (ptrs, pitches, uploaded) = match &frame.src {
             Src::Picture(pic) => g.conv.upload(pic, &stream)?,
@@ -1374,7 +1408,10 @@ impl Gpu {
         };
         let mut between = Vec::new();
         let mut framegen_ms = None;
-        let framegen = if !enhance.enabled || !enhance.frame_gen.enabled {
+        let framegen = if auto && !enhance.frame_gen.enabled && wants_frame_gen {
+            g.frame_gen = None;
+            Some("off: Auto found no room for it".into())
+        } else if !enhance.enabled || !enhance.frame_gen.enabled {
             g.frame_gen = None;
             None
         } else if multiplier < 2 {
@@ -1460,6 +1497,16 @@ impl Gpu {
             readback: ms(6, 5),
             framegen: framegen_ms,
         };
+        if auto && run.playing && !compare && !rebuilt {
+            let budget = (run.frame_time / self.screen.speed.max(0.1)) as f32 * 1000.0;
+            let sample = crate::auto::Sample {
+                total: stages.gpu_total(),
+                upscale: stages.upscale,
+                framegen: stages.framegen,
+                budget,
+            };
+            self.auto.observe(sample, now);
+        }
         let format = format!(
             "{} {} {}",
             l.describe(),
@@ -1511,6 +1558,7 @@ impl Gpu {
             bars: None,
             generated: between.len() as u32,
             framegen,
+            auto: auto.then(|| self.auto.summary(vsr)).flatten(),
         };
         Ok((slot, info, between))
     }

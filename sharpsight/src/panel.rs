@@ -1129,6 +1129,18 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
     ui.add_enabled_ui(e.enabled, |ui| {
         presets(ui, e, &mut s.presets, st);
 
+        ui.checkbox(&mut e.auto, "Auto: the best the GPU keeps up with").on_hover_text(
+            "Chooses VSR's level, and frame generation's quality, as it plays: the best that leaves the \
+             GPU time to spare for every frame. Steps down at once when it falls behind, and back up only \
+             after a while with room to spare.",
+        );
+        if e.auto
+            && let Some(a) = v.frame.and_then(|i| i.auto.as_deref())
+        {
+            ui.label(RichText::new(a).weak());
+        }
+
+        ui.add_space(6.0);
         ui.label(RichText::new("Upscaling").strong());
         egui::ComboBox::from_id_salt("family").selected_text(e.upscale.family.label()).show_ui(ui, |ui| {
             for f in Family::ALL {
@@ -1137,7 +1149,11 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         });
         ui.label(RichText::new(e.upscale.family.hint()).weak().small());
         if e.upscale.family != Family::Bicubic {
-            level_slider(ui, &mut e.upscale.level).on_hover_text("Higher levels clean up more and cost more GPU time.");
+            // Auto chooses the level (shown above).
+            if !e.auto {
+                level_slider(ui, &mut e.upscale.level)
+                    .on_hover_text("Higher levels clean up more and cost more GPU time.");
+            }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
                 .on_hover_text("How much of VSR's enhancement is applied.");
         }
@@ -1185,13 +1201,14 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
     ui.add_space(6.0);
     ui.label(RichText::new("Frame generation").strong());
     ui.add_enabled_ui(s.enhance.enabled, |ui| {
+        let auto = s.enhance.auto;
         let f = &mut s.enhance.frame_gen;
         ui.checkbox(&mut f.enabled, "Fill the display's refresh rate").on_hover_text(
             "NVIDIA's Video Frame Generation makes frames in between the video's, as many as the display \
              has room for: 60 fps on a 120 Hz display gets one between each two, 24 fps on 144 Hz five. \
              Smoother motion; the sound stays in sync. Off while comparing. RTX 40 series and newer.",
         );
-        if f.enabled {
+        if f.enabled && !auto {
             ui.horizontal(|ui| {
                 ui.label("Quality");
                 for q in sharpsight_vfx::FrameGenQuality::ALL {
@@ -1225,9 +1242,9 @@ fn presets(ui: &mut Ui, e: &mut Enhance, mine: &mut Vec<Preset>, st: &mut PanelS
             |ui| {
                 for p in builtin.iter().chain(mine.iter()) {
                     if ui.selectable_label(current.as_deref() == Some(&p.name), &p.name).clicked() {
-                        let (enabled, hdr, frame_gen) = (e.enabled, e.hdr, e.frame_gen);
+                        let (enabled, hdr, frame_gen, auto) = (e.enabled, e.hdr, e.frame_gen, e.auto);
                         *e = p.enhance.clone();
-                        (e.enabled, e.hdr, e.frame_gen) = (enabled, hdr, frame_gen);
+                        (e.enabled, e.hdr, e.frame_gen, e.auto) = (enabled, hdr, frame_gen, auto);
                     }
                 }
             },

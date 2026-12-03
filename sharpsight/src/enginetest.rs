@@ -58,6 +58,9 @@ pub struct EngineTest {
     /// The display's refresh rate, Hz (for frame generation).
     #[arg(long, default_value_t = 120.0)]
     hz: f64,
+    /// Let Auto choose the level and frame generation quality.
+    #[arg(long)]
+    auto: bool,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
@@ -85,6 +88,7 @@ pub fn run(a: EngineTest) -> Result<()> {
             enhance.upscale.level = l;
         }
     }
+    enhance.auto = a.auto;
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;
     }
@@ -237,6 +241,9 @@ pub fn run(a: EngineTest) -> Result<()> {
             );
             if let Some(n) = last_info.as_ref().and_then(|i| i.framegen.as_deref()) {
                 println!("  frame generation: {n}");
+            }
+            if let Some(n) = last_info.as_ref().and_then(|i| i.auto.as_deref()) {
+                println!("  auto: {n}");
             }
             if let Some(i) = &last_info {
                 println!(
