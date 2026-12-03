@@ -8,7 +8,10 @@ use anyhow::Result;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::monitor::VideoModeHandle;
 use winit::window::{Fullscreen, Window, WindowId};
+
+use crate::refresh;
 
 use crate::audio::Audio;
 use crate::engine::{self, Command, EngineEvent, FrameInfo};
@@ -89,7 +92,7 @@ impl Host {
             Host::Headless { .. } => None,
         };
         let test = std::env::var("SHARPSIGHT_TEST_HZ").ok().and_then(|v| v.parse::<f64>().ok());
-        window.map(|mhz| mhz as f64 / 1000.0).or(test).filter(|hz| *hz >= 20.0).unwrap_or(60.0)
+        window.map(crate::refresh::hz).or(test).filter(|hz| *hz >= 20.0).unwrap_or(60.0)
     }
 
     fn request_redraw(&self) {
@@ -127,6 +130,38 @@ impl Host {
         match self {
             Host::Window { window, .. } => window.set_fullscreen(on.then_some(Fullscreen::Borderless(None))),
             Host::Headless { fullscreen, .. } => *fullscreen = on,
+        }
+    }
+
+    /// The window's monitor's mode now, and the modes it lists (None without a window).
+    fn display_modes(&self) -> Option<(refresh::Mode, Vec<(refresh::Mode, VideoModeHandle)>)> {
+        let Host::Window { window, .. } = self else { return None };
+        let monitor = window.current_monitor()?;
+        let size = monitor.size();
+        let now = refresh::Mode {
+            size: (size.width, size.height),
+            bit_depth: 32,
+            millihertz: monitor.refresh_rate_millihertz()?,
+        };
+        let modes = monitor
+            .video_modes()
+            .map(|v| {
+                let size = v.size();
+                let mode = refresh::Mode {
+                    size: (size.width, size.height),
+                    bit_depth: v.bit_depth(),
+                    millihertz: v.refresh_rate_millihertz(),
+                };
+                (mode, v)
+            })
+            .collect();
+        Some((now, modes))
+    }
+
+    /// Full screen in a display mode of its own (the display's own comes back when it ends).
+    fn set_exclusive(&mut self, mode: VideoModeHandle) {
+        if let Host::Window { window, .. } = self {
+            window.set_fullscreen(Some(Fullscreen::Exclusive(mode)));
         }
     }
 
@@ -183,6 +218,10 @@ pub struct Ui {
     /// (`peek`, till it leaves), or because it was asked for (`pinned`, Tab).
     peek: bool,
     pinned: bool,
+    /// Matching the refresh rate (see refresh.rs): the frame rate last matched for, and the
+    /// display's own mode while it's been switched away from.
+    refresh_for: Option<f64>,
+    desktop_mode: Option<refresh::Mode>,
     /// Where the panel and the controls were last drawn over the video, in points.
     over_panel: egui::Rect,
     over_bar: egui::Rect,
@@ -268,6 +307,7 @@ impl ApplicationHandler<Wake> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
+                ui.restore_display();
                 ui.remember_position();
                 ui.settings.save();
                 // Stops the engine before the window goes.
@@ -291,6 +331,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::KeyboardInput { event, .. } if !response.consumed && !ui.egui.egui_wants_keyboard_input() => {
                 ui.key(&event);
                 if ui.quit {
+                    ui.restore_display();
                     ui.remember_position();
                     ui.settings.save();
                     ui.media = None;
@@ -511,6 +552,8 @@ impl Ui {
             hold: None,
             peek: false,
             pinned: false,
+            refresh_for: None,
+            desktop_mode: None,
             over_panel: egui::Rect::NOTHING,
             over_bar: egui::Rect::NOTHING,
             last_save: Instant::now(),
@@ -1633,8 +1676,64 @@ impl Ui {
         };
     }
 
+    /// In full screen, with the option on: the display switched to a refresh rate that's a
+    /// whole multiple of the video's frame rate, where it has one (see refresh.rs). Back to
+    /// its own when full screen ends or the option goes off. Between files it's left as it is,
+    /// so a playlist of films doesn't switch back and forth.
+    fn match_refresh(&mut self) {
+        if !(self.settings.match_refresh && self.host.fullscreen()) {
+            self.refresh_for = None;
+            if self.desktop_mode.take().is_some() && self.host.fullscreen() {
+                self.host.set_fullscreen(true);
+                self.check_screen(true);
+            }
+            return;
+        }
+        let Some(fps) = self.media.as_ref().and_then(|m| m.frame.as_ref().map(|f| f.rate.unwrap_or(m.info.fps))) else {
+            return;
+        };
+        if self.refresh_for.is_some_and(|f| (f - fps).abs() < 0.001) {
+            return;
+        }
+        self.refresh_for = Some(fps);
+        let Some((now, modes)) = self.host.display_modes() else { return };
+        let desktop = self.desktop_mode.unwrap_or(now);
+        let listed: Vec<refresh::Mode> = modes.iter().map(|(m, _)| *m).collect();
+        match refresh::pick(fps, desktop, &listed) {
+            Some(want) => {
+                self.desktop_mode = Some(desktop);
+                if (want.size, want.millihertz) != (now.size, now.millihertz)
+                    && let Some((_, handle)) = modes.into_iter().find(|(m, _)| *m == want)
+                {
+                    log::info!(
+                        "refresh rate: {} for {fps:.3} fps (from {})",
+                        refresh::describe(want.millihertz),
+                        refresh::describe(desktop.millihertz)
+                    );
+                    self.host.set_exclusive(handle);
+                    self.check_screen(true);
+                }
+            }
+            None => {
+                if self.desktop_mode.take().is_some() {
+                    log::info!("refresh rate: back to {} for {fps:.3} fps", refresh::describe(desktop.millihertz));
+                    self.host.set_fullscreen(true);
+                    self.check_screen(true);
+                }
+            }
+        }
+    }
+
+    /// Puts the display's own mode back, before quitting.
+    fn restore_display(&mut self) {
+        if self.desktop_mode.take().is_some() && self.host.fullscreen() {
+            self.host.set_fullscreen(false);
+        }
+    }
+
     /// Tells the engine about changed settings, sizes and comparing.
     fn send_changes(&mut self) {
+        self.match_refresh();
         self.check_screen(false);
         let Some(m) = &self.media else { return };
         let mut changed = false;

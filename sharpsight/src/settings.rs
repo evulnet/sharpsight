@@ -302,6 +302,8 @@ pub struct Settings {
     /// The display has variable refresh (G-Sync, FreeSync) on: each frame's drawn when it's
     /// due, so the display refreshes then, rather than at its own fixed rate.
     pub variable_refresh: bool,
+    /// In full screen, switch the display to a refresh rate that fits the video's frame rate.
+    pub match_refresh: bool,
     /// Send Dolby and DTS undecoded to a receiver (Windows, at 1x).
     pub passthrough: bool,
     /// Ask GitHub once a day whether there's a newer release.
@@ -555,6 +557,7 @@ impl Default for Settings {
             night: false,
             resume: true,
             variable_refresh: false,
+            match_refresh: false,
             passthrough: false,
             check_updates: true,
             update_checked: 0,

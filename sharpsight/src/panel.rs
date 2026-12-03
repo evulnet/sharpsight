@@ -547,6 +547,13 @@ fn playback(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) 
          FreeSync on, the display refreshes then, so 25 fps doesn't judder on a 144 Hz display. Leave \
          off without it (frames would wait for the fixed refresh anyway).",
     );
+    ui.checkbox(&mut s.match_refresh, "Match the refresh rate in full screen").on_hover_text(
+        "In full screen, the display switches to a rate that fits the video: 23.976 fps films at \
+         23.976, 47.952 or 119.88 Hz, and 25 fps at 50 Hz, where the display offers it. Each frame then \
+         stays up for the same number of refreshes, so pans don't judder. The screen may go blank for \
+         a moment as it switches, and its own rate comes back when full screen ends. Not needed with \
+         variable refresh.",
+    );
     ui.horizontal(|ui| {
         ui.checkbox(&mut s.resume, "Pick up where I left off")
             .on_hover_text("Each file starts where it was last stopped (unless that was near its start or end).");

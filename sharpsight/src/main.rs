@@ -16,6 +16,7 @@ mod enginetest;
 mod interop;
 mod panel;
 mod player;
+mod refresh;
 mod register;
 mod render;
 mod settings;
@@ -58,6 +59,9 @@ enum Command {
     /// Try VSR with each pixel format, to see which it takes.
     #[command(hide = true)]
     VsrProbe,
+    /// List the displays' modes, and the refresh rate each frame rate would get.
+    #[command(hide = true)]
+    DisplayModes,
     /// Offer Sharpsight for video files (Open with, and Settings' default apps), for this
     /// user. The installer runs this.
     Register,
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
         Some(Command::EngineTest(t)) => enginetest::run(t),
         Some(Command::Screenshot(s)) => app::screenshot(s),
         Some(Command::VsrProbe) => bench::probe(),
+        Some(Command::DisplayModes) => refresh::list(),
         Some(Command::Register) => {
             register::register(&std::env::current_exe()?)?;
             println!("Sharpsight is offered for video files");
