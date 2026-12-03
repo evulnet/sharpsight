@@ -1,6 +1,6 @@
 # Sharpsight plan
 
-What it takes for Sharpsight to replace MPC-BE/MPC-HC day to day, in the order the work
+What it takes for Sharpsight to be the video player used day to day, in the order the work
 depends on itself. Each phase ends with something that plays.
 
 ## 1. The player, VSR sliders and live readouts (now)
@@ -116,10 +116,10 @@ The groundwork for HDR.
   (block maxima, smoothed: fast up, slow down, at once on a cut) and tone mapped for.
   The panel's HDR section shows what the display reports and has the controls.
 
-## 8. Deinterlacing, aiming to beat MPC
+## 8. Deinterlacing
 
-MPC-HC's built-in options (bob and blend) are weak. Good results there take LAV and madVR,
-and film-sourced DVDs still often come out combed or juddery.
+The usual built-in options (bob and blend) fall short. Good results tend to take add-on
+filters and renderers, and film-sourced DVDs still often come out combed or juddery.
 
 - **Cadence detection and inverse telecine.** 3:2 and 2:2 pulldown are found from
   repeat-field flags and how combed the fields are. Film then plays as the original
@@ -157,7 +157,7 @@ and film-sourced DVDs still often come out combed or juddery.
     | Zoom | 32.14 | 31.72 | 32.02 | 31.46 | 31.22 | 31.18 | 30.54 | 29.58 |
     | Pan | 39.17 | 38.75 | 38.55 | 38.72 | 38.25 | 37.64 | 36.93 | 35.52 |
 
-    Bob and blend are what MPC-HC has built in. Without motion compensation ours equals
+    Bob and blend are the usual built-in options. Without motion compensation ours equals
     bwdif. NVDEC's own deinterlacer isn't used: it doesn't see the cadence, and
     the CPU decoder's frames need doing too.
 
@@ -205,8 +205,7 @@ and film-sourced DVDs still often come out combed or juddery.
 ## Later (not started until asked)
 
 - Buffered enhancement (FlashVSR) and offline enhancement (SeedVR2).
-- Frame generation.
-- Bitstreaming and WASAPI exclusive mode.
+- **Done:** frame generation, and bitstreaming (WASAPI exclusive mode).
 - Matching the display's refresh rate.
-- MPC-HC's web interface and command-line switches.
+- A web interface for remote control, and more command-line switches.
 - Custom shaders, DVD and Blu-ray menus, network streams, translations.
