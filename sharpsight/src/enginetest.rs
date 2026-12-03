@@ -179,7 +179,7 @@ pub fn run(a: EngineTest) -> Result<()> {
                 let _ = engine.free.send(o.slot);
             }
             player.clock.set(s);
-            engine.send(Command::Seek { secs: s, serial });
+            engine.send(Command::Seek { secs: s, serial, before: None });
             println!("seek to {s}");
         }
         if last_print.elapsed() >= Duration::from_secs(1) {

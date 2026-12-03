@@ -246,6 +246,98 @@ pub struct Settings {
     pub folders: HashMap<String, FolderChoice>,
     pub hdr_output: HdrOutput,
     pub deinterlace: Deinterlace,
+    /// Playback speed, 0.25 to 4 (each run starts at 1).
+    #[serde(skip, default = "one")]
+    pub speed: f64,
+    /// Sound later (positive) or earlier than the picture, seconds (each file starts at 0).
+    #[serde(skip)]
+    pub audio_delay: f64,
+    /// Night mode: the sound's loud parts quieter and quiet parts louder.
+    pub night: bool,
+    /// Pick up each file where it was left.
+    pub resume: bool,
+    /// Where each file was left, by path (the most recent `RESUME_KEPT`).
+    pub positions: HashMap<String, Resume>,
+    /// Files opened, most recent first (those whose paths are text).
+    pub recent: Vec<String>,
+    pub picture: Picture,
+    pub shortcuts: crate::shortcuts::Shortcuts,
+    /// What a screenshot's of.
+    pub shot: crate::shot::ShotKind,
+}
+
+/// The speeds faster and slower step through.
+pub const SPEEDS: [f64; 12] = [0.25, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
+
+/// Zoom's range.
+pub const ZOOM: (f32, f32) = (0.25, 8.0);
+
+/// Shapes to show the picture at (None: the file's own).
+pub const ASPECTS: [(&str, Option<f64>); 8] = [
+    ("the file's own", None),
+    ("4:3", Some(4.0 / 3.0)),
+    ("16:9", Some(16.0 / 9.0)),
+    ("1.85:1", Some(1.85)),
+    ("2:1", Some(2.0)),
+    ("2.35:1", Some(2.35)),
+    ("2.39:1", Some(2.39)),
+    ("1:1", Some(1.0)),
+];
+
+/// "1.5×".
+pub fn speed_label(s: f64) -> String {
+    let t = format!("{s:.2}");
+    format!("{}×", t.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// "Sound 40 ms later".
+pub fn delay_label(d: f64) -> String {
+    let ms = (d * 1000.0).round() as i64;
+    match ms {
+        0 => "Sound in step (no delay)".into(),
+        m if m > 0 => format!("Sound {m} ms later"),
+        m => format!("Sound {} ms earlier", -m),
+    }
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// Where a file was left.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resume {
+    pub secs: f64,
+    /// When it was left, as a count (bigger is later).
+    pub used: u64,
+}
+
+/// How the picture's fitted to the window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picture {
+    /// The shape it's shown at: None for the file's own.
+    #[serde(skip)]
+    pub aspect: Option<f64>,
+    /// Black bars found and cut off.
+    pub auto_crop: bool,
+    /// Scale beyond fitting (1: fitted), and where it's centred, as fractions of the
+    /// picture off centre (-0.5 to 0.5). Each run starts fitted.
+    #[serde(skip, default = "one_f32")]
+    pub zoom: f32,
+    #[serde(skip)]
+    pub pan: (f32, f32),
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+
+impl Default for Picture {
+    fn default() -> Self {
+        Self { aspect: None, auto_crop: false, zoom: 1.0, pan: (0.0, 0.0) }
+    }
 }
 
 /// When pictures are treated as fields.
@@ -319,6 +411,10 @@ impl Default for HdrOutput {
 
 /// Folders remembered at most.
 const FOLDERS_KEPT: usize = 500;
+/// Files whose positions are remembered, at most.
+const RESUME_KEPT: usize = 300;
+/// Recent files listed.
+pub const RECENT_KEPT: usize = 15;
 
 impl Settings {
     fn folder_key(video: &Path) -> Option<String> {
@@ -349,6 +445,40 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// Where `video` was left, if it's worth going back to.
+    pub fn resume_at(&self, video: &Path) -> Option<f64> {
+        let at = self.positions.get(&*video.to_string_lossy())?.secs;
+        (self.resume && at > 0.0).then_some(at)
+    }
+
+    /// Remembers `video` was left at `secs`; None forgets it (watched to the end, or
+    /// hardly started).
+    pub fn left_at(&mut self, video: &Path, secs: Option<f64>) {
+        let key = video.to_string_lossy().into_owned();
+        let Some(secs) = secs else {
+            self.positions.remove(&key);
+            return;
+        };
+        let used = self.positions.values().map(|r| r.used).max().unwrap_or(0) + 1;
+        self.positions.insert(key, Resume { secs, used });
+        while self.positions.len() > RESUME_KEPT {
+            let Some(oldest) = self.positions.iter().min_by_key(|(_, r)| r.used).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.positions.remove(&oldest);
+        }
+    }
+
+    /// Puts `video` at the top of the recent files.
+    pub fn opened(&mut self, video: &Path) {
+        let Some(path) = video.to_str() else { return };
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_string());
+        self.recent.truncate(RECENT_KEPT);
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -366,6 +496,15 @@ impl Default for Settings {
             folders: HashMap::new(),
             hdr_output: HdrOutput::default(),
             deinterlace: Deinterlace::default(),
+            speed: 1.0,
+            audio_delay: 0.0,
+            night: false,
+            resume: true,
+            positions: HashMap::new(),
+            recent: Vec::new(),
+            picture: Picture::default(),
+            shortcuts: Default::default(),
+            shot: Default::default(),
         }
     }
 }
@@ -420,6 +559,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut s = Settings::default();
+        s.night = true;
         s.enhance.restore.kind = RestoreKind::Deblur;
         s.enhance.output = OutputSize::Scale(2.5);
         s.presets.push(Preset { name: "mine".into(), enhance: s.enhance.clone() });
@@ -433,6 +573,33 @@ mod tests {
         assert_eq!(s.volume, 0.5);
         assert!(!s.enhance.enabled);
         assert_eq!(s.enhance.upscale, Upscale::default());
+    }
+
+    #[test]
+    fn positions_and_recent_files() {
+        let mut s = Settings::default();
+        let (a, b) = (Path::new("/v/a.mkv"), Path::new("/v/b.mkv"));
+        s.left_at(a, Some(61.5));
+        assert_eq!(s.resume_at(a), Some(61.5));
+        assert_eq!(s.resume_at(b), None);
+        s.left_at(a, None);
+        assert_eq!(s.resume_at(a), None);
+        for i in 0..RESUME_KEPT + 5 {
+            s.left_at(Path::new(&format!("/v/{i}")), Some(10.0));
+        }
+        assert_eq!(s.positions.len(), RESUME_KEPT);
+        assert_eq!(s.resume_at(Path::new("/v/0")), None, "the oldest goes first");
+        s.opened(a);
+        s.opened(b);
+        s.opened(a);
+        assert_eq!(s.recent, ["/v/a.mkv", "/v/b.mkv"]);
+        // Kept between runs, but speed, delay and zoom aren't.
+        s.speed = 2.0;
+        s.picture.zoom = 3.0;
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(back.recent, s.recent);
+        assert_eq!(back.positions, s.positions);
+        assert_eq!((back.speed, back.picture.zoom), (1.0, 1.0));
     }
 
     #[test]

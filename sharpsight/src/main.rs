@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod bench;
+mod crop;
 mod deint;
 mod demux;
 mod engine;
@@ -11,6 +12,8 @@ mod panel;
 mod player;
 mod render;
 mod settings;
+mod shortcuts;
+mod shot;
 mod source;
 mod stats;
 mod subs;

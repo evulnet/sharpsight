@@ -66,6 +66,10 @@ pub struct Player {
     /// Just resumed: frames skipped to catch up with the sound (which played out its
     /// device's buffer after the picture paused) aren't counted as dropped.
     pub resumed: bool,
+    /// Frames to step on to while paused, as they come.
+    pub steps: u32,
+    /// Stepped since playing: the sound's no longer where the picture is.
+    pub stepped: bool,
 }
 
 /// What the player wants done after looking at the queue.
@@ -91,6 +95,8 @@ impl Player {
             frame_time: 1.0 / if fps > 0.0 { fps } else { 25.0 },
             ended: false,
             resumed: false,
+            steps: 0,
+            stepped: false,
         }
     }
 
@@ -99,6 +105,7 @@ impl Player {
         self.serial += 1;
         self.awaiting = true;
         self.ended = false;
+        self.steps = 0;
         (self.serial, self.queue.drain(..).collect())
     }
 
@@ -143,6 +150,13 @@ impl Player {
             return t;
         }
         if !self.playing {
+            if self.steps > 0
+                && let Some(f) = self.queue.pop_front()
+            {
+                self.steps -= 1;
+                self.clock.set(f.pts);
+                self.replace(f, &mut t);
+            }
             return t;
         }
         let now = self.clock.now();

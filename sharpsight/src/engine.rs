@@ -3,6 +3,7 @@
 //! window. All of a frame's GPU work is on one CUDA stream, timed between stages with
 //! CUDA events, so the panel's numbers are the GPU's own.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
@@ -22,12 +23,20 @@ pub enum Command {
     Target(u32, u32),
     /// Show the original too (for the before/after wipe).
     Compare(bool),
-    /// Continue from this time; frames after it carry `serial`.
+    /// Continue from this time; frames after it carry `serial`. With `before`, the first
+    /// frame sent is the last one made before that time (for stepping back, where the
+    /// frame wanted may be one of several a picture's fields make, and film's frame times
+    /// depend on where its cadence was picked up).
     Seek {
         secs: f64,
         serial: u64,
+        before: Option<f64>,
     },
     Play(bool),
+    /// While paused: make one more frame.
+    Step,
+    /// Look for black bars (reported in each frame's info).
+    AutoCrop(bool),
     /// While paused: show the picture at `pts` again with the current settings (decoding
     /// it again if it's not the one held), as `serial`. Frames sent before are stale.
     Refresh {
@@ -231,6 +240,8 @@ pub struct FrameInfo {
     pub rebuilt: bool,
     /// VSR changed the picture (so there's something to compare).
     pub enhanced: bool,
+    /// Black bars found, when they're looked for.
+    pub bars: Option<crate::crop::Bars>,
 }
 
 pub struct Output {
@@ -299,6 +310,9 @@ pub fn start(
 
 /// The most slots out at once: two queued, one shown, one being filled.
 const SLOTS: usize = 5;
+/// Most frames (and bytes of them) kept to step back through.
+const BACK_FRAMES: usize = 120;
+const BACK_BYTES: usize = 512 << 20;
 
 struct Engine {
     source: Box<dyn Source>,
@@ -328,6 +342,23 @@ struct Engine {
     last: Option<Frame>,
     /// A frame needs (re)processing: after a seek, or settings changed while paused.
     refresh: bool,
+    /// Frames asked for while paused.
+    steps: u32,
+    /// Stepping back: the last frame made before this is the one sent, kept in `held`
+    /// till a later one shows it's the last.
+    show_before: Option<f64>,
+    held: Option<(Frame, f32)>,
+    /// Frames stepped back through, in order, in memory of ours: the run decoded up to
+    /// the last frame stepped back to, so stepping on back is instant.
+    back: VecDeque<Frame>,
+    /// A frame's been shown from `back`: the source is elsewhere, and is sent back to
+    /// just after this before anything more's decoded.
+    resync: Option<f64>,
+    /// After a resync, frames up to this are dropped.
+    skip_through: Option<f64>,
+    /// Looking for black bars, and when it last looked.
+    bars: Option<crate::crop::Finder>,
+    measured: Option<Instant>,
     ended: bool,
 }
 
@@ -369,6 +400,14 @@ impl Engine {
             last: None,
             refresh: true,
             ended: false,
+            steps: 0,
+            show_before: None,
+            held: None,
+            back: VecDeque::new(),
+            resync: None,
+            skip_through: None,
+            bars: None,
+            measured: None,
         }
     }
 
@@ -379,7 +418,9 @@ impl Engine {
                 Command::Enhance(_) => "settings".to_string(),
                 Command::Target(w, h) => format!("target {w}x{h}"),
                 Command::Compare(c) => format!("compare {c}"),
-                Command::Seek { secs, serial } => format!("seek {secs:.3} serial {serial}"),
+                Command::Seek { secs, serial, before } => format!("seek {secs:.3} serial {serial} before {before:?}"),
+                Command::Step => "step".to_string(),
+                Command::AutoCrop(c) => format!("auto crop {c}"),
                 Command::Play(p) => format!("play {p}"),
                 Command::Refresh { pts, serial } =>
                     format!("refresh {pts:.3} serial {serial} (holding {:?})", self.last.as_ref().map(|f| f.pts)),
@@ -398,19 +439,58 @@ impl Engine {
             Command::Compare(c) => {
                 self.compare = c;
             }
-            Command::Seek { secs, serial } => {
+            Command::Seek { secs, serial, before } => {
                 self.serial = serial;
                 self.last = None;
                 self.ended = false;
+                self.steps = 0;
                 self.forget_fields();
-                self.source.seek(secs).context("seeking")?;
+                self.show_before = before;
+                self.held = None;
+                self.resync = None;
+                self.skip_through = None;
+                if let Some(b) = before
+                    && let Some(f) = self.kept_beside(b, -1)
+                {
+                    // Stepped back to a frame kept: no decoding.
+                    self.show_before = None;
+                    self.resync = Some(f.pts);
+                    self.pending.push_back((f, 0.0));
+                    self.gpu.meter = PeakMeter::default();
+                    self.refresh = true;
+                    return Ok(());
+                }
+                if before.is_none() {
+                    self.back.clear();
+                }
+                // Looked at again straight away.
+                self.measured = None;
+                // From a little before, so the field stage has what's either side of the one
+                // wanted (and film's cadence is picked up).
+                let start = before.map_or(secs, |b| (b - (6.0 / self.fps.max(1.0)).max(0.2)).max(0.0));
+                self.source.seek(start).context("seeking")?;
                 self.gpu.meter = PeakMeter::default();
                 // The first frame after it is shown even while paused.
                 self.refresh = true;
             }
-            Command::Play(p) => self.playing = p,
+            Command::Play(p) => {
+                self.playing = p;
+                if p {
+                    self.back.clear();
+                }
+                self.steps = 0;
+            }
+            Command::Step => self.steps += 1,
+            Command::AutoCrop(on) => {
+                self.bars = on.then(crate::crop::Finder::default);
+                self.measured = None;
+            }
             Command::Screen(s) => self.gpu.screen = s,
-            Command::Deinterlace(d) => self.deinterlace = d,
+            Command::Deinterlace(d) => {
+                self.deinterlace = d;
+                // Kept frames were made the old way.
+                self.back.clear();
+            }
             Command::RetrySdk => {
                 if let Some(g) = &mut self.gpu.state {
                     g.sdk = Sdk::get().map_err(|e| format!("{e:#}"));
@@ -434,6 +514,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Looks for black bars in `frame`, if it's time to.
+    fn find_bars(&mut self, frame: &Frame) {
+        let Some(finder) = &mut self.bars else { return };
+        if self.measured.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.measured = Some(Instant::now());
+        let l = &frame.layout;
+        let bytes = match crate::deint::read_luma(frame) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("looking for black bars: {e:#}");
+                return;
+            }
+        };
+        let (w, b) = (l.width as usize, l.bytes as usize);
+        let shift = if l.bytes == 2 { if l.msb_aligned { 8 } else { l.bits.saturating_sub(8) } } else { 0 };
+        let get = |x: u32, y: u32| -> u8 {
+            let i = (y as usize * w + x as usize) * b;
+            if b == 1 { bytes[i] } else { (u16::from_le_bytes([bytes[i], bytes[i + 1]]) >> shift).min(255) as u8 }
+        };
+        let luma =
+            crate::crop::Luma { width: l.width, height: l.height, get: &get, black: if l.full_range { 0 } else { 16 } };
+        let m = crate::crop::measure(&luma);
+        if finder.add(m) {
+            log::debug!("black bars {:?} (measured {m:?})", finder.bars);
+        }
+    }
+
     /// After a seek: nothing decoded before it's wanted.
     fn forget_fields(&mut self) {
         self.pending.clear();
@@ -441,6 +550,34 @@ impl Engine {
         if let Some(f) = &mut self.fields {
             f.reset();
         }
+    }
+
+    /// Keeps `frame` (one decoded on the way to a frame stepped back to) in `back`, up to
+    /// [`BACK_BYTES`].
+    fn keep_back(&mut self, frame: &Frame) {
+        if self.back.back().is_some_and(|b| b.pts >= frame.pts) {
+            self.back.clear();
+        }
+        let Some(fields) = &mut self.fields else { return };
+        match fields.keep(frame) {
+            Ok(f) => self.back.push_back(f),
+            Err(e) => {
+                log::debug!("not keeping frames to step back through: {e:#}");
+                return;
+            }
+        }
+        let per = frame.bytes().max(1);
+        let most = (BACK_BYTES / per).clamp(4, BACK_FRAMES);
+        while self.back.len() > most {
+            self.back.pop_front();
+        }
+    }
+
+    /// The frame `by` (-1 or 1) from the one at `at` in `back`, if both are there (it's one
+    /// unbroken run, so that's surely the one before or after).
+    fn kept_beside(&self, at: f64, by: isize) -> Option<Frame> {
+        let i = self.back.iter().position(|f| (f.pts - at).abs() <= 0.001)?;
+        self.back.get(i.checked_add_signed(by)?).and_then(Frame::shared)
     }
 
     /// The frames to show for a decoded picture: itself, or what the field stage makes.
@@ -455,6 +592,7 @@ impl Engine {
                 }
             }
         }
+        log::trace!("engine: picture {:.3} interlaced {}", pic.pts, pic.interlaced);
         match &mut self.fields {
             Some(f) => f.push(pic, &self.deinterlace, self.fps),
             None => Ok(vec![Frame::picture(pic)]),
@@ -485,7 +623,7 @@ impl Engine {
                 self.slots_out -= 1;
                 self.spare.push(s);
             }
-            let want_new = (self.playing || self.last.is_none()) && !self.ended;
+            let want_new = (self.playing || self.last.is_none() || self.steps > 0) && !self.ended;
             let redo = self.refresh && !self.playing && self.last.is_some();
             if !want_new && !redo || self.slots_out >= SLOTS || self.target.is_none() {
                 if let Flow::Quit = self.drain(Some(Duration::from_millis(20)))? {
@@ -495,14 +633,28 @@ impl Engine {
             }
             let target = self.target.expect("checked");
             let is_refresh = self.refresh;
-            let (frame, decode_ms) = if redo && !want_new {
+            let (mut frame, mut decode_ms) = if redo && !want_new {
                 (self.last.take().expect("checked"), 0.0)
             } else if let Some(f) = self.pending.pop_front() {
                 f
+            } else if self.source_ended && self.held.is_some() {
+                // Stepping back to the very last frame.
+                self.show_before = None;
+                self.held.take().expect("checked")
             } else if self.source_ended {
                 self.source_ended = false;
                 self.ended = true;
                 self.send(EngineEvent::End { serial: self.serial })?;
+                continue;
+            } else if let Some(f) = self.resync.and_then(|at| self.kept_beside(at, 1)) {
+                // Stepping forward through what's kept.
+                self.resync = Some(f.pts);
+                (f, 0.0)
+            } else if let Some(at) = self.resync.take() {
+                // Back to where the frame shown from `back` was, to go on from it.
+                self.forget_fields();
+                self.source.seek((at - (6.0 / self.fps.max(1.0)).max(0.2)).max(0.0)).context("seeking")?;
+                self.skip_through = Some(at);
                 continue;
             } else {
                 let t = Instant::now();
@@ -531,6 +683,25 @@ impl Engine {
                     }
                 }
             };
+            if let Some(through) = self.skip_through {
+                if frame.pts <= through + 0.001 {
+                    continue;
+                }
+                self.skip_through = None;
+            }
+            if let Some(before) = self.show_before {
+                if frame.pts < before - 0.001 {
+                    log::trace!("engine: frame {:.3} is before {before:.3}", frame.pts);
+                    self.keep_back(&frame);
+                    self.held = Some((frame, decode_ms));
+                    continue;
+                }
+                self.show_before = None;
+                if let Some(h) = self.held.take() {
+                    self.pending.push_front((frame, decode_ms));
+                    (frame, decode_ms) = h;
+                }
+            }
             log::trace!(
                 "engine: frame {:.3} refresh {is_refresh} serial {} out {}",
                 frame.pts,
@@ -540,7 +711,10 @@ impl Engine {
             self.refresh = false;
             let slot = self.spare.pop().unwrap_or_default();
             let path = self.source.path();
-            let (slot, info) = self.gpu.process(&frame, slot, &self.enhance, target, self.compare, decode_ms, path)?;
+            self.find_bars(&frame);
+            let (slot, mut info) =
+                self.gpu.process(&frame, slot, &self.enhance, target, self.compare, decode_ms, path)?;
+            info.bars = self.bars.as_ref().map(|b| b.bars);
             if let Some(p) = std::env::var_os("SHARPSIGHT_DUMP_LUMA") {
                 crate::deint::dump_luma(&frame, std::path::Path::new(&p))?;
             }
@@ -548,6 +722,9 @@ impl Engine {
             let out = Output { pts: frame.pts, serial: self.serial, refresh: is_refresh, slot, info };
             // Kept without its timing, so a refresh doesn't count it again.
             self.last = Some(Frame { deint_ms: None, ..frame });
+            if !self.playing && want_new {
+                self.steps = self.steps.saturating_sub(1);
+            }
             self.send(EngineEvent::Frame(Box::new(out)))?;
             if let Flow::Quit = self.drain(None)? {
                 return Ok(());
@@ -1085,6 +1262,7 @@ impl Gpu {
             vsr_error: g.chain_error.clone(),
             rebuilt,
             enhanced: !shown_is_source,
+            bars: None,
         };
         Ok((slot, info))
     }

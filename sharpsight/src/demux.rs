@@ -148,10 +148,17 @@ impl Demuxer {
     /// Goes to the keyframe at or before `secs` (file time). Returns the new serial:
     /// packets from then on carry it.
     pub fn seek(&self, secs: f64) -> u64 {
+        self.seek_before(secs, secs)
+    }
+
+    /// As [`seek`](Self::seek), but reading from the keyframe at or before `from`, earlier
+    /// than `target` (where what's before is dropped): for when the keyframe found for
+    /// `target` turned out to be after it.
+    pub fn seek_before(&self, from: f64, target: f64) -> u64 {
         let mut st = self.shared.state.lock().unwrap();
         st.serial += 1;
-        st.seek = Some(secs);
-        st.target = secs;
+        st.seek = Some(from);
+        st.target = target;
         for q in st.queues.values_mut() {
             q.items.clear();
             q.bytes = 0;

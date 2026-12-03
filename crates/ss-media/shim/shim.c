@@ -544,6 +544,13 @@ int ssm_read(ssm_media *m, ssm_packet **out) {
 }
 
 int ssm_seek(ssm_media *m, int64_t ts) {
+    /* To the very start: by bytes where the format allows (timestamp seeking in MPEG-TS
+     * can land on a later keyframe than the first). */
+    int64_t first = m->fmt->start_time == AV_NOPTS_VALUE ? 0 : m->fmt->start_time;
+    if (ts <= first + 1000 && !(m->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) &&
+        (m->fmt->iformat->flags & AVFMT_TS_DISCONT) &&
+        av_seek_frame(m->fmt, -1, 0, AVSEEK_FLAG_BYTE) >= 0)
+        return 0;
     /* At or before ts, so decoding forward from there reaches it. */
     int ret = avformat_seek_file(m->fmt, -1, INT64_MIN, ts, ts, 0);
     if (ret < 0) ret = av_seek_frame(m->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);

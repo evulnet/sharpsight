@@ -8,7 +8,6 @@ use anyhow::Result;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::audio::Audio;
@@ -16,7 +15,9 @@ use crate::engine::{self, Command, EngineEvent, FrameInfo};
 use crate::panel::{self, Action, PanelState};
 use crate::player::Player;
 use crate::render::{Display, Frame, Rect};
-use crate::settings::{Enhance, Settings};
+use crate::settings::{ASPECTS, Enhance, SPEEDS, Settings, ZOOM, delay_label, speed_label};
+use crate::shortcuts::{Act, Chord};
+use crate::shot::ShotKind;
 use crate::source::{Source, VideoInfo, ffmpeg::FfmpegSource};
 use crate::stats::Stats;
 use crate::subs::Subs;
@@ -29,6 +30,9 @@ pub enum Wake {
     /// Setup finished (or failed).
     Setup,
 }
+
+/// How long a message stays over the video.
+const OSD_FOR: Duration = Duration::from_millis(1800);
 
 /// How long the video's size has to stay put before VSR's rebuilt for it.
 const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -63,6 +67,8 @@ struct Media {
     /// The second subtitles, shown at the top.
     sub2_track: Option<usize>,
     subs: Subs,
+    /// The last step back's target, while it's being made.
+    step_target: Option<f64>,
 }
 
 /// Where the UI runs: a window, or (for checks without a screen) an offscreen picture.
@@ -163,6 +169,22 @@ pub struct Ui {
     display_state: panel::DisplayState,
     sent_screen: Option<engine::Screen>,
     screen_checked: Option<Instant>,
+    /// A message over the video, and when it was put up.
+    osd: Option<(String, Instant)>,
+    /// The keys, as last worked out from the settings.
+    keys: (crate::shortcuts::Shortcuts, std::collections::HashMap<Chord, Act>),
+    /// A screenshot waiting for its picture (the original, if it's not on the display yet).
+    /// Screenshots asked for, taken in turn (one may wait for the original).
+    pending_shot: std::collections::VecDeque<ShotKind>,
+    sent_crop: Option<bool>,
+    /// The part of the picture shown (cropped), as fractions: left, top, width, height.
+    crop: [f32; 4],
+    /// The size VSR's asked for: the whole picture at the scale it's shown.
+    target: (u32, u32),
+    /// The video's rectangle last drawn, in points (for the wipe and panning).
+    rect_points: egui::Rect,
+    /// Quit was asked for.
+    quit: bool,
 }
 
 impl ApplicationHandler<Wake> for App {
@@ -207,6 +229,7 @@ impl ApplicationHandler<Wake> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
+                ui.remember_position();
                 ui.settings.save();
                 // Stops the engine before the window goes.
                 ui.media = None;
@@ -221,6 +244,12 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if !response.consumed && !ui.egui.egui_wants_keyboard_input() => {
                 ui.key(&event);
+                if ui.quit {
+                    ui.remember_position();
+                    ui.settings.save();
+                    ui.media = None;
+                    el.exit();
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = ui.redraw() {
@@ -275,6 +304,8 @@ impl Ui {
 
     fn with(host: Host, display: Display, egui: egui::Context, settings: Settings) -> Self {
         egui.set_visuals(egui::Visuals::dark());
+        // Ctrl +/- are the picture's zoom, not the controls'.
+        egui.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
             host,
             display,
@@ -297,14 +328,27 @@ impl Ui {
             display_state: panel::DisplayState::default(),
             sent_screen: None,
             screen_checked: None,
+            osd: None,
+            keys: Default::default(),
+            pending_shot: Default::default(),
+            sent_crop: None,
+            crop: [0.0, 0.0, 1.0, 1.0],
+            target: (0, 0),
+            rect_points: egui::Rect::NOTHING,
+            quit: false,
             audio_off: false,
             force_mute: std::env::var_os("SHARPSIGHT_MUTE").is_some_and(|v| v == "1"),
         }
     }
 
     pub fn open(&mut self, path: &Path) {
+        self.remember_position();
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
+        // Each file starts with its sound in step, and fitted.
+        self.settings.audio_delay = 0.0;
+        let p = &mut self.settings.picture;
+        (p.aspect, p.zoom, p.pan) = (None, 1.0, (0.0, 0.0));
         self.display.clear_video();
         self.display.set_subtitles(&[]);
         self.error = None;
@@ -338,6 +382,9 @@ impl Ui {
                     let opts = sharpsight_audio::Options {
                         volume: self.settings.volume,
                         muted: self.settings.muted || self.force_mute,
+                        speed: self.settings.speed,
+                        delay: self.settings.audio_delay,
+                        night: self.settings.night,
                         ..Default::default()
                     };
                     Audio::start(demuxer, stream, s.start_time(), opts).unwrap_or_else(|e| {
@@ -361,12 +408,16 @@ impl Ui {
         engine.send(Command::Compare(self.settings.compare));
         engine.send(Command::Deinterlace(self.settings.deinterlace));
         self.sent_deint = Some(self.settings.deinterlace);
+        engine.send(Command::AutoCrop(self.settings.picture.auto_crop));
+        self.sent_crop = Some(self.settings.picture.auto_crop);
+        self.pending_shot.clear();
         self.check_screen(true);
         engine.send(Command::Screen(self.screen));
         self.sent_screen = Some(self.screen);
         // Serial 0, waiting for the engine's first frame.
         let mut player = Player::new(info.fps);
         player.playing = true;
+        player.clock.set_speed(self.settings.speed);
         player.clock.run(true);
         engine.send(Command::Play(true));
         self.sent_enhance = Some(self.settings.enhance.clone());
@@ -388,7 +439,40 @@ impl Ui {
             sub_track,
             sub2_track: None,
             subs,
+            step_target: None,
         });
+        self.settings.opened(path);
+        let duration = self.media.as_ref().and_then(|m| m.info.duration);
+        if let Some(at) = self.settings.resume_at(path).filter(|&at| duration.is_none_or(|d| at < d - 5.0)) {
+            self.seek(at);
+            let home = self.settings.shortcuts.hint(Act::GoToStart);
+            self.say(format!(
+                "Picked up at {}{}",
+                panel::time(at),
+                if home.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {} for the start", home.trim_matches([' ', '(', ')']))
+                }
+            ));
+        }
+        self.host.request_redraw();
+    }
+
+    /// Notes where the open file was left, for next time.
+    fn remember_position(&mut self) {
+        let Some(m) = &self.media else { return };
+        let pos = m.player.position();
+        // Hardly started, or watched to the end: next time it starts at the start.
+        let near_end = m.info.duration.is_some_and(|d| pos > d - 20.0 || pos > d * 0.98);
+        let at = (pos >= 10.0 && !near_end).then_some(pos);
+        let path = m.path.clone();
+        self.settings.left_at(&path, at);
+    }
+
+    /// Puts `text` up over the video for a moment.
+    fn say(&mut self, text: impl Into<String>) {
+        self.osd = Some((text.into(), Instant::now()));
         self.host.request_redraw();
     }
 
@@ -463,9 +547,16 @@ impl Ui {
 
     fn toggle_play(&mut self) {
         let Some(m) = &mut self.media else { return };
+        if !m.player.playing && m.player.stepped && !m.player.finished() {
+            // Stepped while paused: the sound's put back where the picture is.
+            m.player.stepped = false;
+            let p = m.player.position();
+            self.seek(p);
+        }
+        let Some(m) = &mut self.media else { return };
         if m.player.finished() {
             let serial = m.player.restart().0;
-            m.engine.send(Command::Seek { secs: 0.0, serial });
+            m.engine.send(Command::Seek { secs: 0.0, serial, before: None });
         }
         m.player.playing = !m.player.playing;
         m.player.resumed = m.player.playing;
@@ -477,14 +568,22 @@ impl Ui {
     }
 
     fn seek(&mut self, secs: f64) {
+        self.seek_from(secs, None);
+    }
+
+    /// Seeks to `secs`; with `before`, to the last frame before that instead.
+    fn seek_from(&mut self, secs: f64, before: Option<f64>) {
         let Some(m) = &mut self.media else { return };
         let secs = secs.clamp(0.0, m.info.duration.unwrap_or(f64::MAX).max(0.0));
         let (serial, stale) = m.player.restart();
         for o in stale {
             let _ = m.engine.free.send(o.slot);
         }
+        if before.is_none() {
+            m.step_target = None;
+        }
         m.player.clock.set(secs);
-        m.engine.send(Command::Seek { secs, serial });
+        m.engine.send(Command::Seek { secs, serial, before });
         if let Some(a) = &m.audio {
             a.seeked();
         }
@@ -549,50 +648,206 @@ impl Ui {
         if e.state != ElementState::Pressed {
             return;
         }
-        let ctrl = self.egui.input(|i| i.modifiers.command);
-        match &e.logical_key {
-            Key::Named(NamedKey::Space) => self.toggle_play(),
-            Key::Named(NamedKey::ArrowLeft) => {
-                let p = self.position();
-                self.seek(p - if ctrl { 30.0 } else { 5.0 });
+        let m = self.egui.input(|i| i.modifiers);
+        let mods = crate::shortcuts::Mods { ctrl: m.command || m.ctrl, shift: m.shift, alt: m.alt };
+        let Some(chord) = crate::shortcuts::chord(e, mods) else { return };
+        // The panel's waiting for a key to give a job to.
+        if let Some(act) = self.panel.capture.take() {
+            if chord != "Escape" {
+                self.settings.shortcuts.set(&chord, Some(act));
             }
-            Key::Named(NamedKey::ArrowRight) => {
-                let p = self.position();
-                self.seek(p + if ctrl { 30.0 } else { 5.0 });
-            }
-            Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
-            Key::Named(NamedKey::Escape) if self.host.fullscreen() => self.toggle_fullscreen(),
-            Key::Named(NamedKey::Tab) => self.settings.show_panel = !self.settings.show_panel,
-            Key::Character(c) => match c.to_lowercase().as_str() {
-                "f" => self.toggle_fullscreen(),
-                "e" => self.settings.enhance.enabled = !self.settings.enhance.enabled,
-                "c" => self.settings.compare = !self.settings.compare,
-                "o" if ctrl => self.open_dialog(),
-                "a" => {
-                    let next = self.media.as_ref().map(|m| Self::cycle(m.audio_track, m.tracks.audio.len(), false));
-                    if let Some(n) = next {
-                        self.select_audio(n, true);
-                    }
-                }
-                "s" => {
-                    let next = self.media.as_ref().map(|m| Self::cycle(m.sub_track, m.tracks.subtitles.len(), true));
-                    if let Some(n) = next {
-                        self.select_subtitles(n, true);
-                    }
-                }
-                "m" => self.settings.muted = !self.settings.muted,
-                // Subtitles earlier and later.
-                "z" => self.settings.subtitles.delay = ((self.settings.subtitles.delay - 0.1) * 10.0).round() / 10.0,
-                "x" => self.settings.subtitles.delay = ((self.settings.subtitles.delay + 0.1) * 10.0).round() / 10.0,
-                _ => {}
-            },
-            Key::Named(NamedKey::ArrowUp) => self.settings.volume = (self.settings.volume + 0.05).min(2.0),
-            Key::Named(NamedKey::ArrowDown) => self.settings.volume = (self.settings.volume - 0.05).max(0.0),
-            Key::Named(NamedKey::PageDown) => self.chapter(true),
-            Key::Named(NamedKey::PageUp) => self.chapter(false),
-            _ => {}
+            self.host.request_redraw();
+            return;
+        }
+        if self.keys.0 != self.settings.shortcuts || self.keys.1.is_empty() {
+            self.keys = (self.settings.shortcuts.clone(), self.settings.shortcuts.map());
+        }
+        if let Some(&act) = self.keys.1.get(&chord) {
+            self.act(act);
         }
         self.host.request_redraw();
+    }
+
+    /// Does what a key (or button) asks.
+    pub fn act(&mut self, act: Act) {
+        let s = &mut self.settings;
+        match act {
+            Act::PlayPause => self.toggle_play(),
+            Act::BackSmall => self.jump(-1.0),
+            Act::ForwardSmall => self.jump(1.0),
+            Act::Back => self.jump(-5.0),
+            Act::Forward => self.jump(5.0),
+            Act::BackLarge => self.jump(-30.0),
+            Act::ForwardLarge => self.jump(30.0),
+            Act::StepBack => self.step_back(),
+            Act::StepForward => self.step_forward(),
+            Act::GoToStart => {
+                self.seek(0.0);
+                self.say("Start");
+            }
+            Act::PreviousChapter => self.chapter(false),
+            Act::NextChapter => self.chapter(true),
+            Act::Slower | Act::Faster | Act::NormalSpeed => {
+                s.speed = match act {
+                    Act::Slower => SPEEDS.iter().rev().copied().find(|&v| v < s.speed - 1e-6).unwrap_or(SPEEDS[0]),
+                    Act::Faster => {
+                        SPEEDS.iter().copied().find(|&v| v > s.speed + 1e-6).unwrap_or(SPEEDS[SPEEDS.len() - 1])
+                    }
+                    _ => 1.0,
+                };
+                let text = format!("Speed {}", speed_label(s.speed));
+                self.say(text);
+            }
+            Act::VolumeUp | Act::VolumeDown => {
+                let d = if act == Act::VolumeUp { 0.05 } else { -0.05 };
+                s.volume = ((s.volume + d) * 20.0).round().clamp(0.0, 40.0) / 20.0;
+                let text = format!("Volume {}%", (s.volume * 100.0).round());
+                self.say(text);
+            }
+            Act::Mute => {
+                s.muted = !s.muted;
+                let text = if s.muted { "Muted" } else { "Sound on" };
+                self.say(text);
+            }
+            Act::AudioEarlier | Act::AudioLater => {
+                let d = if act == Act::AudioLater { 0.01 } else { -0.01 };
+                s.audio_delay = ((s.audio_delay + d) * 100.0).round() / 100.0;
+                let text = delay_label(s.audio_delay);
+                self.say(text);
+            }
+            Act::Night => {
+                s.night = !s.night;
+                let text =
+                    if s.night { "Night mode: loud parts quieter, quiet parts louder" } else { "Night mode off" };
+                self.say(text);
+            }
+            Act::NextAudio => {
+                let next = self.media.as_ref().map(|m| Self::cycle(m.audio_track, m.tracks.audio.len(), false));
+                if let Some(n) = next {
+                    self.select_audio(n, true);
+                    let label = self.media.as_ref().and_then(|m| n.map(|i| m.tracks.audio[i].label.clone()));
+                    self.say(format!("Audio: {}", label.unwrap_or_else(|| "none".into())));
+                }
+            }
+            Act::NextSubtitles => {
+                let next = self.media.as_ref().map(|m| Self::cycle(m.sub_track, m.tracks.subtitles.len(), true));
+                if let Some(n) = next {
+                    self.select_subtitles(n, true);
+                    let label = self.media.as_ref().and_then(|m| n.map(|i| m.tracks.subtitles[i].label.clone()));
+                    self.say(format!("Subtitles: {}", label.unwrap_or_else(|| "none".into())));
+                }
+            }
+            Act::SubtitlesEarlier | Act::SubtitlesLater => {
+                let d = if act == Act::SubtitlesLater { 0.1 } else { -0.1 };
+                let sub = &mut s.subtitles;
+                sub.delay = ((sub.delay + d) * 10.0).round() / 10.0;
+                let text = format!("Subtitles {:+.1} s", sub.delay);
+                self.say(text);
+            }
+            Act::Fullscreen => self.toggle_fullscreen(),
+            Act::LeaveFullscreen => {
+                if self.host.fullscreen() {
+                    self.toggle_fullscreen();
+                }
+            }
+            Act::Panel => s.show_panel = !s.show_panel,
+            Act::Vsr => {
+                s.enhance.enabled = !s.enhance.enabled;
+                let text = if s.enhance.enabled { "VSR on" } else { "VSR off" };
+                self.say(text);
+            }
+            Act::Compare => s.compare = !s.compare,
+            Act::Open => self.open_dialog(),
+            Act::Screenshot => {
+                if self.media.is_some() {
+                    self.pending_shot.push_back(s.shot);
+                }
+            }
+            Act::ZoomIn | Act::ZoomOut => {
+                let f = if act == Act::ZoomIn { 1.1 } else { 1.0 / 1.1 };
+                let p = &mut s.picture;
+                p.zoom = (p.zoom * f).clamp(ZOOM.0, ZOOM.1);
+                if (p.zoom - 1.0).abs() < 0.04 {
+                    p.zoom = 1.0;
+                }
+                let text = format!("Zoom {:.0}%", p.zoom * 100.0);
+                self.say(text);
+            }
+            Act::ZoomReset => {
+                let p = &mut s.picture;
+                (p.zoom, p.pan) = (1.0, (0.0, 0.0));
+                self.say("Fitted to the window");
+            }
+            Act::PanLeft | Act::PanRight | Act::PanUp | Act::PanDown => {
+                let p = &mut s.picture;
+                let step = 0.05 / p.zoom.max(1.0);
+                match act {
+                    Act::PanLeft => p.pan.0 -= step,
+                    Act::PanRight => p.pan.0 += step,
+                    Act::PanUp => p.pan.1 -= step,
+                    _ => p.pan.1 += step,
+                }
+                p.pan = (p.pan.0.clamp(-0.5, 0.5), p.pan.1.clamp(-0.5, 0.5));
+            }
+            Act::NextAspect => {
+                let p = &mut s.picture;
+                let i = ASPECTS.iter().position(|a| a.1 == p.aspect).map_or(0, |i| (i + 1) % ASPECTS.len());
+                p.aspect = ASPECTS[i].1;
+                self.say(format!("Shape: {}", ASPECTS[i].0));
+            }
+            Act::AutoCrop => {
+                let p = &mut s.picture;
+                p.auto_crop = !p.auto_crop;
+                let text = if p.auto_crop { "Black bars cut off (once they're found)" } else { "Black bars kept" };
+                self.say(text);
+            }
+            Act::Quit => self.quit = true,
+        }
+    }
+
+    fn jump(&mut self, by: f64) {
+        let p = self.position();
+        let to = (p + by).max(0.0);
+        self.seek(to);
+        let d = self.media.as_ref().and_then(|m| m.info.duration);
+        self.say(match d {
+            Some(d) => format!("{} / {}", panel::time(to.min(d)), panel::time(d)),
+            None => panel::time(to),
+        });
+    }
+
+    fn pause(&mut self) {
+        if self.media.as_ref().is_some_and(|m| m.player.playing) {
+            self.toggle_play();
+        }
+    }
+
+    /// Pauses, and shows the next frame.
+    fn step_forward(&mut self) {
+        self.pause();
+        let Some(m) = &mut self.media else { return };
+        m.player.stepped = true;
+        if m.player.queued() <= m.player.steps as usize {
+            m.engine.send(Command::Step);
+        }
+        m.player.steps += 1;
+    }
+
+    /// Pauses, and shows the frame before.
+    fn step_back(&mut self) {
+        self.pause();
+        let Some(m) = &mut self.media else { return };
+        let rate = m.frame.as_ref().and_then(|f| f.rate).unwrap_or(m.info.fps);
+        let frame = 1.0 / if rate > 1.0 { rate } else { 25.0 };
+        // Pressed again before the last one's shown: on from where that's going.
+        let base = m.step_target.filter(|_| m.player.awaiting()).unwrap_or_else(|| m.player.position());
+        if base < frame * 0.5 {
+            return;
+        }
+        let target = (base - frame).max(0.0);
+        m.step_target = Some(target);
+        m.player.stepped = true;
+        self.seek_from(target, Some(base));
     }
 
     fn position(&self) -> f64 {
@@ -606,6 +861,13 @@ impl Ui {
             match ev {
                 EngineEvent::Frame(out) => {
                     self.stats.processed(out.info.stages);
+                    // What's done about fields changed (film found, say): said over the video.
+                    let was = m.frame.as_ref().map(|f| f.fields.clone());
+                    if was.is_some_and(|w| w != out.info.fields)
+                        && let Some(f) = &out.info.fields
+                    {
+                        self.osd = Some((f.to_string(), Instant::now()));
+                    }
                     m.frame = Some(out.info.clone());
                     if let Some(stale) = m.player.push(*out) {
                         let _ = m.engine.free.send(stale.slot);
@@ -622,10 +884,16 @@ impl Ui {
         {
             m.player.clock.set(p);
         }
+        if m.player.clock.speed != self.settings.speed {
+            m.player.clock.set_speed(self.settings.speed);
+        }
         let tick = m.player.tick();
         if let Some(a) = &m.audio {
             a.output().set_volume(self.settings.volume);
             a.output().set_muted(self.settings.muted || self.force_mute);
+            a.output().set_speed(self.settings.speed);
+            a.output().set_delay(self.settings.audio_delay);
+            a.output().set_night(self.settings.night);
             // Held till the picture's there (after opening or a seek).
             a.output().set_playing(m.player.playing && !m.player.awaiting());
         }
@@ -662,9 +930,50 @@ impl Ui {
         }
     }
 
+    /// Takes the screenshot asked for, once its pictures are on the display.
+    fn screenshot(&mut self) {
+        let Some(&kind) = self.pending_shot.front() else { return };
+        let Some(m) = &self.media else {
+            self.pending_shot.clear();
+            return;
+        };
+        // VSR not changing the picture: what's shown is the original.
+        let same = m.frame.as_ref().is_some_and(|f| !f.enhanced);
+        let original = if kind.needs_original() && !same {
+            match self.display.picture(true) {
+                Some(p) => Some(p),
+                // Asked of the engine (see `send_changes`); taken when it's here.
+                None => return,
+            }
+        } else {
+            None
+        };
+        self.pending_shot.pop_front();
+        let at = m.player.position();
+        let path = m.path.clone();
+        let result = (|| -> Result<PathBuf> {
+            let enhanced = self.display.picture(false).ok_or_else(|| anyhow::anyhow!("nothing on screen"))??;
+            let original = original.transpose()?;
+            let original = if same { Some(&enhanced) } else { original.as_ref() };
+            crate::shot::take(kind, &enhanced, original, &crate::shot::default_folder(), &path, at)
+        })();
+        match result {
+            Ok(p) => {
+                log::info!("screenshot saved to {}", p.display());
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.say(format!("Screenshot saved: {name}"));
+            }
+            Err(e) => {
+                log::warn!("screenshot: {e:#}");
+                self.say(format!("Screenshot failed: {e:#}"));
+            }
+        }
+    }
+
     pub fn redraw(&mut self) -> Result<()> {
         let started = Instant::now();
         self.take_frames();
+        self.screenshot();
 
         let raw = self.host.take_input();
         let mut actions = Vec::new();
@@ -674,7 +983,11 @@ impl Ui {
         let mut central = egui::Rect::NOTHING;
         let mut wipe_drag: Option<f32> = None;
         let mut double_clicked = false;
-        let video_aspect = self.media.as_ref().map(|m| m.info.aspect as f32);
+        let video_rect = self.rect_points;
+        let zoomed = self.settings.picture.zoom != 1.0 || self.settings.picture.pan != (0.0, 0.0);
+        let mut pan_drag = egui::Vec2::ZERO;
+        let mut wheel = (0.0f32, false);
+        let osd = self.osd.as_ref().filter(|(_, t)| t.elapsed() < OSD_FOR).map(|(s, t)| (s.clone(), t.elapsed()));
         let output = {
             let view = panel::View {
                 video: self.media.as_ref().map(|m| &m.info),
@@ -693,6 +1006,7 @@ impl Ui {
                 sub2_track: self.media.as_ref().and_then(|m| m.sub2_track),
                 subs_error: self.media.as_ref().and_then(|m| m.subs.error.as_deref()),
                 subs_ms: self.media.as_ref().filter(|m| m.subs.showing()).map(|m| m.subs.draw_ms),
+                bars: self.media.as_ref().and_then(|m| m.frame.as_ref()).and_then(|f| f.bars),
                 has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
                 display: self.display_state,
             };
@@ -717,8 +1031,26 @@ impl Ui {
                     if r.clicked() && !compare {
                         actions.push(Action::TogglePlay);
                     }
-                    if compare && let Some(aspect) = video_aspect {
-                        let fit = egui_fit(central, aspect);
+                    // Zoomed in: dragged around.
+                    if !compare && zoomed && r.dragged() {
+                        pan_drag += r.drag_delta();
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    if r.hovered() {
+                        let (dy, ctrl) = ui.input(|i| {
+                            let dy: f32 = i
+                                .events
+                                .iter()
+                                .map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 })
+                                .sum();
+                            (dy, i.modifiers.command)
+                        });
+                        if dy != 0.0 {
+                            wheel = (dy, ctrl);
+                        }
+                    }
+                    if compare && video_rect.is_positive() && view.video.is_some() {
+                        let fit = video_rect;
                         let x = fit.left() + fit.width() * wipe;
                         let near = r.hover_pos().is_some_and(|p| (p.x - x).abs() < 12.0);
                         if near || r.dragged() {
@@ -759,6 +1091,19 @@ impl Ui {
                             painter.galley(r.min + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
                         }
                     }
+                    if let Some((text, age)) = &osd {
+                        // Over the video's top left, fading out at the end.
+                        let fade = 1.0 - ((age.as_secs_f32() - (OSD_FOR.as_secs_f32() - 0.4)) / 0.4).clamp(0.0, 1.0);
+                        let area = if video_rect.is_positive() { video_rect.intersect(central) } else { central };
+                        let painter = ui.painter();
+                        let font = egui::FontId::proportional(20.0);
+                        let white = egui::Color32::WHITE.gamma_multiply(fade);
+                        let galley = painter.layout(text.clone(), font, white, (area.width() - 60.0).max(100.0));
+                        let pos = area.min + egui::vec2(20.0, 20.0);
+                        let bg = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(10.0, 6.0));
+                        painter.rect_filled(bg, 6.0, egui::Color32::from_black_alpha((170.0 * fade) as u8));
+                        painter.galley(pos, galley, white);
+                    }
                     if view.video.is_none() {
                         ui.painter().text(
                             central.center(),
@@ -778,6 +1123,16 @@ impl Ui {
         if double_clicked {
             self.toggle_fullscreen();
         }
+        if pan_drag != egui::Vec2::ZERO && video_rect.is_positive() {
+            let p = &mut self.settings.picture;
+            p.pan.0 = (p.pan.0 - pan_drag.x / video_rect.width()).clamp(-0.5, 0.5);
+            p.pan.1 = (p.pan.1 - pan_drag.y / video_rect.height()).clamp(-0.5, 0.5);
+        }
+        match wheel {
+            (dy, true) if dy != 0.0 => self.act(if dy > 0.0 { Act::ZoomIn } else { Act::ZoomOut }),
+            (dy, false) if dy != 0.0 => self.act(if dy > 0.0 { Act::VolumeUp } else { Act::VolumeDown }),
+            _ => {}
+        }
         for a in actions {
             match a {
                 Action::TogglePlay => self.toggle_play(),
@@ -789,23 +1144,18 @@ impl Ui {
                 Action::Fullscreen => self.toggle_fullscreen(),
                 Action::ResetCounts => self.stats.reset_counts(),
                 Action::SetupVsr => self.setup_vsr(),
+                Action::Act(a) => self.act(a),
+                Action::OpenPath(p) => self.open(&p),
+                Action::ForgetPositions => {
+                    self.settings.positions.clear();
+                    self.say("Forgot where every file was left");
+                }
             }
         }
 
         // The video's rectangle, in physical pixels.
         let ppp = output.pixels_per_point;
-        self.rect = match (&self.media, central.is_positive()) {
-            (Some(m), true) => {
-                let area = Rect {
-                    x: central.left() * ppp,
-                    y: central.top() * ppp,
-                    w: central.width() * ppp,
-                    h: central.height() * ppp,
-                };
-                Rect::fit(area, m.info.aspect as f32)
-            }
-            _ => Rect::default(),
-        };
+        self.place_video(central, ppp);
         self.send_changes();
 
         // Subtitles, drawn for the screen's pixels.
@@ -824,6 +1174,7 @@ impl Ui {
             (self.settings.compare && self.rect.w > 0.0).then(|| (self.rect.x + self.rect.w * self.wipe).round());
         self.display.draw(&Frame {
             rect: self.rect,
+            crop: self.crop,
             wipe,
             egui: &primitives,
             egui_textures: &output.textures_delta,
@@ -837,14 +1188,61 @@ impl Ui {
             || self.pending_target.is_some()
             || self.media.as_ref().is_some_and(|m| m.subs.waiting())
             || self.media.as_ref().is_some_and(|m| m.player.playing)
+            || self.osd.as_ref().is_some_and(|(_, t)| t.elapsed() < OSD_FOR)
+            || !self.pending_shot.is_empty()
         {
             self.host.request_redraw();
         }
         if matches!(self.host, Host::Window { .. }) && self.last_save.elapsed().as_secs() >= 5 {
+            self.remember_position();
             self.settings.save();
             self.last_save = Instant::now();
         }
         Ok(())
+    }
+
+    /// Works out where the video goes in `central` (points; `ppp` pixels a point): its
+    /// shape, crop, zoom and pan. Sets `rect`, `crop`, `target` and `rect_points`.
+    fn place_video(&mut self, central: egui::Rect, ppp: f32) {
+        self.rect = Rect::default();
+        self.rect_points = egui::Rect::NOTHING;
+        let Some(m) = &self.media else { return };
+        if !central.is_positive() {
+            return;
+        }
+        let area = Rect {
+            x: central.left() * ppp,
+            y: central.top() * ppp,
+            w: central.width() * ppp,
+            h: central.height() * ppp,
+        };
+        let p = &self.settings.picture;
+        // Black bars cut off, as fractions of the picture.
+        self.crop = match (p.auto_crop, m.frame.as_ref()) {
+            (true, Some(f)) if f.bars.is_some_and(|b| !b.is_none()) => {
+                let b = f.bars.expect("checked");
+                let (w, h) = (f.source_size.0.max(1) as f32, f.source_size.1.max(1) as f32);
+                let (l, t) = (b.left as f32 / w, b.top as f32 / h);
+                let (cw, ch) = (1.0 - (b.left + b.right) as f32 / w, 1.0 - (b.top + b.bottom) as f32 / h);
+                if cw > 0.2 && ch > 0.2 { [l, t, cw, ch] } else { [0.0, 0.0, 1.0, 1.0] }
+            }
+            _ => [0.0, 0.0, 1.0, 1.0],
+        };
+        let c = self.crop;
+        let aspect = p.aspect.unwrap_or(m.info.aspect) as f32 * c[2] / c[3];
+        let fit = Rect::fit(area, aspect);
+        let (w, h) = ((fit.w * p.zoom).round().max(1.0), (fit.h * p.zoom).round().max(1.0));
+        let (cx, cy) = (area.x + area.w / 2.0 - p.pan.0 * w, area.y + area.h / 2.0 - p.pan.1 * h);
+        self.rect = Rect { x: (cx - w / 2.0).round(), y: (cy - h / 2.0).round(), w, h };
+        self.rect_points = egui::Rect::from_min_size(
+            egui::pos2(self.rect.x / ppp, self.rect.y / ppp),
+            egui::vec2(self.rect.w / ppp, self.rect.h / ppp),
+        );
+        // VSR makes the whole picture at the scale shown (so the part shown is 1:1), but
+        // not more than twice the window's area's size (zoomed far in, it's scaled up after).
+        let (fw, fh) = (w / c[2], h / c[3]);
+        let k = (2.0 * area.w / w).min(2.0 * area.h / h).min(1.0);
+        self.target = ((fw * k).round() as u32, (fh * k).round() as u32);
     }
 
     /// Looks at the display (every couple of seconds, or `now`): whether it's in HDR mode,
@@ -915,7 +1313,7 @@ impl Ui {
         }
         // A new size is sent once it's settled (a window being dragged bigger goes through
         // dozens, and each rebuilds VSR); till then the last output's scaled to fit.
-        let target = (self.rect.w as u32, self.rect.h as u32);
+        let target = self.target;
         if target.0 > 0 && target != self.sent_target {
             match self.pending_target {
                 Some((t, since)) if t == target && since.elapsed() >= TARGET_SETTLE => {
@@ -930,24 +1328,21 @@ impl Ui {
         } else {
             self.pending_target = None;
         }
-        if self.settings.compare != self.sent_compare {
-            m.engine.send(Command::Compare(self.settings.compare));
-            self.sent_compare = self.settings.compare;
+        // The original's made too when comparing, or for a screenshot that needs it.
+        let compare = self.settings.compare || self.pending_shot.iter().any(|k| k.needs_original());
+        if compare != self.sent_compare {
+            m.engine.send(Command::Compare(compare));
+            self.sent_compare = compare;
             changed = true;
+        }
+        if self.sent_crop != Some(self.settings.picture.auto_crop) {
+            m.engine.send(Command::AutoCrop(self.settings.picture.auto_crop));
+            self.sent_crop = Some(self.settings.picture.auto_crop);
         }
         if changed {
             self.refresh();
         }
     }
-}
-
-fn egui_fit(area: egui::Rect, aspect: f32) -> egui::Rect {
-    let (w, h) = if area.width() / area.height() > aspect {
-        (area.height() * aspect, area.height())
-    } else {
-        (area.width(), area.width() / aspect)
-    };
-    egui::Rect::from_center_size(area.center(), egui::vec2(w, h))
 }
 
 /// Draws the whole window offscreen and saves it as a PNG: the UI as it'd look, for checks
@@ -980,7 +1375,9 @@ pub struct Screenshot {
     #[arg(long)]
     audio: bool,
     /// Things to do on the way, as SECS:ACTION, where ACTION is seek=S, pause, play,
-    /// audio=TRACK (the menu's, from 0; or audio=none), click=X,Y or hover=X,Y.
+    /// audio=TRACK (the menu's, from 0; or audio=none), click=X,Y, hover=X,Y, speed=S,
+    /// shot=KIND (Enhanced, Original, SideBySide: what act=Screenshot takes),
+    /// or act=NAME (what a key does: StepBack, Screenshot, ZoomIn...).
     /// Repeatable.
     #[arg(long = "do")]
     script: Vec<String>,
@@ -995,6 +1392,9 @@ enum Step {
     Audio(Option<usize>),
     Subs(Option<usize>),
     Subs2(Option<usize>),
+    Act(Act),
+    Speed(f64),
+    Shot(crate::shot::ShotKind),
 }
 
 fn parse_step(s: &str) -> Result<(f64, Step)> {
@@ -1008,6 +1408,16 @@ fn parse_step(s: &str) -> Result<(f64, Step)> {
             if name == "click" { Step::Click(x, y) } else { Step::Hover(x, y) }
         }
         "pause" => Step::Pause,
+        "act" => Step::Act(
+            *Act::ALL.iter().find(|a| format!("{a:?}") == arg).ok_or_else(|| anyhow::anyhow!("no action {arg}"))?,
+        ),
+        "speed" => Step::Speed(arg.parse()?),
+        "shot" => Step::Shot(
+            *crate::shot::ShotKind::ALL
+                .iter()
+                .find(|k| format!("{k:?}") == arg)
+                .ok_or_else(|| anyhow::anyhow!("no screenshot kind {arg}"))?,
+        ),
         "play" => Step::Play,
         "audio" | "subs" | "subs2" => {
             let track = if arg == "none" { None } else { Some(arg.parse()?) };
@@ -1071,6 +1481,9 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
                 Step::Audio(track) => ui.select_audio(track, true),
                 Step::Subs(track) => ui.select_subtitles(track, true),
                 Step::Subs2(track) => ui.select_second_subtitles(track),
+                Step::Act(a) => ui.act(a),
+                Step::Speed(s) => ui.settings.speed = s,
+                Step::Shot(k) => ui.settings.shot = k,
             }
             println!("{t:.1}s: done, position was {was:?}");
         }

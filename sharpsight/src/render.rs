@@ -65,6 +65,8 @@ struct ViewUniform {
     decode: [f32; 4],
     /// The original's, when comparing (x and y as in `decode`).
     source_decode: [f32; 4],
+    /// The part of the picture shown (cropped): left, top, width, height, as fractions.
+    crop: [f32; 4],
 }
 
 struct Video {
@@ -89,6 +91,8 @@ struct Video {
 /// What to draw this frame.
 pub struct Frame<'a> {
     pub rect: Rect,
+    /// The part of the picture in `rect`: left, top, width and height, as fractions of it.
+    pub crop: [f32; 4],
     /// The wipe line's x, in pixels, if comparing.
     pub wipe: Option<f32>,
     pub egui: &'a [egui::ClippedPrimitive],
@@ -352,20 +356,22 @@ impl Display {
                 },
                 0.0,
             ],
-            flags: [
-                v.enhanced
-                    .as_ref()
-                    .is_some_and(|t| (t.width() as f32, t.height() as f32) == (frame.rect.w, frame.rect.h))
-                    as u32,
-                {
-                    v.frame = v.frame.wrapping_add(1);
-                    v.frame
-                },
-                0,
-                0,
-            ],
+            flags: {
+                // Drawn 1:1 when the picture, cropped, is exactly the rectangle's size.
+                let c = frame.crop;
+                let one = v.enhanced.as_ref().filter(|t| {
+                    let (w, h) = (t.width() as f32, t.height() as f32);
+                    ((w * c[2]).round(), (h * c[3]).round()) == (frame.rect.w, frame.rect.h)
+                });
+                let offset = one.map_or((0, 0), |t| {
+                    ((t.width() as f32 * c[0]).round() as u32, (t.height() as f32 * c[1]).round() as u32)
+                });
+                v.frame = v.frame.wrapping_add(1);
+                [one.is_some() as u32, v.frame, offset.0, offset.1]
+            },
             decode: decode(self.hdr, v.encoding),
             source_decode: decode(self.hdr, v.source_encoding),
+            crop: frame.crop,
         };
         self.queue.write_buffer(&v.uniform, 0, bytemuck::bytes_of(&uniform));
         if v.bind.is_none() && v.enhanced.is_some() {
@@ -567,6 +573,61 @@ fn offscreen_texture(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration)
 
 impl Display {
     /// The offscreen picture's pixels (RGBA, tightly packed), after drawing.
+    /// The picture on screen (or with `original`, the original beside it when comparing), as
+    /// it's held: its size, format, what its values mean, and its pixels (rows unpadded).
+    pub fn picture(&self, original: bool) -> Option<Result<Picture>> {
+        let v = &self.video;
+        let (tex, encoding) =
+            if original { (v.source.as_ref()?, v.source_encoding) } else { (v.enhanced.as_ref()?, v.encoding) };
+        Some(self.read(tex).map(|(pitch, data)| {
+            let bpp = if tex.format() == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+            let row = tex.width() as usize * bpp;
+            let mut px = Vec::with_capacity(row * tex.height() as usize);
+            for r in data.chunks(pitch).take(tex.height() as usize) {
+                px.extend_from_slice(&r[..row]);
+            }
+            Picture { width: tex.width(), height: tex.height(), format: tex.format(), encoding, pixels: px }
+        }))
+    }
+
+    /// A texture's pixels, in rows `pitch` bytes apart.
+    fn read(&self, tex: &wgpu::Texture) -> Result<(usize, Vec<u8>)> {
+        let (w, h) = (tex.width(), tex.height());
+        let bpp = if tex.format() == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+        let pitch = (w as usize * bpp).next_multiple_of(256);
+        // A mistake here fails the screenshot, not the player.
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read"),
+            size: (pitch * h as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read") });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch as u32),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let cmds = enc.finish();
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            anyhow::bail!("couldn't read the picture back: {e}");
+        }
+        self.queue.submit([cmds]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let data = slice.get_mapped_range()?.to_vec();
+        Ok((pitch, data))
+    }
+
     pub fn capture(&self) -> Result<(u32, u32, Vec<u8>)> {
         let Some(tex) = &self.offscreen else { anyhow::bail!("not drawing offscreen") };
         let (w, h) = (tex.width(), tex.height());
@@ -627,8 +688,17 @@ impl Display {
     }
 }
 
+/// A picture read back from the display.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub format: wgpu::TextureFormat,
+    pub encoding: Encoding,
+    pub pixels: Vec<u8>,
+}
+
 /// An IEEE half float's value.
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = (h >> 10) & 0x1f;
     let frac = (h & 0x3ff) as f32;
@@ -671,7 +741,8 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Te
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            // COPY_SRC: read back for screenshots.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         }));
         made = true;

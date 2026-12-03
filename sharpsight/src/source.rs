@@ -131,6 +131,10 @@ pub mod ffmpeg {
         serial: u64,
         /// After a seek, frames before this (file time) are dropped.
         drop_before: Option<f64>,
+        /// After our own seek, how far before its target the next try would read from, if
+        /// the first picture's later than it (the file's seeking landed short): (target,
+        /// seconds back).
+        overshoot: Option<(f64, f64)>,
         eof_sent: bool,
         /// The last frame's time and duration, for frames without one.
         last_pts: Option<f64>,
@@ -248,6 +252,7 @@ pub mod ffmpeg {
                 start,
                 serial: 0,
                 drop_before: None,
+                overshoot: None,
                 eof_sent: false,
                 last_pts: None,
                 hdr: vi.hdr,
@@ -307,6 +312,9 @@ pub mod ffmpeg {
         }
     }
 
+    /// The furthest back (seconds) a seek that landed after its target tries again from.
+    const MAX_BACK: f64 = 8.0;
+
     impl Source for FfmpegSource {
         fn info(&self) -> VideoInfo {
             self.info.clone()
@@ -322,6 +330,29 @@ pub mod ffmpeg {
                         continue;
                     }
                     self.drop_before = None;
+                    if let (Some((target, back)), Some(pts)) = (self.overshoot.take(), f.pts)
+                        && pts > target + frame_time * 0.5
+                        && target > self.start
+                        && back <= MAX_BACK
+                    {
+                        // Started after where we wanted: from further back.
+                        let from = (target - back).max(self.start);
+                        log::debug!(
+                            "video: seeking to {:.3} began at {:.3}; again from {:.3}",
+                            target - self.start,
+                            pts - self.start,
+                            from - self.start
+                        );
+                        self.serial = self.demuxer.seek_before(from, target);
+                        self.decoder.flush();
+                        self.eof_sent = false;
+                        self.drop_before = Some(target);
+                        // From the start there's no further back.
+                        let next = if from <= self.start { f64::INFINITY } else { back * 2.0 };
+                        self.overshoot = Some((target, next));
+                        continue;
+                    }
+                    self.overshoot = None;
                     return Ok(Next::Picture(self.picture(f)?));
                 }
                 if self.decoder.finished() {
@@ -343,6 +374,7 @@ pub mod ffmpeg {
                     self.serial = serial;
                     self.eof_sent = false;
                     self.drop_before = Some(self.reader.serial().1);
+                    self.overshoot = None;
                 }
                 match item {
                     Item::Packet(p) => self.decoder.send(&p)?,
@@ -361,6 +393,7 @@ pub mod ffmpeg {
             self.eof_sent = false;
             self.last_pts = None;
             self.drop_before = Some(target);
+            self.overshoot = Some((target, 1.0));
             Ok(())
         }
 

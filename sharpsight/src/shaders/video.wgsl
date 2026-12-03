@@ -7,8 +7,8 @@ struct View {
     // x: the wipe line's position in pixels (or -1 with no wipe); y: its width; z: the
     // surface's steps (255, 1023) to dither deep pictures to, or 0 not to.
     wipe: vec4<f32>,
-    // x: the enhanced picture is exactly the rectangle's size (draw it 1:1); y: a frame
-    // counter, to vary the dither.
+    // x: the enhanced picture, cropped, is exactly the rectangle's size (draw it 1:1, from
+    // z, w: where the crop starts in it); y: a frame counter, to vary the dither.
     flags: vec4<u32>,
     // Drawing HDR (scRGB): x, how the pictures are encoded (0 as the surface wants, 1 gamma
     // 2.4, 2 sRGB, 3 PQ BT.2020); y, what decoded 1.0 is in scRGB; z, 1 in HDR (values over
@@ -16,6 +16,9 @@ struct View {
     decode: vec4<f32>,
     // The original's x and y, when comparing (RTX HDR's picture is PQ, the original SDR).
     source_decode: vec4<f32>,
+    // The part of the picture in the rectangle (cropped): left, top, width, height, as
+    // fractions of it.
+    crop: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -136,7 +139,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     if (any(local < vec2<f32>(0.0)) || any(local >= view.rect.zw)) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let uv = local / view.rect.zw;
+    let uv = view.crop.xy + local / view.rect.zw * view.crop.zw;
     if (view.wipe.x >= 0.0) {
         // White with a dark edge, so it shows on bright pictures and dark ones.
         let d = abs(px.x - view.wipe.x);
@@ -151,7 +154,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         }
     }
     if (view.flags.x != 0u) {
-        return vec4<f32>(dither(shown(textureLoad(enhanced, vec2<i32>(local), 0).rgb, view.decode.xy), px), 1.0);
+        return vec4<f32>(dither(shown(textureLoad(enhanced, vec2<i32>(local) + vec2<i32>(view.flags.zw), 0).rgb, view.decode.xy), px), 1.0);
     }
     return vec4<f32>(dither(shown(bicubic(enhanced, uv).rgb, view.decode.xy), px), 1.0);
 }

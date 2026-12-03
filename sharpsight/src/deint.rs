@@ -105,6 +105,23 @@ impl Frame {
     pub fn picture(p: Picture) -> Self {
         Self { pts: p.pts, layout: p.layout, src: Src::Picture(p), deint_ms: None, note: None, rate: None }
     }
+
+    /// Another handle on a frame in memory of ours (None for the decoder's).
+    pub fn shared(&self) -> Option<Frame> {
+        let Src::Gpu(b) = &self.src else { return None };
+        Some(Frame {
+            pts: self.pts,
+            layout: self.layout,
+            src: Src::Gpu(b.clone()),
+            deint_ms: None,
+            note: self.note.clone(),
+            rate: self.rate,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.layout.plane_sizes().iter().map(|(rb, rows)| rb * rows).sum()
+    }
 }
 
 /// What a section is.
@@ -302,6 +319,29 @@ impl Fields {
             self.history.pop_front();
         }
         Ok(out)
+    }
+
+    /// `frame` in memory of ours (a copy if it's still the decoder's), to keep: for the
+    /// frames stepped back through.
+    pub fn keep(&mut self, frame: &Frame) -> Result<Frame> {
+        let buf = match &frame.src {
+            Src::Gpu(b) => b.clone(),
+            Src::Picture(pic) => {
+                self.cuda.enter()?;
+                let stream = self.stream.clone();
+                let buf = self.copy_in(pic, &stream)?;
+                stream.sync()?;
+                buf
+            }
+        };
+        Ok(Frame {
+            pts: frame.pts,
+            layout: frame.layout,
+            src: Src::Gpu(buf),
+            deint_ms: None,
+            note: frame.note.clone(),
+            rate: frame.rate,
+        })
     }
 
     /// A buffer for `layout`, unused elsewhere.
@@ -615,6 +655,13 @@ impl Fields {
 /// to `path`.
 pub fn dump_luma(frame: &Frame, path: &std::path::Path) -> Result<()> {
     use std::io::Write;
+    let bytes = read_luma(frame)?;
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&bytes)?;
+    Ok(())
+}
+
+/// A frame's luma plane, as its raw samples, row after row (no padding).
+pub fn read_luma(frame: &Frame) -> Result<Vec<u8>> {
     let (rb, rows) = frame.layout.plane_sizes()[0];
     let mut bytes = vec![0u8; rb * rows];
     let device = match &frame.src {
@@ -642,8 +689,7 @@ pub fn dump_luma(frame: &Frame, path: &std::path::Path) -> Result<()> {
         stream.sync()?;
         bytes.copy_from_slice(&host.bytes()[..rb * rows]);
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&bytes)?;
-    Ok(())
+    Ok(bytes)
 }
 
 /// What a picture is, from how combed it is woven with its own other field (`tc`), and

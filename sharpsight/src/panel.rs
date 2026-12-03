@@ -5,7 +5,12 @@ use egui::{Color32, RichText, Ui};
 use sharpsight_vfx::Level;
 
 use crate::engine::FrameInfo;
-use crate::settings::{Enhance, Family, OutputSize, Preset, RestoreKind, Settings, builtin_presets};
+use crate::settings::{
+    ASPECTS, Enhance, Family, OutputSize, Preset, RestoreKind, SPEEDS, Settings, ZOOM, builtin_presets, delay_label,
+    speed_label,
+};
+use crate::shortcuts::{Act, KeyPreset};
+use crate::shot::ShotKind;
 use crate::source::{DecodePath, VideoInfo};
 use crate::stats::{Summary, Timing};
 use crate::tracks::{SubMode, Tracks};
@@ -28,6 +33,10 @@ pub enum Action {
     Subtitles(Option<usize>),
     /// Second subtitles, at the top.
     SecondSubtitles(Option<usize>),
+    /// What a key would do.
+    Act(Act),
+    OpenPath(std::path::PathBuf),
+    ForgetPositions,
 }
 
 /// What the panel shows that isn't a setting.
@@ -54,6 +63,8 @@ pub struct View<'a> {
     /// There's a sound output (so volume means something).
     pub has_sound: bool,
     pub display: DisplayState,
+    /// Black bars found (when they're looked for).
+    pub bars: Option<crate::crop::Bars>,
 }
 
 /// What the window's display is, as last looked at.
@@ -80,6 +91,8 @@ pub struct PanelState {
     /// The language fields as typed, until they're left.
     audio_langs: Option<String>,
     sub_langs: Option<String>,
+    /// Waiting for a key to give this job to.
+    pub capture: Option<Act>,
 }
 
 pub fn time(secs: f64) -> String {
@@ -136,7 +149,30 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 actions.push(Action::Fullscreen);
             }
             ui.toggle_value(&mut s.show_panel, "Enhance").on_hover_text("The enhancement panel (Tab)");
-            if ui.button("Open…").on_hover_text("Ctrl+O, or drop a file on the window").clicked() {
+            if !s.recent.is_empty() {
+                ui.menu_button("Recent", |ui| {
+                    for p in &s.recent {
+                        let path = std::path::Path::new(p);
+                        let name = path.file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned());
+                        if ui.button(name).on_hover_text(p).clicked() {
+                            actions.push(Action::OpenPath(path.to_path_buf()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Clear the list").clicked() {
+                        s.recent.clear();
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("Files opened lately");
+            }
+            if ui
+                .button("Open…")
+                .on_hover_text(format!("Open a video{}, or drop a file on the window", s.shortcuts.hint(Act::Open)))
+                .clicked()
+            {
                 actions.push(Action::Open);
             }
             let mut on = s.enhance.enabled;
@@ -149,6 +185,7 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 track_menus(ui, v, t, actions);
             }
             volume(ui, v, s);
+            speed_menu(ui, s);
             ui.separator();
 
             let width = ui.available_width();
@@ -234,6 +271,26 @@ fn track_menus(ui: &mut Ui, v: &View, t: &Tracks, actions: &mut Vec<Action>) {
     }
 }
 
+/// The speed, as a menu of speeds.
+fn speed_menu(ui: &mut Ui, s: &mut Settings) {
+    let text = RichText::new(speed_label(s.speed));
+    let text = if s.speed != 1.0 { text.color(AMBER).strong() } else { text };
+    ui.menu_button(text, |ui| {
+        for &v in &SPEEDS {
+            if ui.selectable_label((s.speed - v).abs() < 1e-6, speed_label(v)).clicked() {
+                s.speed = v;
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text(format!(
+        "Playback speed, the sound's pitch kept{}{}",
+        s.shortcuts.hint(Act::Slower),
+        s.shortcuts.hint(Act::Faster)
+    ));
+}
+
 /// Mute and the volume slider (0 to 200%).
 fn volume(ui: &mut Ui, v: &View, s: &mut Settings) {
     ui.add_enabled_ui(v.has_sound, |ui| {
@@ -306,7 +363,7 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         }
         decoding(ui, v);
         ui.separator();
-        performance(ui, v, actions);
+        performance(ui, v, s.speed, actions);
         ui.separator();
         settings(ui, v, s, st, actions);
         ui.separator();
@@ -314,9 +371,193 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         ui.separator();
         deinterlace(ui, v, s);
         ui.separator();
+        playback(ui, v, s, actions);
+        ui.separator();
+        picture(ui, v, s, actions);
+        ui.separator();
         subtitles(ui, v, s, actions);
         ui.separator();
         languages(ui, s, st);
+        ui.separator();
+        keys(ui, s, st);
+    });
+}
+
+/// Speed, the sound's timing and night mode, stepping, and picking up where left off.
+fn playback(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
+    ui.heading("Playback");
+    ui.horizontal(|ui| {
+        ui.label("Speed");
+        let r = ui.add(
+            egui::Slider::new(&mut s.speed, 0.25..=4.0)
+                .logarithmic(true)
+                .custom_formatter(|v, _| speed_label(v))
+                .custom_parser(|t| t.trim_end_matches(['×', 'x']).trim().parse().ok()),
+        );
+        r.on_hover_text("The sound keeps its pitch (time-stretched, not sped up like a tape).");
+        if s.speed != 1.0 && ui.small_button("1×").clicked() {
+            s.speed = 1.0;
+        }
+    });
+    ui.add_enabled_ui(v.has_sound, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Sound delay");
+            ui.add(
+                egui::Slider::new(&mut s.audio_delay, -2.0..=2.0)
+                    .step_by(0.01)
+                    .custom_formatter(|d, _| format!("{:+.0} ms", d * 1000.0))
+                    .custom_parser(|t| t.trim_end_matches("ms").trim().parse::<f64>().ok().map(|ms| ms / 1000.0)),
+            )
+            .on_hover_text(format!(
+                "Positive: the sound's later than the picture; negative: earlier. For this file{}{}",
+                s.shortcuts.hint(Act::AudioEarlier),
+                s.shortcuts.hint(Act::AudioLater)
+            ));
+            if s.audio_delay != 0.0 && ui.small_button("0").on_hover_text("No delay").clicked() {
+                s.audio_delay = 0.0;
+            }
+        });
+        if s.audio_delay != 0.0 {
+            ui.label(RichText::new(delay_label(s.audio_delay)).weak());
+        }
+        ui.checkbox(&mut s.night, format!("Night mode{}", s.shortcuts.hint(Act::Night)))
+            .on_hover_text("Loud parts (explosions) quieter and quiet parts (dialogue) louder, for listening low.");
+    });
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(v.video.is_some(), |ui| {
+            if ui.button("Frame back").on_hover_text(format!("Pauses{}", s.shortcuts.hint(Act::StepBack))).clicked() {
+                actions.push(Action::Act(Act::StepBack));
+            }
+            if ui
+                .button("Frame forward")
+                .on_hover_text(format!("Pauses{}", s.shortcuts.hint(Act::StepForward)))
+                .clicked()
+            {
+                actions.push(Action::Act(Act::StepForward));
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.resume, "Pick up where I left off")
+            .on_hover_text("Each file starts where it was last stopped (unless that was near its start or end).");
+        if !s.positions.is_empty()
+            && ui.small_button("Forget").on_hover_text(format!("{} files remembered", s.positions.len())).clicked()
+        {
+            actions.push(Action::ForgetPositions);
+        }
+    });
+}
+
+/// The picture's shape, black bars, zoom and pan, and screenshots.
+fn picture(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
+    ui.heading("Picture");
+    let p = &mut s.picture;
+    ui.horizontal(|ui| {
+        ui.label("Shape");
+        let current = ASPECTS.iter().find(|a| a.1 == p.aspect).map_or("custom", |a| a.0);
+        egui::ComboBox::from_id_salt("aspect").selected_text(current).show_ui(ui, |ui| {
+            for (name, a) in ASPECTS {
+                ui.selectable_value(&mut p.aspect, a, name);
+            }
+        });
+        if let Some(v) = v.video {
+            ui.label(RichText::new(format!("(the file's {:.3}:1)", v.aspect)).weak());
+        }
+    });
+    ui.checkbox(&mut p.auto_crop, "Cut off black bars").on_hover_text(
+        "Letterboxing and pillarboxing are found as it plays (a few seconds' looking) and cut off, so the          picture fills more of the window. If the picture's seen where the bars were, they come back at once.",
+    );
+    if p.auto_crop {
+        let text = match v.bars {
+            Some(b) if !b.is_none() => {
+                format!("Bars found: {} top, {} bottom, {} left, {} right", b.top, b.bottom, b.left, b.right)
+            }
+            Some(_) => "No bars found (yet)".to_string(),
+            None => "Looking…".to_string(),
+        };
+        ui.label(RichText::new(text).weak());
+    }
+    ui.horizontal(|ui| {
+        ui.label("Zoom");
+        ui.add(
+            egui::Slider::new(&mut p.zoom, ZOOM.0..=ZOOM.1)
+                .logarithmic(true)
+                .custom_formatter(|z, _| format!("{:.0}%", z * 100.0))
+                .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|z| z / 100.0)),
+        )
+        .on_hover_text("Ctrl + mouse wheel too; drag the picture to move it");
+        if (p.zoom != 1.0 || p.pan != (0.0, 0.0)) && ui.small_button("Fit").clicked() {
+            (p.zoom, p.pan) = (1.0, (0.0, 0.0));
+        }
+    });
+    if p.zoom != 1.0 || p.pan != (0.0, 0.0) {
+        ui.horizontal(|ui| {
+            ui.label("Move");
+            ui.add(egui::Slider::new(&mut p.pan.0, -0.5..=0.5).show_value(false).text("across"));
+            ui.add(egui::Slider::new(&mut p.pan.1, -0.5..=0.5).show_value(false).text("down"));
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label("Screenshot of");
+        egui::ComboBox::from_id_salt("shot").selected_text(s.shot.label()).show_ui(ui, |ui| {
+            for k in ShotKind::ALL {
+                ui.selectable_value(&mut s.shot, k, k.label());
+            }
+        });
+        if ui
+            .add_enabled(v.video.is_some(), egui::Button::new("Take"))
+            .on_hover_text(format!(
+                "Saved as PNG at the picture's own resolution, to {}{}. HDR is saved as 16-bit PQ.",
+                crate::shot::default_folder().display(),
+                s.shortcuts.hint(Act::Screenshot)
+            ))
+            .clicked()
+        {
+            actions.push(Action::Act(Act::Screenshot));
+        }
+    });
+}
+
+/// The keyboard shortcuts: a preset, and any key given a job of the user's choosing.
+fn keys(ui: &mut Ui, s: &mut Settings, st: &mut PanelState) {
+    ui.heading("Keys");
+    let k = &mut s.shortcuts;
+    ui.horizontal(|ui| {
+        ui.label("Start from");
+        for p in [KeyPreset::Sharpsight, KeyPreset::MpcHc] {
+            ui.radio_value(&mut k.preset, p, p.label());
+        }
+    })
+    .response
+    .on_hover_text("MPC-HC's: its default keys, for what both players do.");
+    if !k.changes.is_empty() && ui.small_button(format!("Undo my {} changes", k.changes.len())).clicked() {
+        k.changes.clear();
+    }
+    egui::CollapsingHeader::new("Every key").id_salt("keys").show(ui, |ui| {
+        egui::Grid::new("keys-grid").striped(true).num_columns(3).show(ui, |ui| {
+            for act in Act::ALL {
+                ui.label(act.label());
+                let keys = k.keys_for(act);
+                if st.capture == Some(act) {
+                    ui.label(RichText::new("Press a key… (Esc: never mind)").color(AMBER));
+                } else {
+                    ui.label(
+                        RichText::new(if keys.is_empty() { "–".to_string() } else { keys.join(", ") }).monospace(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Add").on_hover_text("Give this a key (another, if it has one)").clicked() {
+                        st.capture = Some(act);
+                    }
+                    if !keys.is_empty() && ui.small_button("Clear").on_hover_text("No key for this").clicked() {
+                        for key in &keys {
+                            k.set(key, None);
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
     });
 }
 
@@ -726,11 +967,12 @@ fn value(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.add(egui::Label::new(text).wrap());
 }
 
-fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
+fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
     ui.heading("Performance");
     let sm = v.summary;
     // Made from fields, the rate's what that makes (59.94 from 29.97i, 23.976 from film).
-    let fps = v.frame.and_then(|f| f.rate).or(v.video.map(|i| i.fps)).unwrap_or(0.0) as f32;
+    // Played faster or slower, as many more or fewer a second.
+    let fps = (v.frame.and_then(|f| f.rate).or(v.video.map(|i| i.fps)).unwrap_or(0.0) * speed) as f32;
     if v.playing {
         let colour = if fps <= 0.0 || sm.fps >= fps * 0.97 { GREEN } else { AMBER };
         ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, fps)).color(colour).size(16.0))

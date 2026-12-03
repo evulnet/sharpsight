@@ -171,6 +171,20 @@ and film-sourced DVDs still often come out combed or juddery.
   at their own resolution.
 - **Picture:** aspect ratio override, crop (with automatic black-bar detection), and zoom
   and pan.
+- **Done:** stepping back seeks to a little before the frame on screen and shows the last
+  frame made before it, so it works the same for field-rate video and for film, whose
+  frame times depend on where the cadence was picked up. The frames decoded on the way
+  are kept on the GPU (up to 120, or 512 MB), so further steps back, and forward again
+  through them, are instant. The first step back on a 1080p60 file with a keyframe only
+  every 10 s takes about 0.3 s. When MPEG-TS seeking lands after the time asked for, the
+  seek is retried from further back, and from the very start by bytes. Speed (0.25× to
+  4×, pitch kept), sound delay and night mode are in the panel and on keys. Positions are
+  remembered for each file, with a Recent menu. Screenshots of the enhanced picture, the
+  original, or both side by side are saved as PNG, 16-bit PQ BT.2020 (cICP-tagged) for
+  HDR. Black bars are measured twice a second, settled on after five agreeing
+  measurements, and given up at once if the picture shows in them. The picture's shape
+  can be overridden, and it can be zoomed and moved, with VSR upscaling to the size it's
+  shown at.
 
 ## 10. Seek bar, on-screen display, shortcuts
 
@@ -178,6 +192,10 @@ and film-sourced DVDs still often come out combed or juddery.
   session, cached.
 - **An on-screen display** for volume, seeking, track changes and mode changes.
 - **Customisable shortcuts,** with a preset that matches MPC-HC's defaults.
+- **Done so far:** the on-screen display (speed, delay, volume, shape, zoom, crop,
+  screenshots, the mode the field stage is in, and "picked up at" on resuming). Every
+  action can be put on any keys from the panel, starting from Sharpsight's set or
+  MPC-HC's.
 
 ## Later (not started until asked)
 
