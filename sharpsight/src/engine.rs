@@ -907,6 +907,14 @@ struct Gpu {
     epoch: Option<Instant>,
 }
 
+/// How many pictures to show for a gap of `gap` seconds between two frames (the frame and
+/// its in-betweens) on a display of `hz`: as many as it has refreshes in the gap, but no
+/// more than `most` (what the frame rate's average gets, which the slots are kept for).
+fn in_betweens(gap: f64, hz: f64, most: u32) -> u32 {
+    // A little slack, so 59.94 fps doubles on a 120 Hz display.
+    ((gap * hz * 1.002).floor() as u32).clamp(1, most.max(1))
+}
+
 /// A frame made ready to show, what was done to it, and in-betweens before it (with
 /// their times).
 type Processed = (Slot, FrameInfo, Vec<(f64, Slot)>);
@@ -1451,15 +1459,17 @@ impl Gpu {
                     f.current.copy_from(last, &stream)?;
                     let before = f.at.replace(frame.pts);
                     let gap = before.map(|b| frame.pts - b);
-                    // Only between frames that follow each other (not across a seek).
+                    // Only between frames that follow each other (not across a seek), and
+                    // as many as fit this gap: with a variable frame rate, gaps differ.
                     if run.playing
                         && !compare
                         && let (Some(b), Some(gap)) = (before, gap)
                         && gap > 0.0
-                        && gap < run.frame_time * 2.5
+                        && gap < (run.frame_time * 2.5).max(0.1)
                     {
-                        for k in 1..multiplier {
-                            let t = k as f64 / multiplier as f64;
+                        let n = in_betweens(gap, self.screen.refresh_hz, multiplier);
+                        for k in 1..n {
+                            let t = k as f64 / n as f64;
                             f.effect.run_at(t as f32)?;
                             let mut s = spare.pop().unwrap_or_default();
                             let mut rgba = read_back(g.cuda, &stream, &f.out, s.enhanced.take(), &mut self.share)?;
@@ -1700,6 +1710,20 @@ pub fn read_back(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_betweens_fit_each_gap() {
+        // Steady 24 fps at 120 Hz: five pictures a frame.
+        assert_eq!(in_betweens(1.0 / 24.0, 120.0, 5), 5);
+        // 59.94 at 120 Hz: two.
+        assert_eq!(in_betweens(1001.0 / 60_000.0, 120.0, 3), 2);
+        // A variable frame rate, averaging 36 fps (3x at 120 Hz): a 60 fps stretch gets two,
+        // and a long gap no more than the average gets.
+        assert_eq!(in_betweens(1.0 / 60.0, 120.0, 3), 2);
+        assert_eq!(in_betweens(0.083, 120.0, 3), 3);
+        // Gaps shorter than a refresh: none made.
+        assert_eq!(in_betweens(0.004, 120.0, 3), 1);
+    }
 
     #[test]
     fn upscales_when_bigger_else_keeps_the_size() {
