@@ -939,7 +939,18 @@ struct GpuState {
     /// Where HDR brightness is measured: on the GPU, and copied back.
     measured: DeviceBuffer,
     measured_host: PinnedBuffer,
+    /// `measured_host` holds the last frame's measurement (copied as that frame went),
+    /// over this many blocks.
+    measured_ready: Option<u32>,
+    /// Frames processed, so one in [`TIME_EVERY`] is timed.
+    count: u64,
+    /// The SDK passes' times as last measured, ms: restore, upscale, RTX HDR.
+    pass_ms: [f32; 3],
 }
+
+/// The SDK's passes are timed (by waiting for the GPU either side) one frame in this many;
+/// the rest run without waits, and show the last times measured.
+const TIME_EVERY: u64 = 10;
 
 impl GpuState {
     fn new() -> Result<Self> {
@@ -953,6 +964,9 @@ impl GpuState {
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
         Ok(Self {
+            measured_ready: None,
+            count: 0,
+            pass_ms: [0.0; 3],
             cuda,
             sdk,
             stream,
@@ -1036,21 +1050,27 @@ impl Gpu {
         let mut colours = l.colours;
         let mut measured_peak = None;
         if colours.transfer == Transfer::Pq && self.screen.measure {
+            // The last frame's measurement (one frame late doesn't show, and the meter
+            // smooths over many), so nothing waits for this one's.
+            if let Some(blocks) = g.measured_ready {
+                let b = g.measured_host.bytes();
+                let max = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let sum = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                let peak = self.meter.update(max, sum / blocks.max(1) as f32);
+                let nits = sharpsight_cuda::kernels::pq_nits(peak).clamp(10.0, 10000.0);
+                colours.peak = nits;
+                measured_peak = Some(nits);
+            }
             let yuv = Converter::picture(&l, &ptrs, &pitches);
-            // SAFETY: the planes stay valid till the stream's synced, just below.
+            // SAFETY: the planes stay valid till the stream's synced, at the end.
             unsafe { g.conv.kernels.measure_pq(&stream, &yuv, &g.measured)? };
             let copy = Copy2d { src: g.measured.mem(8), dst: g.measured_host.mem(8), row_bytes: 8, rows: 1 };
-            // SAFETY: our buffers, 8 bytes each.
+            // SAFETY: our buffers, 8 bytes each; read next frame, after this one's synced.
             unsafe { copy.enqueue(&stream)? };
-            stream.sync()?;
-            let b = g.measured_host.bytes();
-            let max = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let sum = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
             let (bw, bh) = sharpsight_cuda::kernels::measure_blocks(w, h);
-            let peak = self.meter.update(max, sum / (bw * bh).max(1) as f32);
-            let nits = sharpsight_cuda::kernels::pq_nits(peak).clamp(10.0, 10000.0);
-            colours.peak = nits;
-            measured_peak = Some(nits);
+            g.measured_ready = Some(bw * bh);
+        } else {
+            g.measured_ready = None;
         }
         let (colour_target, encoding) = self.screen.target(&colours, vsr);
         let stage = ColourStage::plan(&colours, &colour_target);
@@ -1081,8 +1101,11 @@ impl Gpu {
         let mut ran_upscale = false;
         // The SDK does some of its work on streams of its own, which events on ours don't
         // see (it shows up in whatever's next), so each pass is timed from an idle stream to
-        // its end. The GPU has nothing else of ours to do meanwhile, so it costs little.
+        // its end: one frame in TIME_EVERY (and the first after a change), as the waits
+        // keep the GPU from running ahead; the others show the last times.
         let (mut restore_cpu, mut upscale_cpu) = (0.0f32, 0.0f32);
+        let timed = g.count.is_multiple_of(TIME_EVERY) || g.chain.as_ref().is_none_or(|c| c.key != key);
+        g.count += 1;
         if enhance.enabled {
             match &g.sdk {
                 Err(e) => {
@@ -1113,11 +1136,16 @@ impl Gpu {
                         if let (Some((sr, _)), Some(mode)) = (&mut c.restore, enhance.restore.mode()) {
                             sr.set_mode(mode)?;
                             sr.set_strength(enhance.restore.strength)?;
-                            stream.sync()?;
+                            if timed {
+                                stream.sync()?;
+                            }
                             let t = Instant::now();
                             sr.run()?;
-                            stream.sync()?;
-                            restore_cpu = t.elapsed().as_secs_f32() * 1000.0;
+                            if timed {
+                                stream.sync()?;
+                                g.pass_ms[0] = t.elapsed().as_secs_f32() * 1000.0;
+                            }
+                            restore_cpu = g.pass_ms[0];
                             ran_restore = true;
                             parts.push(mode_label(mode));
                         }
@@ -1126,11 +1154,16 @@ impl Gpu {
                             let mode = enhance.upscale.mode();
                             sr.set_mode(mode)?;
                             sr.set_strength(enhance.upscale.strength)?;
-                            stream.sync()?;
+                            if timed {
+                                stream.sync()?;
+                            }
                             let t = Instant::now();
                             sr.run()?;
-                            stream.sync()?;
-                            upscale_cpu = t.elapsed().as_secs_f32() * 1000.0;
+                            if timed {
+                                stream.sync()?;
+                                g.pass_ms[1] = t.elapsed().as_secs_f32() * 1000.0;
+                            }
+                            upscale_cpu = g.pass_ms[1];
                             ran_upscale = true;
                             parts.push(if c.key.upscale == Some(c.key.source) {
                                 format!("{} at the video's own size", mode_label(mode))
@@ -1186,11 +1219,16 @@ impl Gpu {
             }
             if let Some(t) = &mut g.true_hdr {
                 t.effect.set_tuning(enhance.hdr.tuning())?;
-                stream.sync()?;
+                if timed {
+                    stream.sync()?;
+                }
                 let started = Instant::now();
                 t.effect.run()?;
-                stream.sync()?;
-                hdr_cpu = Some(started.elapsed().as_secs_f32() * 1000.0);
+                if timed {
+                    stream.sync()?;
+                    g.pass_ms[2] = started.elapsed().as_secs_f32() * 1000.0;
+                }
+                hdr_cpu = Some(g.pass_ms[2]);
                 last = &t.out;
                 shown_encoding = Encoding::Pq;
             }
