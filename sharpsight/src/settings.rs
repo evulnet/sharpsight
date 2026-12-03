@@ -302,6 +302,12 @@ pub struct Settings {
     /// The display has variable refresh (G-Sync, FreeSync) on: each frame's drawn when it's
     /// due, so the display refreshes then, rather than at its own fixed rate.
     pub variable_refresh: bool,
+    /// Ask GitHub once a day whether there's a newer release.
+    pub check_updates: bool,
+    /// When that was last asked (seconds since 1970).
+    pub update_checked: u64,
+    /// A release the user chose not to hear about again.
+    pub skip_version: Option<String>,
     /// Where each file was left, by path (the most recent `RESUME_KEPT`).
     pub positions: HashMap<String, Resume>,
     /// Files opened, most recent first (those whose paths are text).
@@ -547,6 +553,9 @@ impl Default for Settings {
             night: false,
             resume: true,
             variable_refresh: false,
+            check_updates: true,
+            update_checked: 0,
+            skip_version: None,
             positions: HashMap::new(),
             recent: Vec::new(),
             picture: Picture::default(),

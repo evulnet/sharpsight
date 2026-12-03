@@ -37,6 +37,11 @@ pub enum Action {
     Act(Act),
     OpenPath(std::path::PathBuf),
     ForgetPositions,
+    /// Offer Sharpsight for video files (Windows), and open Settings to choose it.
+    Register,
+    Unregister,
+    /// Don't mention this release again.
+    SkipUpdate(String),
 }
 
 /// What the panel shows that isn't a setting.
@@ -51,6 +56,10 @@ pub struct View<'a> {
     pub error: Option<&'a str>,
     /// Setup's progress, while NVIDIA's SDK downloads.
     pub setup: Option<&'a str>,
+    /// A newer release, if one's been found.
+    pub update: Option<&'a crate::update::Newer>,
+    /// Offered for video files (Windows).
+    pub registered: bool,
     pub fullscreen: bool,
     pub tracks: Option<&'a Tracks>,
     pub audio_track: Option<usize>,
@@ -398,6 +407,16 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         }
     });
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if let Some(n) = v.update {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Sharpsight {} is out.", n.version)).color(GREEN));
+                ui.hyperlink_to("Download", &n.url);
+                if ui.small_button("Not this one").clicked() {
+                    actions.push(Action::SkipUpdate(n.version.clone()));
+                }
+            });
+            ui.separator();
+        }
         if let Some(e) = v.error {
             ui.colored_label(RED, e);
             ui.separator();
@@ -421,7 +440,37 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         languages(ui, s, st);
         ui.separator();
         keys(ui, s, st);
+        ui.separator();
+        about(ui, v, s, actions);
     });
+}
+
+/// The version, update checks, and being offered for video files.
+fn about(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
+    ui.heading("About");
+    ui.horizontal(|ui| {
+        ui.label(format!("Sharpsight {}", env!("CARGO_PKG_VERSION")));
+        ui.hyperlink_to("Releases", crate::update::releases_page());
+    });
+    ui.checkbox(&mut s.check_updates, "Check for a new version once a day")
+        .on_hover_text("Asks GitHub for the latest release. Nothing's sent but the request itself.");
+    if cfg!(windows) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(if v.registered { "Choose as the default player…" } else { "Offer for video files…" })
+                .on_hover_text(
+                    "Puts Sharpsight under \"Open with\" for video files, and opens Settings, where Windows \
+                     lets you make it the default.",
+                )
+                .clicked()
+            {
+                actions.push(Action::Register);
+            }
+            if v.registered && ui.small_button("Stop offering").clicked() {
+                actions.push(Action::Unregister);
+            }
+        });
+    }
 }
 
 /// Speed, the sound's timing and night mode, stepping, and picking up where left off.

@@ -1,0 +1,85 @@
+# Builds and tests Sharpsight for Windows on every push and pull request, and packages it
+# (a zip and a per-user installer). A tag v* makes a draft release with both, to look over
+# and publish by hand.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # FFmpeg and libass, pinned (by URL and sha256) in the fetch scripts.
+      - uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('scripts/fetch-ffmpeg.ps1', 'scripts/fetch-libass.ps1') }}
+
+      - name: Fetch FFmpeg and libass
+        shell: powershell
+        run: |
+          scripts\fetch-ffmpeg.ps1 -Dest deps\ffmpeg
+          scripts\fetch-libass.ps1 -Dest deps\libass
+
+      - name: Inno Setup
+        shell: powershell
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Test
+        shell: powershell
+        run: |
+          $env:SHARPSIGHT_FFMPEG_DIR = "$pwd\deps\ffmpeg"
+          $env:PATH = "$pwd\deps\ffmpeg\bin;$env:PATH"
+          cargo test --locked -p sharpsight
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Package
+        shell: powershell
+        run: scripts\package.ps1 -Ffmpeg deps\ffmpeg -Libass deps\libass -Installer
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sharpsight-windows
+          path: |
+            target/package/*.zip
+            target/package/*-setup.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sharpsight-windows
+          path: dist
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes --title "Sharpsight ${GITHUB_REF_NAME#v}"

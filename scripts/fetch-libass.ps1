@@ -8,7 +8,7 @@
 # sharpsight-subs loads it at run time from next to the exe, or from SHARPSIGHT_LIBASS_DIR.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\fetch-libass.ps1 [-Dest C:\some\folder]
-param([string]$Dest = "C:\cameo-occl\deps\libass")
+param([string]$Dest = (Join-Path $PSScriptRoot "..\deps\libass"))
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"  # Invoke-WebRequest is very slow drawing progress
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12

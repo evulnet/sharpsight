@@ -16,6 +16,7 @@ mod enginetest;
 mod interop;
 mod panel;
 mod player;
+mod register;
 mod render;
 mod settings;
 mod shortcuts;
@@ -25,6 +26,7 @@ mod stats;
 mod subs;
 mod thumbs;
 mod tracks;
+mod update;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -56,6 +58,11 @@ enum Command {
     /// Try VSR with each pixel format, to see which it takes.
     #[command(hide = true)]
     VsrProbe,
+    /// Offer Sharpsight for video files (Open with, and Settings' default apps), for this
+    /// user. The installer runs this.
+    Register,
+    /// Stop offering it.
+    Unregister,
 }
 
 /// Started from a terminal with nowhere else for output to go: print to that terminal.
@@ -99,5 +106,15 @@ fn main() -> Result<()> {
         Some(Command::EngineTest(t)) => enginetest::run(t),
         Some(Command::Screenshot(s)) => app::screenshot(s),
         Some(Command::VsrProbe) => bench::probe(),
+        Some(Command::Register) => {
+            register::register(&std::env::current_exe()?)?;
+            println!("Sharpsight is offered for video files");
+            Ok(())
+        }
+        Some(Command::Unregister) => {
+            register::unregister()?;
+            println!("Sharpsight is no longer offered for video files");
+            Ok(())
+        }
     }
 }

@@ -29,6 +29,8 @@ pub enum Wake {
     Engine,
     /// Setup finished (or failed).
     Setup,
+    /// The update check has an answer.
+    Update,
 }
 
 /// How long a message stays over the video.
@@ -162,6 +164,10 @@ pub struct Ui {
     stats: Stats,
     error: Option<String>,
     setup: Arc<Mutex<Option<String>>>,
+    /// A newer release, once the check's found one.
+    update: Arc<Mutex<Option<crate::update::Newer>>>,
+    /// Offered for video files, by this exe (Windows).
+    registered: bool,
     /// The rectangle the video's drawn in, in physical pixels.
     rect: Rect,
     /// What the engine was last told, to send only changes.
@@ -242,7 +248,7 @@ impl ApplicationHandler<Wake> for App {
                 m.engine.send(Command::RetrySdk);
                 ui.refresh();
             }
-            if ui.paced_by_frames() && !matches!(w, Wake::Setup) {
+            if ui.paced_by_frames() && matches!(w, Wake::Engine) {
                 // Drawn when it's due (see about_to_wait), not as it comes.
                 ui.receive_frames();
             } else {
@@ -445,7 +451,31 @@ impl Ui {
             Some(display.max_texture_side()),
         );
         let host = Host::Window { window, egui_winit: Box::new(egui_winit), proxy };
-        Ok(Self::with(host, display, egui, Settings::load()))
+        let mut ui = Self::with(host, display, egui, Settings::load());
+        ui.registered = std::env::current_exe().is_ok_and(|e| crate::register::registered(&e));
+        ui.check_for_update();
+        Ok(ui)
+    }
+
+    /// Asks GitHub for the latest release, if it's on and wasn't asked in the last day.
+    fn check_for_update(&mut self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if !self.settings.check_updates || now.saturating_sub(self.settings.update_checked) < 24 * 3600 {
+            return;
+        }
+        self.settings.update_checked = now;
+        let found = self.update.clone();
+        let skip = self.settings.skip_version.clone();
+        let wake = self.host.wake();
+        std::thread::spawn(move || match crate::update::check() {
+            Ok(Some(n)) if skip.as_deref() != Some(n.version.as_str()) => {
+                log::info!("Sharpsight {} is out", n.version);
+                *found.lock().unwrap() = Some(n);
+                wake(Wake::Update);
+            }
+            Ok(_) => log::debug!("no newer release"),
+            Err(e) => log::debug!("couldn't check for a newer release: {e:#}"),
+        });
     }
 
     /// A UI drawn offscreen at `size`, for checks without a screen.
@@ -470,6 +500,8 @@ impl Ui {
             stats: Stats::default(),
             error: None,
             setup: Arc::new(Mutex::new(None)),
+            update: Arc::new(Mutex::new(None)),
+            registered: false,
             rect: Rect::default(),
             sent_enhance: None,
             sent_deint: None,
@@ -1234,6 +1266,7 @@ impl Ui {
         let mut actions = Vec::new();
         let summary = self.stats.summary();
         let setup = self.setup.lock().unwrap().clone();
+        let update = self.update.lock().unwrap().clone();
         let fullscreen = self.host.fullscreen();
         let mut central = egui::Rect::NOTHING;
         let mut wipe_drag: Option<f32> = None;
@@ -1256,6 +1289,8 @@ impl Ui {
                 position: self.position(),
                 error: self.error.as_deref(),
                 setup: setup.as_deref(),
+                update: update.as_ref(),
+                registered: self.registered,
                 fullscreen,
                 tracks: self.media.as_ref().map(|m| &m.tracks),
                 audio_track: self.media.as_ref().and_then(|m| m.audio_track),
@@ -1410,6 +1445,28 @@ impl Ui {
                 Action::Fullscreen => self.toggle_fullscreen(),
                 Action::ResetCounts => self.stats.reset_counts(),
                 Action::SetupVsr => self.setup_vsr(),
+                Action::Register => {
+                    match std::env::current_exe().map_err(anyhow::Error::from).and_then(|e| {
+                        crate::register::register(&e)?;
+                        Ok(e)
+                    }) {
+                        Ok(e) => {
+                            self.registered = crate::register::registered(&e);
+                            crate::register::open_default_apps();
+                        }
+                        Err(e) => self.say(format!("Couldn't offer Sharpsight for video files: {e:#}")),
+                    }
+                }
+                Action::Unregister => {
+                    if let Err(e) = crate::register::unregister() {
+                        self.say(format!("Couldn't stop offering Sharpsight: {e:#}"));
+                    }
+                    self.registered = false;
+                }
+                Action::SkipUpdate(v) => {
+                    self.settings.skip_version = Some(v);
+                    *self.update.lock().unwrap() = None;
+                }
                 Action::Act(a) => self.act(a),
                 Action::OpenPath(p) => self.open(&p),
                 Action::ForgetPositions => {

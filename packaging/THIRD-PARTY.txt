@@ -1,0 +1,19 @@
+Sharpsight: third-party software
+================================
+
+Sharpsight itself is licensed MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+
+Shipped alongside it:
+
+- FFmpeg 8.1 (avformat, avcodec, avutil, swscale, swresample DLLs), an LGPL build
+  (--enable-version3, no GPL parts) from BtbN's FFmpeg-Builds. Licence:
+  licenses\ffmpeg\LICENSE.txt (LGPL 3). Source: https://ffmpeg.org/ and
+  https://github.com/BtbN/FFmpeg-Builds. Replace the DLLs with your own build of the
+  same major versions if you want to.
+- libass (ass.dll), ISC, with FreeType, HarfBuzz, FriBidi, fontconfig, libxml2, iconv,
+  liblzma and zlib built in. Licences: licenses\libass\.
+- The Microsoft Visual C++ runtime (msvcp140, vcruntime140, vcruntime140_1), shipped
+  under the Visual Studio redistribution terms.
+
+Not shipped: NVIDIA's Video Effects SDK (RTX Video Super Resolution, RTX HDR). The player
+downloads NVIDIA's own package from NVIDIA at setup, under NVIDIA's licence.
