@@ -5,7 +5,18 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "FFmpeg in-process: demuxing, decoding (on NVDEC through CUDA where it can), audio and subtitles"
+build = "build.rs"
 
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+chardetng = "1"
+encoding_rs = "0.8"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[dev-dependencies]
+env_logger.workspace = true
+libloading = "0.8"

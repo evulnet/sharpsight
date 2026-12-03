@@ -5,3 +5,4 @@
 *.mkv
 *.webm
 !/tests/fixtures/*
+/deps/
