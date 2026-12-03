@@ -102,6 +102,14 @@ impl Cuda {
         self.ctx
     }
 
+    /// The GPU's UUID (as Vulkan's `deviceUUID` gives it), to find the same GPU there.
+    pub fn uuid(&self) -> Result<[u8; 16]> {
+        let mut uuid = [0; 16];
+        // SAFETY: an out-parameter.
+        self.check(unsafe { (self.fns.device_get_uuid)(&mut uuid, self.device) }, "identifying the GPU")?;
+        Ok(uuid)
+    }
+
     /// Free and total GPU memory, in bytes.
     pub fn memory_info(&self) -> Result<(usize, usize)> {
         self.enter()?;

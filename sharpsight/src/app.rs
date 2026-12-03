@@ -536,7 +536,8 @@ impl Ui {
             crate::thumbs::Thumbs::start(path.to_path_buf(), d, info.aspect, move || wake(Wake::Engine))
         });
         // The size it's shown at is sent once it's laid out, on the next redraw.
-        let engine = engine::start(source, self.settings.enhance.clone(), None, move || wake(Wake::Engine));
+        let share = self.display.sharer.clone();
+        let engine = engine::start(source, self.settings.enhance.clone(), None, share, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
         engine.send(Command::Deinterlace(self.settings.deinterlace));
         self.sent_deint = Some(self.settings.deinterlace);
@@ -1057,6 +1058,8 @@ impl Ui {
         if m.player.clock.speed != self.settings.speed {
             m.player.clock.set_speed(self.settings.speed);
         }
+        // Frames the GPU's done copying go back to the engine.
+        self.display.poll();
         let tick = m.player.tick();
         if let Some(a) = &m.audio {
             a.output().set_volume(self.settings.volume);
@@ -1084,11 +1087,20 @@ impl Ui {
         if tick.show
             && let Some(cur) = &mut m.player.current
         {
-            if let Some(enhanced) = &cur.slot.enhanced {
-                self.display.upload(enhanced, cur.slot.source.as_ref());
+            let shared = match &cur.slot.enhanced {
+                Some(enhanced) => self.display.upload(enhanced, cur.slot.source.as_ref()),
+                None => false,
+            };
+            // Uploaded: the memory can be filled again (once the GPU's copied it, if shared).
+            let slot = std::mem::take(&mut cur.slot);
+            if shared {
+                let free = m.engine.free.clone();
+                self.display.after_gpu(move || {
+                    let _ = free.send(slot);
+                });
+            } else {
+                let _ = m.engine.free.send(slot);
             }
-            // Uploaded: the memory can be filled again.
-            let _ = m.engine.free.send(std::mem::take(&mut cur.slot));
             if m.player.playing {
                 self.stats.shown();
             }

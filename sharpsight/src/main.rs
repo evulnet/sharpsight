@@ -12,6 +12,7 @@ mod deint;
 mod demux;
 mod engine;
 mod enginetest;
+mod interop;
 mod panel;
 mod player;
 mod render;

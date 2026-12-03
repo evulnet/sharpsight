@@ -208,11 +208,18 @@ fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream) -> Result<bool>
 }
 
 fn save(path: &Path, sdk: &'static Sdk, stream: &Stream, plane: &Plane) -> Result<()> {
-    let rgba = read_back(sdk.cuda, stream, plane, None)?;
+    let rgba = read_back(sdk.cuda, stream, plane, None, &mut None)?;
     stream.sync()?;
     let row = rgba.width as usize * 4;
-    let px: Vec<u8> =
-        rgba.pixels.bytes().chunks(rgba.pitch).take(rgba.height as usize).flat_map(|r| &r[..row]).copied().collect();
+    let px: Vec<u8> = rgba
+        .pixels
+        .host()
+        .expect("read to system memory")
+        .chunks(rgba.pitch)
+        .take(rgba.height as usize)
+        .flat_map(|r| &r[..row])
+        .copied()
+        .collect();
     save_png(path, rgba.width, rgba.height, &px)
 }
 

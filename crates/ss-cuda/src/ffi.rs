@@ -15,6 +15,7 @@ pub const MEMORY_DEVICE: c_int = 2;
 /// `CU_MEMHOSTALLOC_PORTABLE`: usable from any context.
 pub const HOST_ALLOC_PORTABLE: c_uint = 1;
 pub const HANDLE_TYPE_OPAQUE_FD: c_int = 1;
+pub const HANDLE_TYPE_OPAQUE_WIN32: c_int = 2;
 pub const HANDLE_TYPE_D3D12_RESOURCE: c_int = 5;
 pub const EXTERNAL_MEMORY_DEDICATED: c_uint = 1;
 
@@ -65,6 +66,7 @@ pub struct Fns {
     pub device_get: unsafe extern "system" fn(*mut c_int, c_int) -> CuResult,
     pub device_get_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> CuResult,
     pub device_get_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> CuResult,
+    pub device_get_uuid: unsafe extern "system" fn(*mut [u8; 16], c_int) -> CuResult,
     pub primary_ctx_retain: unsafe extern "system" fn(*mut *mut c_void, c_int) -> CuResult,
     pub ctx_set_current: unsafe extern "system" fn(*mut c_void) -> CuResult,
     pub ctx_synchronize: unsafe extern "system" fn() -> CuResult,
@@ -131,6 +133,7 @@ impl Fns {
             device_get: find(lib, &["cuDeviceGet"])?,
             device_get_name: find(lib, &["cuDeviceGetName"])?,
             device_get_attribute: find(lib, &["cuDeviceGetAttribute"])?,
+            device_get_uuid: find(lib, &["cuDeviceGetUuid_v2", "cuDeviceGetUuid"])?,
             primary_ctx_retain: find(lib, &["cuDevicePrimaryCtxRetain"])?,
             ctx_set_current: find(lib, &["cuCtxSetCurrent"])?,
             ctx_synchronize: find(lib, &["cuCtxSynchronize"])?,

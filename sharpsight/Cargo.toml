@@ -13,6 +13,7 @@ sharpsight-audio.workspace = true
 sharpsight-subs.workspace = true
 sharpsight-vfx.workspace = true
 anyhow.workspace = true
+ash = "0.38"
 clap.workspace = true
 log.workspace = true
 env_logger.workspace = true

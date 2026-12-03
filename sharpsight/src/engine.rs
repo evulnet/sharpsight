@@ -14,6 +14,7 @@ use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stre
 use sharpsight_vfx::{Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
 
 use crate::deint::{Fields, Frame, Src};
+use crate::interop::{SharedBuffer, Sharer};
 use crate::settings::{DeintMode, Deinterlace, Enhance, OutputSize};
 use crate::source::{DecodePath, Layout, Next, Picture, Planes, Source};
 
@@ -168,7 +169,37 @@ pub struct Rgba {
     pub pitch: usize,
     pub pixel: Pixel,
     pub encoding: Encoding,
-    pub pixels: PinnedBuffer,
+    pub pixels: Store,
+}
+
+/// Where a frame's pixels are: in system memory, or in GPU memory the display shares.
+pub enum Store {
+    Host(PinnedBuffer),
+    Shared(SharedBuffer),
+}
+
+impl Store {
+    fn len(&self) -> usize {
+        match self {
+            Store::Host(b) => b.len(),
+            Store::Shared(b) => b.len(),
+        }
+    }
+
+    fn mem(&self, pitch: usize) -> Mem {
+        match self {
+            Store::Host(b) => b.mem(pitch),
+            Store::Shared(b) => Mem::Device { ptr: b.ptr(), pitch },
+        }
+    }
+
+    /// The bytes, if they're in system memory.
+    pub fn host(&self) -> Option<&[u8]> {
+        match self {
+            Store::Host(b) => Some(b.bytes()),
+            Store::Shared(_) => None,
+        }
+    }
 }
 
 /// Memory a frame is delivered in; the window gives it back once it's uploaded.
@@ -289,6 +320,7 @@ pub fn start(
     source: Box<dyn Source>,
     enhance: Enhance,
     target: Option<(u32, u32)>,
+    share: Option<Arc<Sharer>>,
     wake: impl Fn() + Send + 'static,
 ) -> Handle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
@@ -298,6 +330,7 @@ pub fn start(
         .name("video".into())
         .spawn(move || {
             let mut engine = Engine::new(source, enhance, target, cmd_rx, ev_tx.clone(), free_rx, Box::new(wake));
+            engine.gpu.share = share;
             if let Err(e) = engine.run() {
                 log::error!("video: {e:#}");
                 let _ = ev_tx.send(EngineEvent::Error(format!("{e:#}")));
@@ -814,6 +847,8 @@ struct Gpu {
     failed: Option<String>,
     screen: Screen,
     meter: PeakMeter,
+    /// Frames go to the display in memory shared with it, while that works.
+    share: Option<Arc<Sharer>>,
 }
 
 /// Turns decoded pictures into RGBA in CUDA memory: uploading those decoded on the CPU,
@@ -1240,11 +1275,11 @@ impl Gpu {
         }
         ev[6].record(&stream)?;
         let shown_is_source = std::ptr::eq(last, rgba);
-        let mut enhanced = read_back(g.cuda, &stream, last, slot.enhanced.take())?;
+        let mut enhanced = read_back(g.cuda, &stream, last, slot.enhanced.take(), &mut self.share)?;
         enhanced.encoding = shown_encoding;
         slot.enhanced = Some(enhanced);
         slot.source = if compare && !shown_is_source {
-            let mut s = read_back(g.cuda, &stream, rgba, slot.source.take())?;
+            let mut s = read_back(g.cuda, &stream, rgba, slot.source.take(), &mut self.share)?;
             s.encoding = encoding;
             Some(s)
         } else {
@@ -1390,25 +1425,44 @@ pub fn mode_label(m: Mode) -> String {
 }
 
 /// Queues a copy of `plane` into page-locked memory (reusing `reuse` if it fits).
-pub fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Option<Rgba>) -> Result<Rgba> {
-    let pitch = plane.width as usize * plane.pixel.bytes();
+/// Copies `plane` out for the display: into memory shared with it (`share`, dropped if
+/// that fails), or else system memory. `reuse` is a previous frame's, kept if it fits.
+pub fn read_back(
+    cuda: &'static Cuda,
+    stream: &Stream,
+    plane: &Plane,
+    reuse: Option<Rgba>,
+    share: &mut Option<Arc<Sharer>>,
+) -> Result<Rgba> {
+    let row = plane.width as usize * plane.pixel.bytes();
+    // The display copies from buffers in rows a multiple of 256 bytes.
+    let pitch = if share.is_some() { row.next_multiple_of(256) } else { row };
     let len = pitch * plane.height as usize;
+    let fits = |r: &Rgba| r.pixels.len() >= len && matches!(r.pixels, Store::Shared(_)) == share.is_some();
     let mut out = match reuse {
-        Some(r) if r.pixels.len() >= len => r,
-        _ => Rgba {
-            width: 0,
-            height: 0,
-            pitch,
-            pixel: Pixel::Rgba8,
-            encoding: Encoding::Gamma,
-            pixels: PinnedBuffer::new(cuda, len)?,
-        },
+        Some(r) if fits(&r) => r,
+        _ => {
+            let shared = match share.as_ref().map(|s| s.buffer(len)) {
+                Some(Ok(b)) => Some(Store::Shared(b)),
+                Some(Err(e)) => {
+                    log::warn!("frames go to the display through system memory: {e:#}");
+                    *share = None;
+                    return read_back(cuda, stream, plane, None, share);
+                }
+                None => None,
+            };
+            let pixels = match shared {
+                Some(p) => p,
+                None => Store::Host(PinnedBuffer::new(cuda, len)?),
+            };
+            Rgba { width: 0, height: 0, pitch, pixel: Pixel::Rgba8, encoding: Encoding::Gamma, pixels }
+        }
     };
     (out.width, out.height, out.pitch, out.pixel) = (plane.width, plane.height, pitch, plane.pixel);
     let copy = Copy2d {
         src: plane.buf.mem(plane.pitch),
         dst: out.pixels.mem(pitch),
-        row_bytes: pitch,
+        row_bytes: row,
         rows: plane.height as usize,
     };
     // SAFETY: our buffers, both big enough; the caller syncs the stream before reading.

@@ -2658,6 +2658,7 @@ name = "sharpsight"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "clap",
  "egui",

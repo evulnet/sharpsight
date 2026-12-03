@@ -82,7 +82,7 @@ pub fn run(a: EngineTest) -> Result<()> {
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;
     }
-    let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), || {});
+    let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), None, || {});
     engine.send(Command::Compare(a.compare));
     let mode = match a.deint.as_str() {
         "off" => crate::settings::DeintMode::Off,
@@ -157,8 +157,9 @@ pub fn run(a: EngineTest) -> Result<()> {
             {
                 let row = e.width as usize * 4;
                 let mut px = Vec::with_capacity(row * e.height as usize);
+                let bytes = e.pixels.host().expect("--png keeps frames in system memory");
                 for y in 0..e.height as usize {
-                    px.extend_from_slice(&e.pixels.bytes()[y * e.pitch..y * e.pitch + row]);
+                    px.extend_from_slice(&bytes[y * e.pitch..y * e.pitch + row]);
                 }
                 last_rgba = Some((e.width, e.height, px));
             }

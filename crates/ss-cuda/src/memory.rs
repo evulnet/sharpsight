@@ -162,6 +162,17 @@ impl ImportedBuffer {
         unsafe { Self::import(cuda, ffi::HANDLE_TYPE_OPAQUE_FD, fd as isize as *mut c_void, len, flags) }
     }
 
+    /// A Vulkan allocation, by an opaque Win32 handle (which the caller closes when it
+    /// likes: the import holds its own reference).
+    ///
+    /// # Safety
+    /// `handle` must be an exported memory object of at least `len` bytes on this GPU.
+    pub unsafe fn opaque_win32(cuda: &'static Cuda, handle: *mut c_void, len: usize, dedicated: bool) -> Result<Self> {
+        let flags = if dedicated { ffi::EXTERNAL_MEMORY_DEDICATED } else { 0 };
+        // SAFETY: passed on from the caller.
+        unsafe { Self::import(cuda, ffi::HANDLE_TYPE_OPAQUE_WIN32, handle, len, flags) }
+    }
+
     unsafe fn import(cuda: &'static Cuda, kind: i32, handle: *mut c_void, len: usize, flags: u32) -> Result<Self> {
         cuda.enter()?;
         let desc = ffi::ExternalMemoryHandleDesc {

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use winit::window::Window;
 
-use crate::engine::{Encoding, Pixel, Rgba};
+use crate::engine::{Encoding, Pixel, Rgba, Store};
+use crate::interop::Sharer;
 
 pub struct Display {
     /// None when drawing offscreen.
@@ -33,6 +34,8 @@ pub struct Display {
     /// In HDR, the controls and subtitles are drawn here, then put over the video.
     overlay: Option<wgpu::Texture>,
     composite: Composite,
+    /// Makes memory the engine can put frames in for this device, if it can be shared.
+    pub sharer: Option<Arc<Sharer>>,
 }
 
 /// Pixel rectangle on the surface.
@@ -182,7 +185,18 @@ impl Display {
         let subs = Subs::new(&device, format);
         let egui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let composite = Composite::new(&device);
+        let sharer = match Sharer::new(&device) {
+            Ok(s) => {
+                log::info!("frames go to the display without leaving the GPU");
+                Some(s)
+            }
+            Err(e) => {
+                log::info!("frames go to the display through system memory ({e:#})");
+                None
+            }
+        };
         let mut display = Self {
+            sharer,
             surface,
             offscreen: None,
             device,
@@ -268,7 +282,10 @@ impl Display {
     }
 
     /// Uploads a frame: the enhanced picture and, when comparing, the original.
-    pub fn upload(&mut self, enhanced: &Rgba, source: Option<&Rgba>) {
+    /// Takes the frame to show (and the original, when comparing). True if they're being
+    /// copied from shared memory, which mustn't be reused till [`after_gpu`](Self::after_gpu)
+    /// says.
+    pub fn upload(&mut self, enhanced: &Rgba, source: Option<&Rgba>) -> bool {
         // HDR pictures switch the window to HDR, and SDR ones back.
         let hdr = matches!(enhanced.encoding, Encoding::ScRgb | Encoding::Pq);
         if self.hdr_forced {
@@ -281,14 +298,29 @@ impl Display {
         let v = &mut self.video;
         v.encoding = enhanced.encoding;
         v.source_encoding = source.map_or(enhanced.encoding, |s| s.encoding);
-        let changed_a = upload(&self.device, &self.queue, &mut v.enhanced, enhanced);
+        let mut enc = None;
+        let changed_a = upload(&self.device, &self.queue, &mut v.enhanced, enhanced, &mut enc);
         let changed_b = match source {
-            Some(s) => upload(&self.device, &self.queue, &mut v.source, s),
+            Some(s) => upload(&self.device, &self.queue, &mut v.source, s, &mut enc),
             None => v.source.take().is_some(),
         };
         if changed_a || changed_b {
             v.bind = None;
         }
+        let Some(enc) = enc else { return false };
+        self.queue.submit([enc.finish()]);
+        true
+    }
+
+    /// Calls `f` once the GPU's done with what's been given it so far (as soon as
+    /// [`poll`](Self::poll) or drawing finds it so).
+    pub fn after_gpu(&self, f: impl FnOnce() + Send + 'static) {
+        self.queue.on_submitted_work_done(f);
+    }
+
+    /// Runs the [`after_gpu`](Self::after_gpu) calls that are due.
+    pub fn poll(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// The subtitles to draw over the video from now on (none: an empty list), drawn for
@@ -728,7 +760,15 @@ fn decode(hdr: Option<f32>, e: Encoding) -> [f32; 4] {
     }
 }
 
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Texture>, pic: &Rgba) -> bool {
+/// Puts `pic` in the texture `slot` (made anew if it doesn't fit, returning true): from
+/// system memory at once, or from shared memory by a copy added to `enc`.
+fn upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    slot: &mut Option<wgpu::Texture>,
+    pic: &Rgba,
+    enc: &mut Option<wgpu::CommandEncoder>,
+) -> bool {
     let mut made = false;
     let format = match pic.pixel {
         Pixel::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
@@ -751,17 +791,20 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Te
     }
     let texture = slot.as_ref().expect("just made");
     let len = pic.pitch * pic.height as usize;
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &pic.pixels.bytes()[..len],
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pic.pitch as u32), rows_per_image: None },
-        wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 },
-    );
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pic.pitch as u32), rows_per_image: None };
+    let size = wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 };
+    match &pic.pixels {
+        Store::Host(b) => queue.write_texture(texture.as_image_copy(), &b.bytes()[..len], layout, size),
+        Store::Shared(b) => enc
+            .get_or_insert_with(|| {
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") })
+            })
+            .copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo { buffer: &b.buffer, layout },
+                texture.as_image_copy(),
+                size,
+            ),
+    }
     made
 }
 
