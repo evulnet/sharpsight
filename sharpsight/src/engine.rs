@@ -907,6 +907,10 @@ struct Gpu {
     epoch: Option<Instant>,
 }
 
+/// A frame made ready to show, what was done to it, and in-betweens before it (with
+/// their times).
+type Processed = (Slot, FrameInfo, Vec<(f64, Slot)>);
+
 /// About the frame being processed, beyond the frame itself.
 struct Run {
     compare: bool,
@@ -1132,7 +1136,7 @@ impl Gpu {
         target: (u32, u32),
         run: &Run,
         spare: &mut Vec<Slot>,
-    ) -> Result<(Slot, FrameInfo, Vec<(f64, Slot)>)> {
+    ) -> Result<Processed> {
         let (compare, decode_ms, path) = (run.compare, run.decode_ms, run.path.clone());
         if self.state.is_none() && self.failed.is_none() {
             match GpuState::new() {
