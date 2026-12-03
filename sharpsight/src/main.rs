@@ -12,6 +12,7 @@ mod render;
 mod settings;
 mod source;
 mod stats;
+mod subs;
 mod tracks;
 
 use anyhow::Result;

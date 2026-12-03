@@ -17,6 +17,7 @@ pub struct Display {
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
     video: Video,
+    subs: Subs,
     pub egui: egui_wgpu::Renderer,
 }
 
@@ -128,8 +129,9 @@ impl Display {
         }
         let offscreen = surface.is_none().then(|| offscreen_texture(&device, &config));
         let video = Video::new(&device, format);
+        let subs = Subs::new(&device, format);
         let egui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        Ok(Self { surface, offscreen, device, queue, config, video, egui })
+        Ok(Self { surface, offscreen, device, queue, config, video, subs, egui })
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -157,6 +159,12 @@ impl Display {
         if changed_a || changed_b {
             v.bind = None;
         }
+    }
+
+    /// The subtitles to draw over the video from now on (none: an empty list), drawn for
+    /// the surface's size.
+    pub fn set_subtitles(&mut self, bitmaps: &[sharpsight_subs::Bitmap]) {
+        self.subs.set(&self.device, &self.queue, bitmaps);
     }
 
     pub fn has_video(&self) -> bool {
@@ -243,6 +251,7 @@ impl Display {
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
             }
+            self.subs.draw(&mut pass, &self.queue, (self.config.width, self.config.height));
             self.egui.render(&mut pass, frame.egui, &screen);
         }
         self.queue.submit(extra.into_iter().chain([encoder.finish()]));
@@ -337,6 +346,196 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Te
         wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 },
     );
     made
+}
+
+/// The subtitles: their bitmaps packed into one texture, and a quad for each.
+struct Subs {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    atlas: Option<wgpu::Texture>,
+    pieces: Option<wgpu::Buffer>,
+    count: u32,
+    bind: Option<wgpu::BindGroup>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Piece {
+    dst: [f32; 4],
+    src: [f32; 2],
+}
+
+/// How wide the atlas's rows get before another's started.
+const ATLAS_ROW: u32 = 4096;
+
+impl Subs {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("subtitles"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/subs.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("subtitles"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("subtitles"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("subtitles"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Piece>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2],
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("subtitles screen"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { pipeline, layout, uniform, atlas: None, pieces: None, count: 0, bind: None }
+    }
+
+    fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bitmaps: &[sharpsight_subs::Bitmap]) {
+        let bitmaps: Vec<_> = bitmaps.iter().filter(|b| b.w > 0 && b.h > 0).collect();
+        self.count = 0;
+        if bitmaps.is_empty() {
+            return;
+        }
+        // Rows, left to right.
+        let (mut x, mut y, mut row_h, mut width) = (0u32, 0u32, 0u32, 0u32);
+        let mut at = Vec::with_capacity(bitmaps.len());
+        for b in &bitmaps {
+            if x > 0 && x + b.w > ATLAS_ROW {
+                (x, y, row_h) = (0, y + row_h, 0);
+            }
+            at.push((x, y));
+            x += b.w;
+            width = width.max(x);
+            row_h = row_h.max(b.h);
+        }
+        let height = y + row_h;
+        let max = device.limits().max_texture_dimension_2d;
+        if width > max || height > max {
+            log::warn!("subtitles of {width}x{height} pixels are too big to draw");
+            return;
+        }
+        if self.atlas.as_ref().is_none_or(|t| t.width() < width || t.height() < height) {
+            let size = wgpu::Extent3d {
+                width: width.next_power_of_two().min(max),
+                height: height.next_power_of_two().min(max),
+                depth_or_array_layers: 1,
+            };
+            self.atlas = Some(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("subtitles"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }));
+            self.bind = None;
+        }
+        let atlas = self.atlas.as_ref().expect("just made");
+        let mut pieces = Vec::with_capacity(bitmaps.len());
+        for (b, &(ax, ay)) in bitmaps.iter().zip(&at) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &b.rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(b.w * 4), rows_per_image: None },
+                wgpu::Extent3d { width: b.w, height: b.h, depth_or_array_layers: 1 },
+            );
+            pieces.push(Piece { dst: [b.x as f32, b.y as f32, b.w as f32, b.h as f32], src: [ax as f32, ay as f32] });
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&pieces);
+        if self.pieces.as_ref().is_none_or(|p| p.size() < bytes.len() as u64) {
+            self.pieces = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subtitle pieces"),
+                size: (bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        queue.write_buffer(self.pieces.as_ref().expect("just made"), 0, bytes);
+        if self.bind.is_none() {
+            let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+            self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("subtitles"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                ],
+            }));
+        }
+        self.count = pieces.len() as u32;
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'static>, queue: &wgpu::Queue, size: (u32, u32)) {
+        let (Some(bind), Some(pieces)) = (&self.bind, &self.pieces) else { return };
+        if self.count == 0 {
+            return;
+        }
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_vertex_buffer(0, pieces.slice(..));
+        pass.draw(0..6, 0..self.count);
+    }
 }
 
 impl Video {

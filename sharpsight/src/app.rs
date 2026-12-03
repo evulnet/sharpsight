@@ -19,6 +19,7 @@ use crate::render::{Display, Frame, Rect};
 use crate::settings::{Enhance, Settings};
 use crate::source::{Source, VideoInfo, ffmpeg::FfmpegSource};
 use crate::stats::Stats;
+use crate::subs::Subs;
 use crate::tracks::Tracks;
 
 #[derive(Debug, Clone)]
@@ -59,6 +60,9 @@ struct Media {
     /// Indexes into `tracks.audio` and `tracks.subtitles`.
     audio_track: Option<usize>,
     sub_track: Option<usize>,
+    /// The second subtitles, shown at the top.
+    sub2_track: Option<usize>,
+    subs: Subs,
 }
 
 /// Where the UI runs: a window, or (for checks without a screen) an offscreen picture.
@@ -291,6 +295,7 @@ impl Ui {
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
         self.display.clear_video();
+        self.display.set_subtitles(&[]);
         self.error = None;
         let (source, audio, tracks, audio_track, sub_track): (Box<dyn Source>, _, _, _, _) = match FfmpegSource::open(
             path,
@@ -313,6 +318,9 @@ impl Ui {
                     tracks.chapters.len()
                 );
                 let stream = audio_track.and_then(|i| tracks.audio[i].stream());
+                let video = s.info();
+                let mut subs = Subs::new(demuxer.clone(), s.start_time(), (video.width, video.height));
+                subs.show(sub_track.map(|i| &tracks.subtitles[i]), false, &self.settings.subtitles);
                 let audio = if self.audio_off {
                     None
                 } else {
@@ -326,7 +334,7 @@ impl Ui {
                         None
                     })
                 };
-                (Box::new(s), audio, tracks, audio_track, sub_track)
+                (Box::new(s), audio, tracks, audio_track, (sub_track, subs))
             }
             Err(e) => {
                 self.error = Some(format!("Couldn't open {}: {e:#}", path.display()));
@@ -334,6 +342,7 @@ impl Ui {
                 return;
             }
         };
+        let (sub_track, subs) = sub_track;
         let info = source.info();
         let wake = self.host.wake();
         // The size it's shown at is sent once it's laid out, on the next redraw.
@@ -361,6 +370,8 @@ impl Ui {
             tracks,
             audio_track,
             sub_track,
+            sub2_track: None,
+            subs,
         });
         self.host.request_redraw();
     }
@@ -386,6 +397,7 @@ impl Ui {
         let Some(m) = &mut self.media else { return };
         let track = track.filter(|&i| i < m.tracks.subtitles.len());
         m.sub_track = track;
+        m.subs.show(track.map(|i| &m.tracks.subtitles[i]), false, &self.settings.subtitles);
         if by_hand {
             let lang = match track {
                 None => Some("off".to_string()),
@@ -395,6 +407,14 @@ impl Ui {
                 self.settings.remember(&m.path, None, lang);
             }
         }
+    }
+
+    /// Shows subtitle track `track` at the top as well (None: no second subtitles).
+    fn select_second_subtitles(&mut self, track: Option<usize>) {
+        let Some(m) = &mut self.media else { return };
+        let track = track.filter(|&i| i < m.tracks.subtitles.len());
+        m.sub2_track = track;
+        m.subs.show(track.map(|i| &m.tracks.subtitles[i]), true, &self.settings.subtitles);
     }
 
     /// The next track along (wrapping, through "none" for subtitles).
@@ -545,6 +565,9 @@ impl Ui {
                     }
                 }
                 "m" => self.settings.muted = !self.settings.muted,
+                // Subtitles earlier and later.
+                "z" => self.settings.subtitles.delay = ((self.settings.subtitles.delay - 0.1) * 10.0).round() / 10.0,
+                "x" => self.settings.subtitles.delay = ((self.settings.subtitles.delay + 0.1) * 10.0).round() / 10.0,
                 _ => {}
             },
             Key::Named(NamedKey::ArrowUp) => self.settings.volume = (self.settings.volume + 0.05).min(2.0),
@@ -651,6 +674,9 @@ impl Ui {
                 tracks: self.media.as_ref().map(|m| &m.tracks),
                 audio_track: self.media.as_ref().and_then(|m| m.audio_track),
                 sub_track: self.media.as_ref().and_then(|m| m.sub_track),
+                sub2_track: self.media.as_ref().and_then(|m| m.sub2_track),
+                subs_error: self.media.as_ref().and_then(|m| m.subs.error.as_deref()),
+                subs_ms: self.media.as_ref().filter(|m| m.subs.showing()).map(|m| m.subs.draw_ms),
                 has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
             };
             let settings = &mut self.settings;
@@ -740,6 +766,7 @@ impl Ui {
                 Action::TogglePlay => self.toggle_play(),
                 Action::Audio(t) => self.select_audio(t, true),
                 Action::Subtitles(t) => self.select_subtitles(t, true),
+                Action::SecondSubtitles(t) => self.select_second_subtitles(t),
                 Action::Seek(s) => self.seek(s),
                 Action::Open => self.open_dialog(),
                 Action::Fullscreen => self.toggle_fullscreen(),
@@ -764,6 +791,17 @@ impl Ui {
         };
         self.send_changes();
 
+        // Subtitles, drawn for the screen's pixels.
+        let display = (self.display.config.width, self.display.config.height);
+        let position = self.position();
+        if let Some(m) = &mut self.media {
+            let r = &self.rect;
+            let video = sharpsight_subs::Rect::new(r.x as i32, r.y as i32, r.w as u32, r.h as u32);
+            if let Some(b) = m.subs.draw(position, display, video, &self.settings.subtitles) {
+                self.display.set_subtitles(b);
+            }
+        }
+
         let primitives = self.egui.tessellate(output.shapes, ppp);
         let wipe =
             (self.settings.compare && self.rect.w > 0.0).then(|| (self.rect.x + self.rect.w * self.wipe).round());
@@ -780,6 +818,7 @@ impl Ui {
         if delay.is_some_and(|d| d.is_zero())
             || setup.is_some()
             || self.pending_target.is_some()
+            || self.media.as_ref().is_some_and(|m| m.subs.waiting())
             || self.media.as_ref().is_some_and(|m| m.player.playing)
         {
             self.host.request_redraw();
@@ -877,6 +916,8 @@ enum Step {
     Pause,
     Play,
     Audio(Option<usize>),
+    Subs(Option<usize>),
+    Subs2(Option<usize>),
 }
 
 fn parse_step(s: &str) -> Result<(f64, Step)> {
@@ -891,7 +932,14 @@ fn parse_step(s: &str) -> Result<(f64, Step)> {
         }
         "pause" => Step::Pause,
         "play" => Step::Play,
-        "audio" => Step::Audio(if arg == "none" { None } else { Some(arg.parse()?) }),
+        "audio" | "subs" | "subs2" => {
+            let track = if arg == "none" { None } else { Some(arg.parse()?) };
+            match name {
+                "audio" => Step::Audio(track),
+                "subs" => Step::Subs(track),
+                _ => Step::Subs2(track),
+            }
+        }
         _ => anyhow::bail!("unknown action {name}"),
     };
     Ok((t.parse()?, step))
@@ -943,6 +991,8 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
                     }
                 }
                 Step::Audio(track) => ui.select_audio(track, true),
+                Step::Subs(track) => ui.select_subtitles(track, true),
+                Step::Subs2(track) => ui.select_second_subtitles(track),
             }
             println!("{t:.1}s: done, position was {was:?}");
         }

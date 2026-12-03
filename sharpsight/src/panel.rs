@@ -26,6 +26,8 @@ pub enum Action {
     /// Play this audio track (an index into the tracks; None: none).
     Audio(Option<usize>),
     Subtitles(Option<usize>),
+    /// Second subtitles, at the top.
+    SecondSubtitles(Option<usize>),
 }
 
 /// What the panel shows that isn't a setting.
@@ -44,6 +46,11 @@ pub struct View<'a> {
     pub tracks: Option<&'a Tracks>,
     pub audio_track: Option<usize>,
     pub sub_track: Option<usize>,
+    pub sub2_track: Option<usize>,
+    /// Why subtitles aren't showing.
+    pub subs_error: Option<&'a str>,
+    /// How long drawing the subtitles last took, if any are on.
+    pub subs_ms: Option<f32>,
     /// There's a sound output (so volume means something).
     pub has_sound: bool,
 }
@@ -288,8 +295,98 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         ui.separator();
         settings(ui, v, s, st, actions);
         ui.separator();
+        subtitles(ui, v, s, actions);
+        ui.separator();
         languages(ui, s, st);
     });
+}
+
+/// Subtitle timing, size, place and look, and second subtitles.
+fn subtitles(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
+    ui.heading("Subtitles");
+    if let Some(e) = v.subs_error {
+        ui.colored_label(AMBER, e);
+    }
+    let sub = &mut s.subtitles;
+    egui::Grid::new("subs").num_columns(2).show(ui, |ui| {
+        ui.label("Delay").on_hover_text("Z / X: 0.1 s earlier / later");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(&mut sub.delay, -10.0..=10.0)
+                    .step_by(0.05)
+                    .suffix(" s")
+                    .clamping(egui::SliderClamping::Never),
+            );
+            if ui.small_button("0").on_hover_text("No delay").clicked() {
+                sub.delay = 0.0;
+            }
+        });
+        ui.end_row();
+        ui.label("Size");
+        ui.add(egui::Slider::new(&mut sub.scale, 0.3..=3.0).fixed_decimals(2).suffix("×"))
+            .on_hover_text("Of dialogue; signs and placed text keep their size");
+        ui.end_row();
+        ui.label("Raise");
+        ui.add(egui::Slider::new(&mut sub.raise, 0.0..=40.0).fixed_decimals(0).suffix("%"))
+            .on_hover_text("Lifts bottom dialogue, by a share of the picture's height");
+        ui.end_row();
+    });
+    ui.checkbox(&mut sub.in_black_bars, "Use the black bars")
+        .on_hover_text("Dialogue may sit below the picture, in letterbox bars, rather than over it");
+
+    ui.checkbox(&mut sub.restyle, "Restyle plain subtitles (SRT, WebVTT…)");
+    ui.add_enabled_ui(sub.restyle, |ui| {
+        let st = &mut sub.style;
+        egui::Grid::new("subs-style").num_columns(2).show(ui, |ui| {
+            ui.label("Font");
+            ui.add(egui::TextEdit::singleline(&mut st.font).desired_width(160.0));
+            ui.end_row();
+            ui.label("Text size");
+            ui.add(egui::Slider::new(&mut st.size, 20.0..=120.0).fixed_decimals(0).suffix(" px"))
+                .on_hover_text("On a 1080-line picture; scales with the video");
+            ui.end_row();
+            ui.label("Outline");
+            ui.add(egui::Slider::new(&mut st.outline, 0.0..=10.0).fixed_decimals(1).suffix(" px"));
+            ui.end_row();
+            ui.label("Shadow");
+            ui.add(egui::Slider::new(&mut st.shadow, 0.0..=10.0).fixed_decimals(1).suffix(" px"));
+            ui.end_row();
+            ui.label("Colours");
+            ui.horizontal(|ui| {
+                colour(ui, &mut st.colour, "Text");
+                colour(ui, &mut st.outline_colour, "Outline");
+                colour(ui, &mut st.shadow_colour, "Shadow");
+            });
+            ui.end_row();
+        });
+        ui.checkbox(&mut st.bold, "Bold");
+        ui.checkbox(&mut sub.restyle_ass, "Restyle ASS dialogue too")
+            .on_hover_text("Ordinary dialogue in ASS scripts gets this style; signs and typesetting keep theirs");
+        if ui.button("Default look").clicked() {
+            sub.style = Default::default();
+        }
+    });
+
+    if let Some(t) = v.tracks.filter(|t| t.subtitles.len() > 1) {
+        let name = |i: Option<usize>| i.map_or("None".to_string(), |i| t.subtitles[i].label.clone());
+        ui.horizontal(|ui| {
+            ui.label("Second subtitles").on_hover_text("Shown at the top as well, for learning a language");
+            egui::ComboBox::from_id_salt("second-subs").selected_text(name(v.sub2_track)).show_ui(ui, |ui| {
+                for i in std::iter::once(None).chain((0..t.subtitles.len()).map(Some)) {
+                    if ui.selectable_label(v.sub2_track == i, name(i)).clicked() {
+                        actions.push(Action::SecondSubtitles(i));
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn colour(ui: &mut Ui, c: &mut [u8; 4], tip: &str) {
+    let mut c32 = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    if ui.color_edit_button_srgba(&mut c32).on_hover_text(tip).changed() {
+        *c = c32.to_srgba_unmultiplied();
+    }
 }
 
 /// Which tracks play by themselves: languages wanted, most first, and when subtitles come on.
@@ -423,6 +520,12 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
             ui.label(name).on_hover_text(hint);
             ui.label(RichText::new(a).monospace());
             ui.label(RichText::new(b).monospace());
+            ui.end_row();
+        }
+        if let Some(t) = v.subs_ms {
+            ui.label("Subtitles").on_hover_text("Drawing the last change of subtitles (CPU time)");
+            ui.label(RichText::new(format!("{t:.2}")).monospace());
+            ui.label("");
             ui.end_row();
         }
     });

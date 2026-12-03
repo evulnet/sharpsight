@@ -234,6 +234,7 @@ pub struct Settings {
     pub show_stats: bool,
     /// The before/after wipe.
     pub compare: bool,
+    pub subtitles: crate::subs::SubSettings,
     /// Languages to play the sound in, most wanted first ("ja", "English"...).
     pub audio_languages: Vec<String>,
     /// Languages to read subtitles in, most wanted first.
@@ -285,6 +286,7 @@ impl Default for Settings {
             show_panel: true,
             show_stats: true,
             compare: false,
+            subtitles: Default::default(),
             audio_languages: Vec::new(),
             subtitle_languages: Vec::new(),
             subtitle_mode: SubMode::default(),
