@@ -1,0 +1,7 @@
+/target
+/target-*/
+*.mp4
+*.mov
+*.mkv
+*.webm
+!/tests/fixtures/*
