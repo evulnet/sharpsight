@@ -176,6 +176,32 @@ fn side_by_side(a: &Image, b: &Image) -> Image {
     Image { width, height, rgb, pq: a.pq, deep: a.deep || b.deep }
 }
 
+/// Contrast-adaptive sharpening, as the display shader draws it (video.wgsl's `cas`), on
+/// the picture's own coded values.
+fn sharpen(img: &mut Image, amount: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    let (w, h) = (img.width as i64, img.height as i64);
+    let src = img.rgb.clone();
+    let at = |x: i64, y: i64| src[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    // 5 at most: at 4 a flat picture would divide by nothing.
+    let div = 8.0 + (5.0 - 8.0) * amount.min(1.0);
+    for y in 0..h {
+        for x in 0..w {
+            let (c, n, s, e, wst) = (at(x, y), at(x, y - 1), at(x, y + 1), at(x + 1, y), at(x - 1, y));
+            img.rgb[(y * w + x) as usize] = std::array::from_fn(|i| {
+                let lo = c[i].min(n[i]).min(s[i]).min(e[i]).min(wst[i]);
+                let hi = c[i].max(n[i]).max(s[i]).max(e[i]).max(wst[i]);
+                let room = lo.min(1.0 - hi.min(1.0));
+                let amp = (room / hi.max(1.0 / 1024.0)).clamp(0.0, 1.0).sqrt();
+                let k = -amp / div;
+                ((c[i] + (n[i] + s[i] + e[i] + wst[i]) * k) / (1.0 + 4.0 * k)).max(0.0)
+            });
+        }
+    }
+}
+
 fn save(img: &Image, path: &Path) -> Result<()> {
     let file = std::fs::File::create(path)?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
@@ -202,22 +228,28 @@ fn save(img: &Image, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Saves a screenshot of `kind` from the pictures read back, to `folder`, named after the
-/// video and the time. Returns where.
+/// Saves a screenshot of `kind` from the pictures read back (the enhanced one sharpened by
+/// `sharpen`, as it's drawn), to `folder`, named after the video and the time. Returns where.
 pub fn take(
     kind: ShotKind,
     enhanced: &Picture,
     original: Option<&Picture>,
+    sharpen_by: f32,
     folder: &Path,
     video: &Path,
     at: f64,
 ) -> Result<PathBuf> {
+    let shown = || -> Result<Image> {
+        let mut img = image(enhanced)?;
+        sharpen(&mut img, sharpen_by);
+        Ok(img)
+    };
     let img = match kind {
-        ShotKind::Enhanced => image(enhanced)?,
+        ShotKind::Enhanced => shown()?,
         ShotKind::Original => image(original.ok_or_else(|| anyhow::anyhow!("the original isn't to hand"))?)?,
         ShotKind::SideBySide => {
             let o = original.ok_or_else(|| anyhow::anyhow!("the original isn't to hand"))?;
-            let (mut a, mut b) = (image(o)?, image(enhanced)?);
+            let (mut a, mut b) = (image(o)?, shown()?);
             if a.pq != b.pq {
                 to_pq(&mut a, o.encoding);
                 to_pq(&mut b, enhanced.encoding);
@@ -268,6 +300,19 @@ mod tests {
         assert!(pq_from_nits([0.0; 3])[0] < 1e-5);
         assert!((pq_from_nits([100.0; 3])[0] - 0.508).abs() < 0.002);
         assert!((pq_from_nits([10000.0; 3])[0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sharpening_lifts_detail_and_leaves_flat_alone() {
+        let flat = || Image { width: 3, height: 3, rgb: vec![[0.5; 3]; 9], pq: false, deep: false };
+        let mut f = flat();
+        sharpen(&mut f, 1.0);
+        assert!(f.rgb.iter().all(|c| (c[0] - 0.5).abs() < 1e-6));
+        let mut d = flat();
+        d.rgb[4] = [0.6; 3];
+        sharpen(&mut d, 1.0);
+        assert!(d.rgb[4][0] > 0.6, "the bright pixel's brighter: {}", d.rgb[4][0]);
+        assert!(d.rgb[1][0] < 0.5, "its neighbours darker: {}", d.rgb[1][0]);
     }
 
     #[test]

@@ -5,7 +5,8 @@ struct View {
     // The video's rectangle on the surface, in pixels: x, y, width, height.
     rect: vec4<f32>,
     // x: the wipe line's position in pixels (or -1 with no wipe); y: its width; z: the
-    // surface's steps (255, 1023) to dither deep pictures to, or 0 not to.
+    // surface's steps (255, 1023) to dither deep pictures to, or 0 not to; w: sharpening,
+    // 0 (none) to 1.
     wipe: vec4<f32>,
     // x: the enhanced picture, cropped, is exactly the rectangle's size (draw it 1:1, from
     // z, w: where the crop starts in it); y: a frame counter, to vary the dither.
@@ -75,6 +76,47 @@ fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
     let c3 = 18.6875;
     let p = pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / m2));
     return pow(max(p - c1, vec3<f32>(0.0)) / (c2 - c3 * p), vec3<f32>(1.0 / m1));
+}
+
+// Contrast-adaptive sharpening: the pixel pushed away from its four neighbours, by less
+// where they already span a lot (strong edges, which would ring) or near black or white.
+// As src/shot.rs does it for screenshots.
+fn cas(c: vec3<f32>, n: vec3<f32>, s: vec3<f32>, e: vec3<f32>, w: vec3<f32>, amount: f32) -> vec3<f32> {
+    let lo = min(c, min(min(n, s), min(e, w)));
+    let hi = max(c, max(max(n, s), max(e, w)));
+    let room = min(lo, vec3<f32>(1.0) - min(hi, vec3<f32>(1.0)));
+    let amp = sqrt(clamp(room / max(hi, vec3<f32>(1.0 / 1024.0)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let k = -amp / mix(8.0, 5.0, amount);
+    return max((c + (n + s + e + w) * k) / (1.0 + 4.0 * k), vec3<f32>(0.0));
+}
+
+fn texel(t: texture_2d<f32>, p: vec2<i32>) -> vec3<f32> {
+    return textureLoad(t, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(t)) - 1), 0).rgb;
+}
+
+// The enhanced picture at `uv` (or texel `p` drawn 1:1), sharpened as asked.
+fn enhanced_at(uv: vec2<f32>, p: vec2<i32>, one: bool) -> vec3<f32> {
+    let amount = view.wipe.w;
+    if (one) {
+        let c = texel(enhanced, p);
+        if (amount <= 0.0) {
+            return c;
+        }
+        return cas(c, texel(enhanced, p - vec2<i32>(0, 1)), texel(enhanced, p + vec2<i32>(0, 1)),
+                   texel(enhanced, p + vec2<i32>(1, 0)), texel(enhanced, p - vec2<i32>(1, 0)), amount);
+    }
+    let c = bicubic(enhanced, uv).rgb;
+    if (amount <= 0.0) {
+        return c;
+    }
+    // Neighbours a screen pixel away (bilinear is enough for them).
+    let d = view.crop.zw / view.rect.zw;
+    return cas(c,
+        textureSampleLevel(enhanced, linear, uv - vec2<f32>(0.0, d.y), 0.0).rgb,
+        textureSampleLevel(enhanced, linear, uv + vec2<f32>(0.0, d.y), 0.0).rgb,
+        textureSampleLevel(enhanced, linear, uv + vec2<f32>(d.x, 0.0), 0.0).rgb,
+        textureSampleLevel(enhanced, linear, uv - vec2<f32>(d.x, 0.0), 0.0).rgb,
+        amount);
 }
 
 // A picture's values as the surface takes them.
@@ -153,8 +195,6 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
             return vec4<f32>(shown(bicubic(source, uv).rgb, view.source_decode.xy), 1.0);
         }
     }
-    if (view.flags.x != 0u) {
-        return vec4<f32>(dither(shown(textureLoad(enhanced, vec2<i32>(local) + vec2<i32>(view.flags.zw), 0).rgb, view.decode.xy), px), 1.0);
-    }
-    return vec4<f32>(dither(shown(bicubic(enhanced, uv).rgb, view.decode.xy), px), 1.0);
+    let p = vec2<i32>(local) + vec2<i32>(view.flags.zw);
+    return vec4<f32>(dither(shown(enhanced_at(uv, p, view.flags.x != 0u), view.decode.xy), px), 1.0);
 }

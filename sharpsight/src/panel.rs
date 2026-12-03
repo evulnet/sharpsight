@@ -1129,6 +1129,10 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
                 .on_hover_text("How much of VSR's enhancement is applied.");
         }
+        ui.add(egui::Slider::new(&mut e.sharpen, 0.0..=1.0).text("Sharpening")).on_hover_text(
+            "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \
+             so it adds little ringing. Nearly free, at any size.",
+        );
         ui.horizontal(|ui| {
             ui.label("Output size");
             let mut fit = matches!(e.output, OutputSize::Fit);

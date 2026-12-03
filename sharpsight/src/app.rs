@@ -1125,7 +1125,8 @@ impl Ui {
             let enhanced = self.display.picture(false).ok_or_else(|| anyhow::anyhow!("nothing on screen"))??;
             let original = original.transpose()?;
             let original = if same { Some(&enhanced) } else { original.as_ref() };
-            crate::shot::take(kind, &enhanced, original, &crate::shot::default_folder(), &path, at)
+            let sharpen = if self.settings.enhance.enabled { self.settings.enhance.sharpen } else { 0.0 };
+            crate::shot::take(kind, &enhanced, original, sharpen, &crate::shot::default_folder(), &path, at)
         })();
         match result {
             Ok(p) => {
@@ -1376,6 +1377,7 @@ impl Ui {
             rect: self.rect,
             crop: self.crop,
             wipe,
+            sharpen: if self.settings.enhance.enabled { self.settings.enhance.sharpen } else { 0.0 },
             egui: &primitives,
             egui_textures: &output.textures_delta,
             pixels_per_point: ppp,
@@ -1569,6 +1571,9 @@ pub struct Screenshot {
     /// VSR off.
     #[arg(long)]
     off: bool,
+    /// Sharpening, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    sharpen: f32,
     /// RTX HDR on (for SDR video on an HDR display).
     #[arg(long)]
     rtx_hdr: bool,
@@ -1639,6 +1644,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     let mut settings = Settings { compare: a.wipe.is_some(), ..Settings::default() };
     settings.enhance.enabled = !a.off;
     settings.enhance.hdr.enabled = a.rtx_hdr;
+    settings.enhance.sharpen = a.sharpen;
     let mut ui = Ui::headless(size, settings)?;
     ui.audio_off = !a.audio;
     ui.force_mute = true;

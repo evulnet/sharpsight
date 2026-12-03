@@ -20,6 +20,8 @@ pub struct Enhance {
     pub restore: Restore,
     pub output: OutputSize,
     pub hdr: Hdr,
+    /// Contrast-adaptive sharpening as it's drawn, 0 (none) to 1.
+    pub sharpen: f32,
 }
 
 impl Default for Enhance {
@@ -30,6 +32,7 @@ impl Default for Enhance {
             restore: Restore::default(),
             output: OutputSize::Fit,
             hdr: Hdr::default(),
+            sharpen: 0.0,
         }
     }
 }

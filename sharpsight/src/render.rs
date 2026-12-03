@@ -95,6 +95,8 @@ pub struct Frame<'a> {
     pub crop: [f32; 4],
     /// The wipe line's x, in pixels, if comparing.
     pub wipe: Option<f32>,
+    /// Sharpening for the enhanced picture, 0 (none) to 1.
+    pub sharpen: f32,
     pub egui: &'a [egui::ClippedPrimitive],
     pub egui_textures: &'a egui::TexturesDelta,
     pub pixels_per_point: f32,
@@ -354,7 +356,7 @@ impl Display {
                 } else {
                     0.0
                 },
-                0.0,
+                frame.sharpen.clamp(0.0, 1.0),
             ],
             flags: {
                 // Drawn 1:1 when the picture, cropped, is exactly the rectangle's size.
