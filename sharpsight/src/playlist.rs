@@ -208,10 +208,12 @@ mod tests {
         .unwrap();
         let got = read(&p).unwrap();
         assert_eq!(got, [dir.join("one.mkv"), dir.join("sub/two.mp4"), PathBuf::from("/tmp/a b.mkv")]);
-        // Saved and read back, the same.
+        // Saved (with full paths, as the system writes them: "/tmp" is C:\tmp on Windows)
+        // and read back, the same.
         let q = dir.join("b.m3u8");
         write(&q, &got).unwrap();
-        assert_eq!(read(&q).unwrap(), got);
+        let full: Vec<_> = got.iter().map(|p| std::path::absolute(p).unwrap()).collect();
+        assert_eq!(read(&q).unwrap(), full);
         // Old .m3u in Windows-1252.
         std::fs::write(dir.join("c.m3u"), b"caf\xe9.mkv\n").unwrap();
         assert_eq!(read(&dir.join("c.m3u")).unwrap(), [dir.join("café.mkv")]);
