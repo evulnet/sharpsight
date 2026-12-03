@@ -45,14 +45,14 @@ pub fn run(a: EngineTest) -> Result<()> {
         .split_once('x')
         .map(|(w, h)| (w.parse().unwrap_or(2560), h.parse().unwrap_or(1440)))
         .unwrap_or((2560, 1440));
-    let (source, _demuxer) = FfmpegSource::open(&a.file, &[])?;
+    let (source, _demuxer) = FfmpegSource::open(&a.file)?;
     let info = source.info();
     println!("video {}x{} {:.3} fps {} aspect {:.3}", info.width, info.height, info.fps, info.codec, info.aspect);
     let mut enhance = Enhance { enabled: !a.off, output: OutputSize::Fit, ..Enhance::default() };
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;
     }
-    let engine = engine::start(Box::new(source), enhance.clone(), (w, h), || {});
+    let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), || {});
     engine.send(Command::Compare(a.compare));
     engine.send(Command::Play(true));
     let mut player = Player::new(info.fps);

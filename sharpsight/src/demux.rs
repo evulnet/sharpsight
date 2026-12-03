@@ -2,10 +2,13 @@
 //! decodes it (video, audio, subtitles), reading ahead until every busy stream has some
 //! queued and the total's big enough. A seek clears the queues and starts a new serial, so
 //! decoders know to flush.
+//!
+//! Streams nobody's playing (the other audio tracks) are queued too, but only the last few
+//! seconds behind the video, so switching to one starts at once from what's queued.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sharpsight_media::{Media, MediaInfo, Packet};
@@ -14,6 +17,19 @@ use sharpsight_media::{Media, MediaInfo, Packet};
 const ENOUGH_BYTES: usize = 24 << 20;
 /// Never more than this (a file whose streams are badly interleaved).
 const MAX_BYTES: usize = 256 << 20;
+/// How far behind the video's reading a passive stream's queue reaches.
+const PASSIVE_KEEP: f64 = 3.0;
+
+/// How a stream's queue is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Being played: reading keeps it fed.
+    Active,
+    /// Being played, but can go without packets for long stretches (subtitles).
+    Sparse,
+    /// Not being played: kept short, for a quick switch to it.
+    Passive,
+}
 
 pub enum Item {
     Packet(Packet),
@@ -23,13 +39,23 @@ pub enum Item {
 
 struct Queue {
     items: VecDeque<Item>,
-    /// Sparse streams (subtitles) can be empty without the reader having to read on.
-    sparse: bool,
+    role: Role,
+    /// Bytes of packets in it.
+    bytes: usize,
+}
+
+impl Queue {
+    fn counted(&self) -> bool {
+        self.role != Role::Passive
+    }
 }
 
 struct State {
     queues: HashMap<usize, Queue>,
+    /// Bytes queued in active and sparse queues.
     bytes: usize,
+    /// The time of the last packet taken from an active queue (file time).
+    taken: f64,
     serial: u64,
     seek: Option<f64>,
     /// Where the last seek was to (file time).
@@ -48,6 +74,7 @@ struct Shared {
 /// The reading thread; stopped when dropped.
 pub struct Demuxer {
     shared: Arc<Shared>,
+    media: Arc<Mutex<Media>>,
     info: MediaInfo,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -60,15 +87,18 @@ pub struct StreamReader {
 }
 
 impl Demuxer {
-    /// Starts reading `media`, queueing packets of `streams` (index, sparse).
-    pub fn start(media: Media, streams: &[(usize, bool)]) -> Self {
+    /// Starts reading `media`, queueing packets of `streams`.
+    pub fn start(media: Media, streams: &[(usize, Role)]) -> Self {
         let info = media.info().clone();
-        let queues =
-            streams.iter().map(|&(s, sparse)| (s, Queue { items: VecDeque::new(), sparse })).collect::<HashMap<_, _>>();
+        let queues = streams
+            .iter()
+            .map(|&(s, role)| (s, Queue { items: VecDeque::new(), role, bytes: 0 }))
+            .collect::<HashMap<_, _>>();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queues,
                 bytes: 0,
+                taken: f64::NEG_INFINITY,
                 serial: 0,
                 seek: None,
                 target: 0.0,
@@ -78,12 +108,33 @@ impl Demuxer {
             }),
             changed: Condvar::new(),
         });
-        let s = shared.clone();
+        let media = Arc::new(Mutex::new(media));
+        let (s, m) = (shared.clone(), media.clone());
         let thread = std::thread::Builder::new()
             .name("demux".into())
-            .spawn(move || read(media, &s))
+            .spawn(move || read(&m, &s))
             .expect("starting the demux thread");
-        Self { shared, info, thread: Some(thread) }
+        Self { shared, media, info, thread: Some(thread) }
+    }
+
+    /// The file, for opening decoders on it (reading waits meanwhile).
+    pub fn media(&self) -> MutexGuard<'_, Media> {
+        self.media.lock().unwrap()
+    }
+
+    /// Changes how `stream`'s queue is kept.
+    pub fn set_role(&self, stream: usize, role: Role) {
+        let mut st = self.shared.state.lock().unwrap();
+        let Some(q) = st.queues.get_mut(&stream) else { return };
+        let (was, size) = (q.counted(), q.bytes);
+        q.role = role;
+        let now = q.counted();
+        match (was, now) {
+            (false, true) => st.bytes += size,
+            (true, false) => st.bytes = st.bytes.saturating_sub(size),
+            _ => {}
+        }
+        self.shared.changed.notify_all();
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -103,8 +154,10 @@ impl Demuxer {
         st.target = secs;
         for q in st.queues.values_mut() {
             q.items.clear();
+            q.bytes = 0;
         }
         st.bytes = 0;
+        st.taken = f64::NEG_INFINITY;
         st.ended = false;
         self.shared.changed.notify_all();
         st.serial
@@ -121,7 +174,7 @@ impl Drop for Demuxer {
     }
 }
 
-fn read(mut media: Media, shared: &Shared) {
+fn read(media: &Mutex<Media>, shared: &Shared) {
     loop {
         let seek = {
             let mut st = shared.state.lock().unwrap();
@@ -132,7 +185,7 @@ fn read(mut media: Media, shared: &Shared) {
                 if st.seek.is_some() {
                     break;
                 }
-                let starving = st.queues.values().any(|q| !q.sparse && q.items.is_empty());
+                let starving = st.queues.values().any(|q| q.role == Role::Active && q.items.is_empty());
                 let room = st.bytes < ENOUGH_BYTES || (starving && st.bytes < MAX_BYTES);
                 if !st.ended && room {
                     break;
@@ -142,12 +195,12 @@ fn read(mut media: Media, shared: &Shared) {
             st.seek.take()
         };
         if let Some(secs) = seek {
-            if let Err(e) = media.seek(secs) {
+            if let Err(e) = media.lock().unwrap().seek(secs) {
                 log::warn!("{e:#}");
             }
             continue;
         }
-        let packet = media.read_packet();
+        let packet = media.lock().unwrap().read_packet();
         let mut st = shared.state.lock().unwrap();
         if st.seek.is_some() {
             // Read from before the seek: drop it.
@@ -155,10 +208,22 @@ fn read(mut media: Media, shared: &Shared) {
         }
         match packet {
             Ok(Some(p)) => {
+                let taken = st.taken;
                 if let Some(q) = st.queues.get_mut(&p.stream) {
                     let size = p.size;
                     q.items.push_back(Item::Packet(p));
-                    st.bytes += size;
+                    q.bytes += size;
+                    if q.counted() {
+                        st.bytes += size;
+                    } else {
+                        // Only the last few seconds behind the video.
+                        while let Some(Item::Packet(f)) = q.items.front()
+                            && f.pts.or(f.dts).is_some_and(|t| t < taken - PASSIVE_KEEP)
+                        {
+                            q.bytes = q.bytes.saturating_sub(f.size);
+                            q.items.pop_front();
+                        }
+                    }
                     shared.changed.notify_all();
                 }
             }
@@ -189,9 +254,19 @@ impl StreamReader {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let serial = st.serial;
-            if let Some(item) = st.queues.get_mut(&self.stream).and_then(|q| q.items.pop_front()) {
+            if let Some(q) = st.queues.get_mut(&self.stream)
+                && let Some(item) = q.items.pop_front()
+            {
+                let counted = q.counted();
+                let active = q.role == Role::Active;
                 if let Item::Packet(p) = &item {
-                    st.bytes = st.bytes.saturating_sub(p.size);
+                    q.bytes = q.bytes.saturating_sub(p.size);
+                    if counted {
+                        st.bytes = st.bytes.saturating_sub(p.size);
+                    }
+                    if active && let Some(t) = p.pts.or(p.dts) {
+                        st.taken = st.taken.max(t);
+                    }
                 }
                 self.shared.changed.notify_all();
                 return Some((serial, item));

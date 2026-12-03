@@ -103,7 +103,7 @@ fn run_inner(args: Bench) -> Result<()> {
     } else {
         args.mode.iter().map(|m| parse_mode(m)).collect::<Result<_>>()?
     };
-    let (mut source, _demuxer) = FfmpegSource::open(&args.video, &[]).context("opening the video")?;
+    let (mut source, _demuxer) = FfmpegSource::open(&args.video).context("opening the video")?;
     let info = source.info();
     let (w, h) = (info.width, info.height);
     println!("{w}x{h} at {:.2} fps, {}", info.fps, info.codec);

@@ -63,6 +63,9 @@ pub struct Player {
     /// The video's frame duration, to judge lateness.
     pub frame_time: f64,
     pub ended: bool,
+    /// Just resumed: frames skipped to catch up with the sound (which played out its
+    /// device's buffer after the picture paused) aren't counted as dropped.
+    pub resumed: bool,
 }
 
 /// What the player wants done after looking at the queue.
@@ -87,6 +90,7 @@ impl Player {
             current: None,
             frame_time: 1.0 / if fps > 0.0 { fps } else { 25.0 },
             ended: false,
+            resumed: false,
         }
     }
 
@@ -111,6 +115,11 @@ impl Player {
         if serial == self.serial {
             self.ended = true;
         }
+    }
+
+    /// Waiting for the first frame after opening, a seek or a refresh.
+    pub fn awaiting(&self) -> bool {
+        self.awaiting
     }
 
     pub fn queued(&self) -> usize {
@@ -154,10 +163,13 @@ impl Player {
         }
         if let Some(f) = pick {
             // Shown more than a frame after it was due: the engine was behind.
-            if now - f.pts > self.frame_time * 1.5 {
+            if now - f.pts > self.frame_time * 1.5 && !self.resumed {
                 t.late += 1;
             }
             self.replace(f, &mut t);
+        }
+        if std::mem::take(&mut self.resumed) {
+            t.dropped = 0;
         }
         t
     }

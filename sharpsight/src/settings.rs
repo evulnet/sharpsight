@@ -1,10 +1,13 @@
 //! What the user has chosen, kept between runs (settings.toml in the config folder):
 //! the enhancement panel's settings, named presets of them, and player preferences.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sharpsight_vfx::{Level, Mode, TrueHdrTuning};
+
+use crate::tracks::{FolderChoice, SubMode};
 
 /// Everything the enhancement panel sets: what's done to each frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,6 +234,45 @@ pub struct Settings {
     pub show_stats: bool,
     /// The before/after wipe.
     pub compare: bool,
+    /// Languages to play the sound in, most wanted first ("ja", "English"...).
+    pub audio_languages: Vec<String>,
+    /// Languages to read subtitles in, most wanted first.
+    pub subtitle_languages: Vec<String>,
+    pub subtitle_mode: SubMode,
+    /// What was last picked by hand in each folder (a series, usually), by folder path.
+    pub folders: HashMap<String, FolderChoice>,
+}
+
+/// Folders remembered at most.
+const FOLDERS_KEPT: usize = 500;
+
+impl Settings {
+    fn folder_key(video: &Path) -> Option<String> {
+        video.parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty())
+    }
+
+    pub fn folder_choice(&self, video: &Path) -> Option<&FolderChoice> {
+        self.folders.get(&Self::folder_key(video)?)
+    }
+
+    /// Remembers a pick for `video`'s folder: `audio` and `subtitles` are languages (or
+    /// "off" for subtitles); None leaves that part as it was.
+    pub fn remember(&mut self, video: &Path, audio: Option<String>, subtitles: Option<String>) {
+        let Some(key) = Self::folder_key(video) else { return };
+        let used = self.folders.values().map(|f| f.used).max().unwrap_or(0) + 1;
+        let entry = self.folders.entry(key).or_default();
+        if audio.is_some() {
+            entry.audio = audio;
+        }
+        if subtitles.is_some() {
+            entry.subtitles = subtitles;
+        }
+        entry.used = used;
+        while self.folders.len() > FOLDERS_KEPT {
+            let Some(oldest) = self.folders.iter().min_by_key(|(_, f)| f.used).map(|(k, _)| k.clone()) else { break };
+            self.folders.remove(&oldest);
+        }
+    }
 }
 
 impl Default for Settings {
@@ -243,6 +285,10 @@ impl Default for Settings {
             show_panel: true,
             show_stats: true,
             compare: false,
+            audio_languages: Vec::new(),
+            subtitle_languages: Vec::new(),
+            subtitle_mode: SubMode::default(),
+            folders: HashMap::new(),
         }
     }
 }

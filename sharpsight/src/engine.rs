@@ -138,7 +138,7 @@ impl Drop for Handle {
 pub fn start(
     source: Box<dyn Source>,
     enhance: Enhance,
-    target: (u32, u32),
+    target: Option<(u32, u32)>,
     wake: impl Fn() + Send + 'static,
 ) -> Handle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
@@ -164,7 +164,9 @@ const SLOTS: usize = 5;
 struct Engine {
     source: Box<dyn Source>,
     enhance: Enhance,
-    target: (u32, u32),
+    /// The size the video's shown at; nothing's made till it's known (so VSR's built once,
+    /// at the right size).
+    target: Option<(u32, u32)>,
     compare: bool,
     playing: bool,
     serial: u64,
@@ -191,7 +193,7 @@ impl Engine {
     fn new(
         source: Box<dyn Source>,
         enhance: Enhance,
-        target: (u32, u32),
+        target: Option<(u32, u32)>,
         commands: Receiver<Command>,
         events: SyncSender<EngineEvent>,
         free: Receiver<Slot>,
@@ -236,7 +238,7 @@ impl Engine {
                 self.enhance = e;
             }
             Command::Target(w, h) => {
-                self.target = (w, h);
+                self.target = Some((w, h));
             }
             Command::Compare(c) => {
                 self.compare = c;
@@ -298,12 +300,13 @@ impl Engine {
             }
             let want_new = (self.playing || self.last.is_none()) && !self.ended;
             let redo = self.refresh && !self.playing && self.last.is_some();
-            if !want_new && !redo || self.slots_out >= SLOTS {
+            if !want_new && !redo || self.slots_out >= SLOTS || self.target.is_none() {
                 if let Flow::Quit = self.drain(Some(Duration::from_millis(20)))? {
                     return Ok(());
                 }
                 continue;
             }
+            let target = self.target.expect("checked");
             let is_refresh = self.refresh;
             let (picture, decode_ms) = if redo && !want_new {
                 (self.last.take().expect("checked"), 0.0)
@@ -334,7 +337,7 @@ impl Engine {
             let slot = self.spare.pop().unwrap_or_default();
             let path = self.source.path();
             let (slot, info) =
-                self.gpu.process(&picture, slot, &self.enhance, self.target, self.compare, decode_ms, path)?;
+                self.gpu.process(&picture, slot, &self.enhance, target, self.compare, decode_ms, path)?;
             self.slots_out += 1;
             let out = Output { pts: picture.pts, serial: self.serial, refresh: is_refresh, slot, info };
             self.last = Some(picture);

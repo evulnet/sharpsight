@@ -8,6 +8,7 @@ use crate::engine::FrameInfo;
 use crate::settings::{Enhance, Family, OutputSize, Preset, RestoreKind, Settings, builtin_presets};
 use crate::source::{DecodePath, VideoInfo};
 use crate::stats::{Summary, Timing};
+use crate::tracks::Tracks;
 
 pub const GREEN: Color32 = Color32::from_rgb(90, 200, 110);
 pub const AMBER: Color32 = Color32::from_rgb(240, 170, 40);
@@ -22,6 +23,9 @@ pub enum Action {
     Fullscreen,
     ResetCounts,
     SetupVsr,
+    /// Play this audio track (an index into the tracks; None: none).
+    Audio(Option<usize>),
+    Subtitles(Option<usize>),
 }
 
 /// What the panel shows that isn't a setting.
@@ -37,6 +41,11 @@ pub struct View<'a> {
     /// Setup's progress, while NVIDIA's SDK downloads.
     pub setup: Option<&'a str>,
     pub fullscreen: bool,
+    pub tracks: Option<&'a Tracks>,
+    pub audio_track: Option<usize>,
+    pub sub_track: Option<usize>,
+    /// There's a sound output (so volume means something).
+    pub has_sound: bool,
 }
 
 /// State the panel keeps between frames.
@@ -83,9 +92,14 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
         if play_button(ui, v.video.is_some(), v.playing).on_hover_text("Play / pause (Space)").clicked() {
             actions.push(Action::TogglePlay);
         }
-        let duration = v.video.and_then(|i| i.duration).unwrap_or(0.0);
+        let known = v.video.and_then(|i| i.duration);
+        let duration = known.unwrap_or(0.0);
         let shown = st.drag.unwrap_or(v.position);
-        ui.label(RichText::new(format!("{} / {}", time(shown), time(duration))).monospace());
+        let text = match known {
+            Some(d) => format!("{} / {}", time(shown), time(d)),
+            None => time(shown),
+        };
+        ui.label(RichText::new(text).monospace());
 
         // Right-hand buttons first, so the seek bar takes what's left.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -105,15 +119,26 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
             if ui.toggle_value(&mut on, label).on_hover_text("Turn enhancement on or off (E)").changed() {
                 s.enhance.enabled = on;
             }
+            ui.separator();
+            if let Some(t) = v.tracks {
+                track_menus(ui, v, t, actions);
+            }
+            volume(ui, v, s);
+            ui.separator();
 
             let width = ui.available_width();
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().slider_width = (width - 16.0).max(40.0);
-                let mut pos = shown;
+                let mut pos = if known.is_some() { shown } else { 0.0 };
                 let r = ui.add_enabled(
                     duration > 0.0,
                     egui::Slider::new(&mut pos, 0.0..=duration.max(0.001)).show_value(false).trailing_fill(true),
                 );
+                if duration > 0.0
+                    && let Some(t) = v.tracks
+                {
+                    chapter_ticks(ui, &r, t, duration);
+                }
                 if r.dragged() || r.changed() {
                     st.drag = Some(pos);
                     let now = std::time::Instant::now();
@@ -131,6 +156,93 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
             });
         });
     });
+}
+
+/// The Audio, Subtitles and Chapters menus (those the file has).
+fn track_menus(ui: &mut Ui, v: &View, t: &Tracks, actions: &mut Vec<Action>) {
+    // Right to left: so chapters, subtitles, audio read left to right.
+    if !t.chapters.is_empty() {
+        ui.menu_button("Chapters", |ui| {
+            let current = t.chapter_at(v.position);
+            for (i, c) in t.chapters.iter().enumerate() {
+                let text = format!("{}  {}", time(c.start), c.title);
+                if ui.selectable_label(current == Some(i), text).clicked() {
+                    actions.push(Action::Seek(c.start));
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Page Up / Page Down for the previous / next");
+    }
+    if !t.subtitles.is_empty() {
+        ui.menu_button("Subtitles", |ui| {
+            if ui.selectable_label(v.sub_track.is_none(), "None").clicked() {
+                actions.push(Action::Subtitles(None));
+                ui.close();
+            }
+            for (i, tr) in t.subtitles.iter().enumerate() {
+                if ui.selectable_label(v.sub_track == Some(i), &tr.label).clicked() {
+                    actions.push(Action::Subtitles(Some(i)));
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("S for the next");
+    }
+    if t.audio.len() > 1 || (t.audio.len() == 1 && v.audio_track.is_none()) {
+        ui.menu_button("Audio", |ui| {
+            for (i, tr) in t.audio.iter().enumerate() {
+                if ui.selectable_label(v.audio_track == Some(i), &tr.label).clicked() {
+                    actions.push(Action::Audio(Some(i)));
+                    ui.close();
+                }
+            }
+            if ui.selectable_label(v.audio_track.is_none(), "None").clicked() {
+                actions.push(Action::Audio(None));
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("A for the next");
+    }
+}
+
+/// Mute and the volume slider (0 to 200%).
+fn volume(ui: &mut Ui, v: &View, s: &mut Settings) {
+    ui.add_enabled_ui(v.has_sound, |ui| {
+        ui.spacing_mut().slider_width = 80.0;
+        let pct = (s.volume * 100.0).round() as u32;
+        ui.add(egui::Slider::new(&mut s.volume, 0.0..=2.0).show_value(false))
+            .on_hover_text(format!("Volume {pct}% (Up / Down; above 100% boosts)"));
+        let label = if s.muted { "Muted" } else { "Sound" };
+        ui.toggle_value(&mut s.muted, label).on_hover_text("Mute (M)");
+    });
+}
+
+/// Marks on the seek bar where chapters start, with their names on hover.
+fn chapter_ticks(ui: &mut Ui, r: &egui::Response, t: &Tracks, duration: f64) {
+    let rect = r.rect;
+    // The slider's rail is inset by its handle's radius.
+    let inset = rect.height() / 2.5;
+    let (left, width) = (rect.left() + inset, (rect.width() - 2.0 * inset).max(1.0));
+    let colour = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    for c in t.chapters.iter().filter(|c| c.start > 0.0 && c.start < duration) {
+        let x = left + width * (c.start / duration) as f32;
+        ui.painter()
+            .line_segment([egui::pos2(x, rect.center().y - 6.0), egui::pos2(x, rect.center().y + 6.0)], (2.0, colour));
+    }
+    if let Some(p) = r.hover_pos() {
+        let at = ((p.x - left) / width).clamp(0.0, 1.0) as f64 * duration;
+        let name = t.chapter_at(at).map(|i| t.chapters[i].title.as_str());
+        let text = match name {
+            Some(n) => format!("{}  {n}", time(at)),
+            None => time(at),
+        };
+        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), r.id.with("seek-tip"), egui::PopupAnchor::Pointer)
+            .show(|ui| ui.label(text));
+    }
 }
 
 fn badge(ui: &mut Ui, colour: Color32, text: &str) {
@@ -162,7 +274,7 @@ fn level_slider(ui: &mut Ui, level: &mut Level) -> egui::Response {
 
 /// The Enhance panel.
 pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if let Some(e) = v.error {
             ui.colored_label(RED, e);
             ui.separator();
@@ -194,30 +306,36 @@ fn decoding(ui: &mut Ui, v: &View) {
     egui::Grid::new("video-info").num_columns(2).striped(true).show(ui, |ui| {
         if !info.codec.is_empty() {
             ui.label("Codec");
-            ui.label(&info.codec);
+            value(ui, &info.codec);
             ui.end_row();
         }
         ui.label("Size");
-        ui.label(format!("{} × {}", info.width, info.height));
+        value(ui, format!("{} × {}", info.width, info.height));
         ui.end_row();
         ui.label("Frame rate");
-        ui.label(format!("{:.3} fps", info.fps));
+        value(ui, format!("{:.3} fps", info.fps));
         ui.end_row();
         if let Some(f) = v.frame {
             ui.label("Format");
-            ui.label(&f.format);
+            value(ui, &f.format);
             ui.end_row();
             ui.label("Shown at");
-            ui.label(format!("{} × {}", f.output_size.0, f.output_size.1));
+            value(ui, format!("{} × {}", f.output_size.0, f.output_size.1));
             ui.end_row();
             ui.label("Enhancement");
-            ui.label(&f.chain);
+            value(ui, &f.chain);
             ui.end_row();
         }
     });
     if let Some(e) = v.frame.and_then(|f| f.vsr_error.as_deref()) {
         ui.colored_label(AMBER, format!("VSR isn't running: {e}"));
     }
+}
+
+/// A value in a two-column grid: wraps, rather than widening the panel (which would resize
+/// the video, and rebuild VSR).
+fn value(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+    ui.add(egui::Label::new(text).wrap());
 }
 
 fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {

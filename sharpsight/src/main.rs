@@ -1,6 +1,7 @@
 //! Sharpsight: a video player that makes video look better as it plays.
 
 mod app;
+mod audio;
 mod bench;
 mod demux;
 mod engine;
@@ -11,6 +12,7 @@ mod render;
 mod settings;
 mod source;
 mod stats;
+mod tracks;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

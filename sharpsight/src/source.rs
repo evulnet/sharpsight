@@ -117,13 +117,14 @@ pub mod ffmpeg {
     };
 
     use super::*;
-    use crate::demux::{Demuxer, Item, StreamReader};
+    use crate::demux::{Demuxer, Item, Role, StreamReader};
 
     pub struct FfmpegSource {
         demuxer: Arc<Demuxer>,
         reader: StreamReader,
         decoder: VideoDecoder,
         info: VideoInfo,
+        stream: usize,
         /// The file's first timestamp: positions are from it.
         start: f64,
         serial: u64,
@@ -145,11 +146,37 @@ pub mod ffmpeg {
         }
     }
 
+    /// The end of `stream`'s last packets, found by seeking near the end of the file; then
+    /// back to the start.
+    fn last_time(media: &mut Media, stream: usize) -> Option<f64> {
+        media.seek(f64::from(u32::MAX)).ok()?;
+        let mut end: Option<f64> = None;
+        for _ in 0..5000 {
+            match media.read_packet() {
+                Ok(Some(p)) if p.stream == stream => {
+                    if let Some(t) = p.pts.or(p.dts) {
+                        let e = t + p.duration.unwrap_or(0.0);
+                        end = Some(end.map_or(e, |x| x.max(e)));
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        let back = media.info().start_time.unwrap_or(0.0);
+        if let Err(e) = media.seek(back) {
+            log::warn!("rewinding after finding the length: {e:#}");
+        }
+        log::debug!("the file doesn't give its length; its video ends at {end:?}");
+        end
+    }
+
     impl FfmpegSource {
         /// Opens `path`'s best video stream, decoding on the GPU if there's one to use.
-        /// Returns the demuxer too, for the audio and subtitles.
-        pub fn open(path: &Path, extra_streams: &[(usize, bool)]) -> Result<(Self, Arc<Demuxer>)> {
-            let media = Media::open(path)?;
+        /// Returns the demuxer too, for the audio and subtitles: their streams are all
+        /// queued, passively till something plays them.
+        pub fn open(path: &Path) -> Result<(Self, Arc<Demuxer>)> {
+            let mut media = Media::open(path)?;
             let Some(stream) = media.best_stream(StreamKind::Video, None) else { bail!("there's no video in it") };
             let si = media.info().streams[stream].clone();
             let vi = si.video.clone().context("the video stream has no picture size")?;
@@ -170,7 +197,13 @@ pub mod ffmpeg {
                 None => si.codec_long_name.clone(),
             };
             let start = media.info().start_time.unwrap_or(0.0);
-            let duration = media.info().duration.or(si.duration);
+            // 2^32 ms and beyond is a wrapped timestamp, not a length.
+            let sane = |d: &f64| d.is_finite() && *d > 0.0 && *d < 4_294_967.0;
+            let duration = media.info().duration.or(si.duration).filter(sane).or_else(|| {
+                // The container doesn't say: from the last video packets.
+                let end = last_time(&mut media, stream);
+                end.map(|e| e - start).filter(sane)
+            });
             let info = VideoInfo {
                 width: vi.width,
                 height: vi.height,
@@ -179,8 +212,15 @@ pub mod ffmpeg {
                 duration,
                 codec,
             };
-            let mut streams = vec![(stream, false)];
-            streams.extend_from_slice(extra_streams);
+            let mut streams = vec![(stream, Role::Active)];
+            streams.extend(
+                media
+                    .info()
+                    .streams
+                    .iter()
+                    .filter(|s| matches!(s.kind, StreamKind::Audio | StreamKind::Subtitle))
+                    .map(|s| (s.index, Role::Passive)),
+            );
             let demuxer = Arc::new(Demuxer::start(media, &streams));
             let reader = demuxer.reader(stream);
             let s = Self {
@@ -188,6 +228,7 @@ pub mod ffmpeg {
                 reader,
                 decoder,
                 info,
+                stream,
                 start,
                 serial: 0,
                 drop_before: None,
@@ -195,6 +236,16 @@ pub mod ffmpeg {
                 last_pts: None,
             };
             Ok((s, demuxer))
+        }
+
+        /// The video stream's index.
+        pub fn stream(&self) -> usize {
+            self.stream
+        }
+
+        /// The file's first timestamp (file time), which positions count from.
+        pub fn start_time(&self) -> f64 {
+            self.start
         }
 
         fn picture(&mut self, f: VideoFrame) -> Result<Picture> {

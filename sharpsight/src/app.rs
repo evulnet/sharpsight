@@ -11,6 +11,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::audio::Audio;
 use crate::engine::{self, Command, EngineEvent, FrameInfo};
 use crate::panel::{self, Action, PanelState};
 use crate::player::Player;
@@ -18,6 +19,7 @@ use crate::render::{Display, Frame, Rect};
 use crate::settings::{Enhance, Settings};
 use crate::source::{Source, VideoInfo, ffmpeg::FfmpegSource};
 use crate::stats::Stats;
+use crate::tracks::Tracks;
 
 #[derive(Debug, Clone)]
 pub enum Wake {
@@ -46,10 +48,17 @@ struct App {
 
 /// An open video.
 struct Media {
+    /// Stopped first (it reads the demuxer the engine's source owns too).
+    audio: Option<Audio>,
     engine: engine::Handle,
     player: Player,
     info: VideoInfo,
     frame: Option<FrameInfo>,
+    path: PathBuf,
+    tracks: Tracks,
+    /// Indexes into `tracks.audio` and `tracks.subtitles`.
+    audio_track: Option<usize>,
+    sub_track: Option<usize>,
 }
 
 /// Where the UI runs: a window, or (for checks without a screen) an offscreen picture.
@@ -138,6 +147,10 @@ pub struct Ui {
     /// The wipe line, as a fraction across the video.
     wipe: f32,
     last_save: Instant,
+    /// No sound at all (checks without a screen).
+    audio_off: bool,
+    /// Sound muted whatever the settings say (SHARPSIGHT_MUTE=1).
+    force_mute: bool,
     /// A new video size waiting to settle before it's sent.
     pending_target: Option<((u32, u32), Instant)>,
 }
@@ -269,6 +282,8 @@ impl Ui {
             wipe: 0.5,
             last_save: Instant::now(),
             pending_target: None,
+            audio_off: false,
+            force_mute: std::env::var_os("SHARPSIGHT_MUTE").is_some_and(|v| v == "1"),
         }
     }
 
@@ -277,8 +292,42 @@ impl Ui {
         self.media = None;
         self.display.clear_video();
         self.error = None;
-        let source: Box<dyn Source> = match FfmpegSource::open(path, &[]) {
-            Ok((s, _demuxer)) => Box::new(s),
+        let (source, audio, tracks, audio_track, sub_track): (Box<dyn Source>, _, _, _, _) = match FfmpegSource::open(
+            path,
+        ) {
+            Ok((s, demuxer)) => {
+                let tracks = Tracks::new(demuxer.info(), path, s.start_time());
+                let folder = self.settings.folder_choice(path);
+                let audio_track = tracks.choose_audio(&self.settings.audio_languages, folder);
+                let audio_lang = audio_track.and_then(|i| tracks.audio[i].language.as_ref());
+                let sub_track = tracks.choose_subtitles(
+                    &self.settings.subtitle_languages,
+                    self.settings.subtitle_mode,
+                    audio_lang,
+                    folder,
+                );
+                log::debug!(
+                    "tracks: {} audio, {} subtitles, {} chapters; playing audio {audio_track:?}, subtitles {sub_track:?}",
+                    tracks.audio.len(),
+                    tracks.subtitles.len(),
+                    tracks.chapters.len()
+                );
+                let stream = audio_track.and_then(|i| tracks.audio[i].stream());
+                let audio = if self.audio_off {
+                    None
+                } else {
+                    let opts = sharpsight_audio::Options {
+                        volume: self.settings.volume,
+                        muted: self.settings.muted || self.force_mute,
+                        ..Default::default()
+                    };
+                    Audio::start(demuxer, stream, s.start_time(), opts).unwrap_or_else(|e| {
+                        log::warn!("no sound: {e:#}");
+                        None
+                    })
+                };
+                (Box::new(s), audio, tracks, audio_track, sub_track)
+            }
             Err(e) => {
                 self.error = Some(format!("Couldn't open {}: {e:#}", path.display()));
                 self.host.request_redraw();
@@ -287,8 +336,8 @@ impl Ui {
         };
         let info = source.info();
         let wake = self.host.wake();
-        let target = self.target_size(&info);
-        let engine = engine::start(source, self.settings.enhance.clone(), target, move || wake(Wake::Engine));
+        // The size it's shown at is sent once it's laid out, on the next redraw.
+        let engine = engine::start(source, self.settings.enhance.clone(), None, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
         // Serial 0, waiting for the engine's first frame.
         let mut player = Player::new(info.fps);
@@ -296,18 +345,84 @@ impl Ui {
         player.clock.run(true);
         engine.send(Command::Play(true));
         self.sent_enhance = Some(self.settings.enhance.clone());
-        self.sent_target = target;
+        self.sent_target = (0, 0);
+        self.pending_target = None;
         self.sent_compare = self.settings.compare;
         self.stats = Stats::default();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.host.set_title(&format!("{name} - Sharpsight"));
-        self.media = Some(Media { engine, player, info, frame: None });
+        self.media = Some(Media {
+            audio,
+            engine,
+            player,
+            info,
+            frame: None,
+            path: path.to_path_buf(),
+            tracks,
+            audio_track,
+            sub_track,
+        });
         self.host.request_redraw();
     }
 
-    /// The size frames should be made at for the current rectangle.
-    fn target_size(&self, info: &VideoInfo) -> (u32, u32) {
-        if self.rect.w > 0.0 { (self.rect.w as u32, self.rect.h as u32) } else { (info.width, info.height) }
+    /// Plays audio track `track` (an index into the tracks; None: silence), remembering
+    /// its language for the folder when `by_hand`.
+    fn select_audio(&mut self, track: Option<usize>, by_hand: bool) {
+        let Some(m) = &mut self.media else { return };
+        let track = track.filter(|&i| i < m.tracks.audio.len());
+        m.audio_track = track;
+        let at = m.player.position();
+        let t = track.map(|i| &m.tracks.audio[i]);
+        if let Some(a) = &mut m.audio {
+            a.select(t.and_then(|t| t.stream()), at);
+        }
+        if by_hand && let Some(l) = t.and_then(|t| t.language.as_ref()) {
+            self.settings.remember(&m.path, Some(l.code.to_string()), None);
+        }
+    }
+
+    /// Shows subtitle track `track` (None: none), remembering the choice for the folder.
+    fn select_subtitles(&mut self, track: Option<usize>, by_hand: bool) {
+        let Some(m) = &mut self.media else { return };
+        let track = track.filter(|&i| i < m.tracks.subtitles.len());
+        m.sub_track = track;
+        if by_hand {
+            let lang = match track {
+                None => Some("off".to_string()),
+                Some(i) => m.tracks.subtitles[i].language.as_ref().map(|l| l.code.to_string()),
+            };
+            if lang.is_some() {
+                self.settings.remember(&m.path, None, lang);
+            }
+        }
+    }
+
+    /// The next track along (wrapping, through "none" for subtitles).
+    fn cycle(current: Option<usize>, count: usize, with_none: bool) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        match current {
+            Some(i) if i + 1 < count => Some(i + 1),
+            Some(_) if with_none => None,
+            _ => Some(0),
+        }
+    }
+
+    /// Goes to the next chapter, or back to this one's start (or the previous, if it's
+    /// only just started).
+    fn chapter(&mut self, forward: bool) {
+        let Some(m) = &self.media else { return };
+        let pos = m.player.position();
+        let ch = &m.tracks.chapters;
+        let target = if forward {
+            ch.iter().find(|c| c.start > pos + 0.5).map(|c| c.start)
+        } else {
+            ch.iter().rev().find(|c| c.start < pos - 2.0).map(|c| c.start).or(Some(0.0))
+        };
+        if let Some(t) = target {
+            self.seek(t);
+        }
     }
 
     fn toggle_play(&mut self) {
@@ -317,8 +432,12 @@ impl Ui {
             m.engine.send(Command::Seek { secs: 0.0, serial });
         }
         m.player.playing = !m.player.playing;
+        m.player.resumed = m.player.playing;
         m.player.clock.run(m.player.playing);
         m.engine.send(Command::Play(m.player.playing));
+        if let Some(a) = &m.audio {
+            a.output().set_playing(m.player.playing && !m.player.awaiting());
+        }
     }
 
     fn seek(&mut self, secs: f64) {
@@ -330,6 +449,9 @@ impl Ui {
         }
         m.player.clock.set(secs);
         m.engine.send(Command::Seek { secs, serial });
+        if let Some(a) = &m.audio {
+            a.seeked();
+        }
         self.host.request_redraw();
     }
 
@@ -410,8 +532,25 @@ impl Ui {
                 "e" => self.settings.enhance.enabled = !self.settings.enhance.enabled,
                 "c" => self.settings.compare = !self.settings.compare,
                 "o" if ctrl => self.open_dialog(),
+                "a" => {
+                    let next = self.media.as_ref().map(|m| Self::cycle(m.audio_track, m.tracks.audio.len(), false));
+                    if let Some(n) = next {
+                        self.select_audio(n, true);
+                    }
+                }
+                "s" => {
+                    let next = self.media.as_ref().map(|m| Self::cycle(m.sub_track, m.tracks.subtitles.len(), true));
+                    if let Some(n) = next {
+                        self.select_subtitles(n, true);
+                    }
+                }
+                "m" => self.settings.muted = !self.settings.muted,
                 _ => {}
             },
+            Key::Named(NamedKey::ArrowUp) => self.settings.volume = (self.settings.volume + 0.05).min(2.0),
+            Key::Named(NamedKey::ArrowDown) => self.settings.volume = (self.settings.volume - 0.05).max(0.0),
+            Key::Named(NamedKey::PageDown) => self.chapter(true),
+            Key::Named(NamedKey::PageUp) => self.chapter(false),
             _ => {}
         }
         self.host.request_redraw();
@@ -437,7 +576,29 @@ impl Ui {
                 EngineEvent::Error(e) => self.error = Some(e),
             }
         }
+        // The sound's the clock, while there's some to go by.
+        if m.player.playing
+            && !m.player.awaiting()
+            && let Some(p) = m.audio.as_ref().and_then(|a| a.position())
+        {
+            m.player.clock.set(p);
+        }
         let tick = m.player.tick();
+        if let Some(a) = &m.audio {
+            a.output().set_volume(self.settings.volume);
+            a.output().set_muted(self.settings.muted || self.force_mute);
+            // Held till the picture's there (after opening or a seek).
+            a.output().set_playing(m.player.playing && !m.player.awaiting());
+        }
+        if tick.dropped + tick.late > 0 {
+            log::debug!(
+                "dropped {} late {} at {:.3} (clock from {})",
+                tick.dropped,
+                tick.late,
+                m.player.position(),
+                if m.audio.as_ref().is_some_and(|a| a.position().is_some()) { "sound" } else { "wall" }
+            );
+        }
         self.stats.dropped += tick.dropped;
         self.stats.late += tick.late;
         for o in tick.done {
@@ -487,6 +648,10 @@ impl Ui {
                 error: self.error.as_deref(),
                 setup: setup.as_deref(),
                 fullscreen,
+                tracks: self.media.as_ref().map(|m| &m.tracks),
+                audio_track: self.media.as_ref().and_then(|m| m.audio_track),
+                sub_track: self.media.as_ref().and_then(|m| m.sub_track),
+                has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
             };
             let settings = &mut self.settings;
             let state = &mut self.panel;
@@ -573,6 +738,8 @@ impl Ui {
         for a in actions {
             match a {
                 Action::TogglePlay => self.toggle_play(),
+                Action::Audio(t) => self.select_audio(t, true),
+                Action::Subtitles(t) => self.select_subtitles(t, true),
                 Action::Seek(s) => self.seek(s),
                 Action::Open => self.open_dialog(),
                 Action::Fullscreen => self.toggle_fullscreen(),
@@ -693,6 +860,41 @@ pub struct Screenshot {
     /// VSR off.
     #[arg(long)]
     off: bool,
+    /// Play the sound too (muted), so the picture follows its clock.
+    #[arg(long)]
+    audio: bool,
+    /// Things to do on the way, as SECS:ACTION, where ACTION is seek=S, pause, play,
+    /// audio=TRACK (the menu's, from 0; or audio=none), click=X,Y or hover=X,Y.
+    /// Repeatable.
+    #[arg(long = "do")]
+    script: Vec<String>,
+}
+
+enum Step {
+    Click(f32, f32),
+    Hover(f32, f32),
+    Seek(f64),
+    Pause,
+    Play,
+    Audio(Option<usize>),
+}
+
+fn parse_step(s: &str) -> Result<(f64, Step)> {
+    let (t, a) = anyhow::Context::context(s.split_once(':'), "expected SECS:ACTION")?;
+    let (name, arg) = a.split_once('=').unwrap_or((a, ""));
+    let step = match name {
+        "seek" => Step::Seek(arg.parse()?),
+        "click" | "hover" => {
+            let (x, y) = anyhow::Context::context(arg.split_once(','), "expected X,Y")?;
+            let (x, y) = (x.parse()?, y.parse()?);
+            if name == "click" { Step::Click(x, y) } else { Step::Hover(x, y) }
+        }
+        "pause" => Step::Pause,
+        "play" => Step::Play,
+        "audio" => Step::Audio(if arg == "none" { None } else { Some(arg.parse()?) }),
+        _ => anyhow::bail!("unknown action {name}"),
+    };
+    Ok((t.parse()?, step))
 }
 
 pub fn screenshot(a: Screenshot) -> Result<()> {
@@ -701,13 +903,49 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     let mut settings = Settings { compare: a.wipe.is_some(), ..Settings::default() };
     settings.enhance.enabled = !a.off;
     let mut ui = Ui::headless(size, settings)?;
+    ui.audio_off = !a.audio;
+    ui.force_mute = true;
     if let Some(f) = a.wipe {
         ui.wipe = f;
     }
     ui.open(&a.file);
+    let mut steps = a.script.iter().map(|s| parse_step(s)).collect::<Result<Vec<_>>>()?;
+    steps.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut steps = std::collections::VecDeque::from(steps);
     let started = Instant::now();
     let mut paused = false;
     while started.elapsed().as_secs_f64() < a.after {
+        while steps.front().is_some_and(|(t, _)| started.elapsed().as_secs_f64() >= *t) {
+            let (t, step) = steps.pop_front().expect("checked");
+            let was = ui.media.as_ref().map(|m| m.player.position());
+            match step {
+                Step::Click(x, y) | Step::Hover(x, y) => {
+                    if let Host::Headless { events, .. } = &mut ui.host {
+                        let pos = egui::pos2(x, y);
+                        events.push(egui::Event::PointerMoved(pos));
+                        if matches!(step, Step::Click(..)) {
+                            for pressed in [true, false] {
+                                events.push(egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                            }
+                        }
+                    }
+                }
+                Step::Seek(secs) => ui.seek(secs),
+                Step::Pause | Step::Play => {
+                    let playing = ui.media.as_ref().is_some_and(|m| m.player.playing);
+                    if playing == matches!(step, Step::Pause) {
+                        ui.toggle_play();
+                    }
+                }
+                Step::Audio(track) => ui.select_audio(track, true),
+            }
+            println!("{t:.1}s: done, position was {was:?}");
+        }
         ui.redraw()?;
         if a.paused && !paused && started.elapsed().as_secs_f64() > a.after * 0.5 {
             ui.toggle_play();
@@ -721,6 +959,16 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     }
     if let Some(e) = &ui.error {
         eprintln!("error: {e}");
+    }
+    if let Some(m) = &ui.media {
+        let pos = m.audio.as_ref().and_then(|a| a.position());
+        let st = m.audio.as_ref().map(|a| a.output().stats());
+        println!(
+            "position {:.3}, audio {pos:?} {st:?}, dropped {} late {}",
+            m.player.position(),
+            ui.stats.dropped,
+            ui.stats.late
+        );
     }
     let (w, h, px) = ui.display.capture()?;
     crate::enginetest::save_png(&a.png, w, h, &px)?;
