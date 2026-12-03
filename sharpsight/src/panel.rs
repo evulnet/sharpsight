@@ -8,7 +8,7 @@ use crate::engine::FrameInfo;
 use crate::settings::{Enhance, Family, OutputSize, Preset, RestoreKind, Settings, builtin_presets};
 use crate::source::{DecodePath, VideoInfo};
 use crate::stats::{Summary, Timing};
-use crate::tracks::Tracks;
+use crate::tracks::{SubMode, Tracks};
 
 pub const GREEN: Color32 = Color32::from_rgb(90, 200, 110);
 pub const AMBER: Color32 = Color32::from_rgb(240, 170, 40);
@@ -55,6 +55,9 @@ pub struct PanelState {
     drag: Option<f64>,
     last_drag_seek: Option<std::time::Instant>,
     preset_name: String,
+    /// The language fields as typed, until they're left.
+    audio_langs: Option<String>,
+    sub_langs: Option<String>,
 }
 
 pub fn time(secs: f64) -> String {
@@ -284,7 +287,55 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         performance(ui, v, actions);
         ui.separator();
         settings(ui, v, s, st, actions);
+        ui.separator();
+        languages(ui, s, st);
     });
+}
+
+/// Which tracks play by themselves: languages wanted, most first, and when subtitles come on.
+fn languages(ui: &mut Ui, s: &mut Settings, st: &mut PanelState) {
+    ui.heading("Languages");
+    ui.label(RichText::new("Most wanted first, separated by commas: \"Japanese, English\" or \"ja, en\".").weak());
+    lang_field(ui, "Sound", &mut s.audio_languages, &mut st.audio_langs);
+    lang_field(ui, "Subtitles", &mut s.subtitle_languages, &mut st.sub_langs);
+    ui.label("Subtitles come on");
+    for (mode, text, tip) in [
+        (
+            SubMode::Auto,
+            "When the sound isn't in a subtitle language",
+            "A Japanese film gets English subtitles; an English one only its forced ones.",
+        ),
+        (SubMode::Always, "Always", "Full subtitles in a subtitle language whenever there are some."),
+        (SubMode::ForcedOnly, "Only forced ones", "Just the forced subtitles, for foreign dialogue."),
+        (SubMode::Off, "Never by themselves", "Only forced subtitles the file says to show."),
+    ] {
+        ui.radio_value(&mut s.subtitle_mode, mode, text).on_hover_text(tip);
+    }
+    ui.label(RichText::new("Picking a track by hand is remembered for the rest of that folder.").weak());
+}
+
+fn lang_field(ui: &mut Ui, name: &str, langs: &mut Vec<String>, editing: &mut Option<String>) {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        let text = editing.get_or_insert_with(|| langs.join(", "));
+        let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+        if r.changed() {
+            *langs = text.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        }
+        if !r.has_focus() {
+            *editing = None;
+        }
+    });
+    // What each was understood as, so a typo shows.
+    let read: Vec<String> = langs
+        .iter()
+        .map(|l| match sharpsight_subs::language::normalize(l) {
+            Some(c) => c.display_name(),
+            None => format!("\"{l}\" (not a language I know)"),
+        })
+        .collect();
+    let text = if read.is_empty() { "Any (the file's default)".to_string() } else { read.join(" → ") };
+    ui.label(RichText::new(text).weak());
 }
 
 fn decoding(ui: &mut Ui, v: &View) {
