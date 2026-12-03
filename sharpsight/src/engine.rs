@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvPicture};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
-use sharpsight_vfx::{Image, Mode, Pixels, Sdk, SuperRes};
+use sharpsight_vfx::{Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
 
 use crate::settings::{Enhance, OutputSize};
 use crate::source::{DecodePath, Next, Picture, Planes, Source};
@@ -176,6 +176,8 @@ pub struct Stages {
     pub convert: f32,
     pub restore: Option<f32>,
     pub upscale: Option<f32>,
+    /// RTX HDR.
+    pub hdr: Option<f32>,
     pub readback: f32,
 }
 
@@ -185,6 +187,7 @@ impl Stages {
             + self.convert
             + self.restore.unwrap_or(0.0)
             + self.upscale.unwrap_or(0.0)
+            + self.hdr.unwrap_or(0.0)
             + self.readback
     }
 }
@@ -208,6 +211,8 @@ pub struct FrameInfo {
     pub hdr_out: bool,
     /// The video's HDR (PQ or HLG).
     pub hdr_source: bool,
+    /// Why RTX HDR couldn't start.
+    pub hdr_error: Option<String>,
     /// What the enhancement chain did, or why it didn't ("VSR Standard High", "VSR needs
     /// NVIDIA's SDK: run setup").
     pub chain: String,
@@ -530,6 +535,13 @@ impl Plane {
     }
 }
 
+/// RTX HDR on one picture (`key`: the input's memory and size), into a 10-bit PQ plane.
+struct TrueHdrPass {
+    key: (u64, u32, u32),
+    effect: TrueHdr,
+    out: Plane,
+}
+
 /// The enhancement chain as built for one set of sizes and modes.
 struct Chain {
     key: ChainKey,
@@ -670,6 +682,9 @@ struct GpuState {
     conv: Converter,
     chain: Option<Chain>,
     chain_error: Option<String>,
+    /// RTX HDR, after the chain, while it's wanted.
+    true_hdr: Option<TrueHdrPass>,
+    true_hdr_error: Option<String>,
     /// Where HDR brightness is measured: on the GPU, and copied back.
     measured: DeviceBuffer,
     measured_host: PinnedBuffer,
@@ -694,6 +709,8 @@ impl GpuState {
             conv,
             chain: None,
             chain_error: None,
+            true_hdr: None,
+            true_hdr_error: None,
             measured: DeviceBuffer::new(cuda, 8)?,
             measured_host: PinnedBuffer::new(cuda, 8)?,
         })
@@ -775,8 +792,14 @@ impl Gpu {
         }
         let (colour_target, encoding) = self.screen.target(&colours, vsr);
         let stage = ColourStage::plan(&colours, &colour_target);
+        // RTX HDR: SDR video, made HDR for an HDR display. It takes 8-bit only.
+        let sdr_to_hdr = enhance.enabled
+            && enhance.hdr.enabled
+            && g.sdk.is_ok()
+            && !colours.transfer.is_hdr()
+            && self.screen.hdr.is_some();
         let deep = l.bits > 8 || stage.is_some();
-        let pixel = match (deep, vsr) {
+        let pixel = match (deep && !sdr_to_hdr, vsr) {
             (false, _) => Pixel::Rgba8,
             (true, true) => Pixel::Rgb10a2,
             (true, false) => Pixel::RgbaF16,
@@ -865,15 +888,56 @@ impl Gpu {
         }
         ev[4].record(&stream)?;
 
-        // What's shown: the chain's last output, or the converted picture.
-        let last: &Plane = match &g.chain {
+        // What's shown: the chain's last output, or the converted picture, then RTX HDR's.
+        let mut last: &Plane = match &g.chain {
             Some(Chain { upscale: Some((_, p)), .. }) if ran_upscale => p,
             Some(Chain { restore: Some((_, p)), .. }) if ran_restore => p,
             _ => rgba,
         };
+        let mut hdr_cpu = None;
+        let mut shown_encoding = encoding;
+        if sdr_to_hdr && let Ok(sdk) = &g.sdk {
+            let key = (last.buf.ptr(), last.width, last.height);
+            if g.true_hdr.as_ref().is_none_or(|t| t.key != key) {
+                g.true_hdr = None;
+                rebuilt = true;
+                let built = (|| -> Result<TrueHdrPass> {
+                    let out = Plane::with_pixel(g.cuda, last.width, last.height, Pixel::Rgb10a2)?;
+                    let effect =
+                        TrueHdr::new(sdk, last.view(sdk)?, out.view(sdk)?, enhance.hdr.tuning(), stream.clone())?;
+                    Ok(TrueHdrPass { key, effect, out })
+                })();
+                match built {
+                    Ok(t) => {
+                        g.true_hdr = Some(t);
+                        g.true_hdr_error = None;
+                    }
+                    Err(e) => {
+                        log::warn!("RTX HDR: {e:#}");
+                        g.true_hdr_error = Some(format!("{e:#}"));
+                    }
+                }
+            }
+            if let Some(t) = &mut g.true_hdr {
+                t.effect.set_tuning(enhance.hdr.tuning())?;
+                stream.sync()?;
+                let started = Instant::now();
+                t.effect.run()?;
+                stream.sync()?;
+                hdr_cpu = Some(started.elapsed().as_secs_f32() * 1000.0);
+                last = &t.out;
+                shown_encoding = Encoding::Pq;
+            }
+        } else {
+            g.true_hdr = None;
+            if !sdr_to_hdr {
+                g.true_hdr_error = None;
+            }
+        }
+        ev[6].record(&stream)?;
         let shown_is_source = std::ptr::eq(last, rgba);
         let mut enhanced = read_back(g.cuda, &stream, last, slot.enhanced.take())?;
-        enhanced.encoding = encoding;
+        enhanced.encoding = shown_encoding;
         slot.enhanced = Some(enhanced);
         slot.source = if compare && !shown_is_source {
             let mut s = read_back(g.cuda, &stream, rgba, slot.source.take())?;
@@ -892,7 +956,8 @@ impl Gpu {
             convert: ms(1, 2),
             restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
             upscale: ran_upscale.then(|| ms(3, 4).max(upscale_cpu)),
-            readback: ms(4, 5),
+            hdr: hdr_cpu.map(|c| ms(4, 6).max(c)),
+            readback: ms(6, 5),
         };
         let format = format!(
             "{} {} {}",
@@ -900,7 +965,16 @@ impl Gpu {
             l.matrix.name(),
             if l.full_range { "full range" } else { "limited range" }
         );
+        let ran_hdr = hdr_cpu.is_some();
+        if ran_hdr {
+            chain_desc = if g.chain.is_some() && (ran_restore || ran_upscale) {
+                format!("{chain_desc}, then RTX HDR")
+            } else {
+                "RTX HDR".to_string()
+            };
+        }
         let precision = match last.pixel {
+            Pixel::Rgb10a2 if ran_hdr => "8-bit, then 10-bit from RTX HDR".to_string(),
             Pixel::RgbaF16 => "16-bit float".to_string(),
             Pixel::Rgb10a2 if l.bits > 10 || stage.is_some() => "10-bit, dithered".to_string(),
             Pixel::Rgb10a2 => "10-bit".to_string(),
@@ -912,10 +986,20 @@ impl Gpu {
             output_size: (last.width, last.height),
             path,
             format,
-            colour: describe_colour(&colours, &colour_target, stage.as_ref()),
+            colour: if ran_hdr {
+                format!(
+                    "{} {}, made HDR by RTX HDR (up to {} nits)",
+                    colours.primaries.name(),
+                    colours.transfer.name(),
+                    enhance.hdr.peak_nits
+                )
+            } else {
+                describe_colour(&colours, &colour_target, stage.as_ref())
+            },
             precision,
             measured_peak,
-            hdr_out: matches!(encoding, Encoding::ScRgb | Encoding::Pq),
+            hdr_out: matches!(shown_encoding, Encoding::ScRgb | Encoding::Pq),
+            hdr_error: g.true_hdr_error.clone(),
             hdr_source: colours.transfer.is_hdr(),
             chain: chain_desc,
             vsr_error: g.chain_error.clone(),

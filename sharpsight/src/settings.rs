@@ -178,9 +178,11 @@ impl Hdr {
 }
 
 impl Enhance {
-    /// The same settings, whether or not enhancement is on.
+    /// The same VSR settings, whether or not enhancement is on (presets don't hold RTX HDR's,
+    /// which are kept as they are when one's chosen).
     pub fn same_as(&self, other: &Enhance) -> bool {
-        Enhance { enabled: true, ..self.clone() } == Enhance { enabled: true, ..other.clone() }
+        let vsr = |e: &Enhance| Enhance { enabled: true, hdr: Hdr::default(), ..e.clone() };
+        vsr(self) == vsr(other)
     }
 }
 

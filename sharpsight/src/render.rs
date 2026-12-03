@@ -63,6 +63,8 @@ struct ViewUniform {
     wipe: [f32; 4],
     flags: [u32; 4],
     decode: [f32; 4],
+    /// The original's, when comparing (x and y as in `decode`).
+    source_decode: [f32; 4],
 }
 
 struct Video {
@@ -81,6 +83,7 @@ struct Video {
     frame: u32,
     /// What the pictures' values mean.
     encoding: Encoding,
+    source_encoding: Encoding,
 }
 
 /// What to draw this frame.
@@ -271,6 +274,7 @@ impl Display {
         }
         let v = &mut self.video;
         v.encoding = enhanced.encoding;
+        v.source_encoding = source.map_or(enhanced.encoding, |s| s.encoding);
         let changed_a = upload(&self.device, &self.queue, &mut v.enhanced, enhanced);
         let changed_b = match source {
             Some(s) => upload(&self.device, &self.queue, &mut v.source, s),
@@ -360,18 +364,8 @@ impl Display {
                 0,
                 0,
             ],
-            decode: match self.hdr {
-                None => [0.0, 1.0, 0.0, 1.0],
-                Some(white) => {
-                    let sdr = white / 80.0;
-                    match v.encoding {
-                        Encoding::Gamma => [1.0, sdr, 1.0, sdr],
-                        Encoding::Srgb => [2.0, sdr, 1.0, sdr],
-                        Encoding::ScRgb => [0.0, 1.0, 1.0, sdr],
-                        Encoding::Pq => [3.0, 10000.0 / 80.0, 1.0, sdr],
-                    }
-                }
-            },
+            decode: decode(self.hdr, v.encoding),
+            source_decode: decode(self.hdr, v.source_encoding),
         };
         self.queue.write_buffer(&v.uniform, 0, bytemuck::bytes_of(&uniform));
         if v.bind.is_none() && v.enhanced.is_some() {
@@ -646,6 +640,22 @@ fn half_to_f32(h: u16) -> f32 {
 }
 
 /// Copies `pic` into `slot`'s texture (made anew if the size changed); true if it was.
+/// The shader's `decode` for pictures encoded as `e`, drawing in HDR at `hdr` SDR white.
+fn decode(hdr: Option<f32>, e: Encoding) -> [f32; 4] {
+    match hdr {
+        None => [0.0, 1.0, 0.0, 1.0],
+        Some(white) => {
+            let sdr = white / 80.0;
+            match e {
+                Encoding::Gamma => [1.0, sdr, 1.0, sdr],
+                Encoding::Srgb => [2.0, sdr, 1.0, sdr],
+                Encoding::ScRgb => [0.0, 1.0, 1.0, sdr],
+                Encoding::Pq => [3.0, 10000.0 / 80.0, 1.0, sdr],
+            }
+        }
+    }
+}
+
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Texture>, pic: &Rgba) -> bool {
     let mut made = false;
     let format = match pic.pixel {
@@ -983,6 +993,7 @@ impl Video {
             blank,
             frame: 0,
             encoding: Encoding::Gamma,
+            source_encoding: Encoding::Gamma,
         }
     }
 

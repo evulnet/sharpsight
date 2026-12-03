@@ -417,6 +417,51 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
     if ui.small_button("Default HDR settings").clicked() {
         *o = Default::default();
     }
+
+    ui.add_space(4.0);
+    ui.label(RichText::new("SDR video as HDR (RTX HDR)").strong());
+    let showing_hdr = d.hdr_mode == Some(true) && d.capable && s.hdr_output.use_hdr_display;
+    let h = &mut s.enhance.hdr;
+    ui.checkbox(&mut h.enabled, "Make SDR video HDR").on_hover_text(
+        "NVIDIA's RTX HDR: SDR video's brightness and colour stretched out for an HDR display, \
+         as NVIDIA's app does for games and the browser.",
+    );
+    if h.enabled {
+        if !showing_hdr {
+            ui.colored_label(AMBER, "Only on an HDR display with Windows' HDR on (and \"Show HDR as HDR\").");
+        } else if let Some(e) = v.frame.and_then(|f| f.hdr_error.as_deref()) {
+            ui.colored_label(RED, format!("RTX HDR couldn't start: {e}"));
+        } else if v.frame.is_some_and(|f| f.hdr_source) {
+            ui.label(RichText::new("This video is HDR already.").weak());
+        }
+        egui::Grid::new("rtx-hdr").num_columns(2).show(ui, |ui| {
+            ui.label("Peak").on_hover_text("The brightest highlights may go: about your display's peak.");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut h.peak_nits, 400..=2000).suffix(" nits"));
+                if let Some(p) = d.peak
+                    && ui.small_button("Display's").on_hover_text(format!("{p:.0} nits")).clicked()
+                {
+                    h.peak_nits = (p.round() as u32).clamp(400, 2000);
+                }
+            });
+            ui.end_row();
+            ui.label("Middle grey").on_hover_text("How bright the picture's middle tones are made. 50 is the default.");
+            ui.add(egui::Slider::new(&mut h.middle_gray, 10..=100));
+            ui.end_row();
+            ui.label("Contrast").on_hover_text("100 is neutral.");
+            ui.add(egui::Slider::new(&mut h.contrast, 0..=200));
+            ui.end_row();
+            ui.label("Saturation").on_hover_text("100 is neutral.");
+            ui.add(egui::Slider::new(&mut h.saturation, 0..=200));
+            ui.end_row();
+            ui.label("Debanding");
+            ui.checkbox(&mut h.debanding, "Smooth banding in gradients");
+            ui.end_row();
+        });
+        if ui.small_button("Default RTX HDR settings").clicked() {
+            *h = crate::settings::Hdr { enabled: true, ..Default::default() };
+        }
+    }
 }
 
 /// Subtitle timing, size, place and look, and second subtitles.
@@ -630,17 +675,18 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
         ui.label(RichText::new("mean ms").strong());
         ui.label(RichText::new("95% ms").strong());
         ui.end_row();
-        let rows: [(&str, Option<Timing>, &str); 7] = [
+        let rows: [(&str, Option<Timing>, &str); 8] = [
             ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
             ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
             ("Convert", sm.convert, "YUV to RGB on the GPU"),
             ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
             ("Upscale", sm.upscale, "VSR upscaling"),
+            ("RTX HDR", sm.hdr, "SDR made HDR (RTX HDR)"),
             ("Readback", sm.readback, "Copying the result for display"),
             ("Display", sm.display, "Drawing the window (CPU time)"),
         ];
         for (name, t, hint) in rows {
-            if t.is_none() && matches!(name, "Upload" | "Restore") {
+            if t.is_none() && matches!(name, "Upload" | "Restore" | "RTX HDR") {
                 continue;
             }
             let (a, b) = ms(t);
@@ -678,6 +724,9 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
         let vsr = sm.upscale.map_or(0.0, |t| t.mean) + sm.restore.map_or(0.0, |t| t.mean);
         if vsr > 0.0 {
             ui.label(format!("VSR takes {:.0}% of each frame's time", vsr / budget * 100.0));
+        }
+        if let Some(t) = sm.hdr {
+            ui.label(format!("RTX HDR takes {:.0}% of each frame's time", t.mean / budget * 100.0));
         }
     }
     ui.horizontal(|ui| {
@@ -781,9 +830,9 @@ fn presets(ui: &mut Ui, e: &mut Enhance, mine: &mut Vec<Preset>, st: &mut PanelS
             |ui| {
                 for p in builtin.iter().chain(mine.iter()) {
                     if ui.selectable_label(current.as_deref() == Some(&p.name), &p.name).clicked() {
-                        let enabled = e.enabled;
+                        let (enabled, hdr) = (e.enabled, e.hdr);
                         *e = p.enhance.clone();
-                        e.enabled = enabled;
+                        (e.enabled, e.hdr) = (enabled, hdr);
                     }
                 }
             },

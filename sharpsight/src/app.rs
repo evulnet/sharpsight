@@ -964,6 +964,9 @@ pub struct Screenshot {
     /// VSR off.
     #[arg(long)]
     off: bool,
+    /// RTX HDR on (for SDR video on an HDR display).
+    #[arg(long)]
+    rtx_hdr: bool,
     /// Play the sound too (muted), so the picture follows its clock.
     #[arg(long)]
     audio: bool,
@@ -1015,6 +1018,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     let size = (w.parse()?, h.parse()?);
     let mut settings = Settings { compare: a.wipe.is_some(), ..Settings::default() };
     settings.enhance.enabled = !a.off;
+    settings.enhance.hdr.enabled = a.rtx_hdr;
     let mut ui = Ui::headless(size, settings)?;
     ui.audio_off = !a.audio;
     ui.force_mute = true;

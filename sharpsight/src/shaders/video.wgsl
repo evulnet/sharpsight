@@ -14,6 +14,8 @@ struct View {
     // 2.4, 2 sRGB, 3 PQ BT.2020); y, what decoded 1.0 is in scRGB; z, 1 in HDR (values over
     // 1 are kept); w, SDR white in scRGB (for the wipe line).
     decode: vec4<f32>,
+    // The original's x and y, when comparing (RTX HDR's picture is PQ, the original SDR).
+    source_decode: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -73,8 +75,9 @@ fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
 }
 
 // A picture's values as the surface takes them.
-fn shown(raw: vec3<f32>) -> vec3<f32> {
-    let mode = u32(view.decode.x);
+// `d`: x and y of `decode`.
+fn shown(raw: vec3<f32>, d: vec2<f32>) -> vec3<f32> {
+    let mode = u32(d.x);
     if (mode == 0u) {
         if (view.decode.z == 0.0) {
             return clamp(raw, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -96,7 +99,7 @@ fn shown(raw: vec3<f32>) -> vec3<f32> {
         );
         lin = m * pq_eotf(c);
     }
-    return lin * view.decode.y;
+    return lin * d.y;
 }
 
 // A hash to dither with: different every pixel and every frame, 0 to 1.
@@ -144,11 +147,11 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         if (px.x < view.wipe.x) {
-            return vec4<f32>(shown(bicubic(source, uv).rgb), 1.0);
+            return vec4<f32>(shown(bicubic(source, uv).rgb, view.source_decode.xy), 1.0);
         }
     }
     if (view.flags.x != 0u) {
-        return vec4<f32>(dither(shown(textureLoad(enhanced, vec2<i32>(local), 0).rgb), px), 1.0);
+        return vec4<f32>(dither(shown(textureLoad(enhanced, vec2<i32>(local), 0).rgb, view.decode.xy), px), 1.0);
     }
-    return vec4<f32>(dither(shown(bicubic(enhanced, uv).rgb), px), 1.0);
+    return vec4<f32>(dither(shown(bicubic(enhanced, uv).rgb, view.decode.xy), px), 1.0);
 }

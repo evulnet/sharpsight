@@ -104,8 +104,11 @@ The groundwork for HDR.
   panel.
 - **Linux:** tone mapping to begin with. HDR output follows once the Wayland
   colour-management protocol is widely supported.
-- **SDR to HDR:** RTX TrueHDR's controls are already in the SDK. It takes RGBA8 and gives
-  RGB10A2 HDR10 (PQ, BT.2020) only.
+- **SDR to HDR:** RTX HDR (TrueHDR) takes RGBA8 and gives RGB10A2 HDR10 (PQ, BT.2020)
+  only. **Done:** it runs after VSR (as NVIDIA's driver orders them) on SDR video when the
+  display's in HDR, with its peak, middle grey, contrast, saturation and debanding in the
+  panel's HDR section, its time in the performance table, and before/after against the
+  SDR original. Presets hold VSR's settings only, so choosing one keeps RTX HDR's.
 - **Done:** on a display with Windows' HDR on, HDR video goes out as scRGB half floats, or
   through VSR as 10-bit PQ, tone mapped to the display's peak when it's brighter; the
   window switches to an extended-sRGB-linear swapchain for it, with the controls and

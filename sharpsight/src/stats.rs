@@ -35,6 +35,7 @@ pub struct Summary {
     pub convert: Option<Timing>,
     pub restore: Option<Timing>,
     pub upscale: Option<Timing>,
+    pub hdr: Option<Timing>,
     pub readback: Option<Timing>,
     pub display: Option<Timing>,
     /// All GPU work for a frame.
@@ -118,6 +119,7 @@ impl Stats {
             convert: of(&|s| Some(s.convert)),
             restore: of(&|s| s.restore),
             upscale: of(&|s| s.upscale),
+            hdr: of(&|s| s.hdr),
             readback: of(&|s| Some(s.readback)),
             display: Timing::of(self.display.iter().map(|(_, m)| *m).collect()),
             gpu: of(&|s| Some(s.gpu_total())),
