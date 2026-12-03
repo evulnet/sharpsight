@@ -71,6 +71,8 @@ pub struct View<'a> {
     pub subs_ms: Option<f32>,
     /// There's a sound output (so volume means something).
     pub has_sound: bool,
+    /// What's being bitstreamed to a receiver ("Dolby TrueHD").
+    pub bitstreaming: Option<&'static str>,
     pub display: DisplayState,
     /// Black bars found (when they're looked for).
     pub bars: Option<crate::crop::Bars>,
@@ -513,6 +515,19 @@ fn playback(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) 
         ui.checkbox(&mut s.night, format!("Night mode{}", s.shortcuts.hint(Act::Night)))
             .on_hover_text("Loud parts (explosions) quieter and quiet parts (dialogue) louder, for listening low.");
     });
+    if cfg!(windows) {
+        ui.checkbox(&mut s.passthrough, "Bitstream Dolby / DTS to a receiver").on_hover_text(
+            "Dolby Digital, Dolby Digital Plus, TrueHD (Atmos included) and DTS (DTS-HD and DTS:X included) go \
+             to the receiver undecoded, over HDMI or S/PDIF, for it to decode. Sharpsight then has the device \
+             to itself, and its volume, night mode and speeds other than 1× don't apply (it decodes at other \
+             speeds). What the device won't take is decoded as usual.",
+        );
+        if let Some(what) = v.bitstreaming {
+            ui.label(RichText::new(format!("Bitstreaming {what}")).weak());
+        } else if s.passthrough && v.has_sound {
+            ui.label(RichText::new("Decoding this track (it can't be bitstreamed here)").weak());
+        }
+    }
     ui.horizontal(|ui| {
         ui.add_enabled_ui(v.video.is_some(), |ui| {
             if ui.button("Frame back").on_hover_text(format!("Pauses{}", s.shortcuts.hint(Act::StepBack))).clicked() {

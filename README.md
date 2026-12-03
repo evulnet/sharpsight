@@ -33,6 +33,10 @@ best. Sharpsight is built around it.
   percentile from 5.7 ms to 0.6 ms.
 - **Speed without chipmunks.** Playback runs from 0.25x to 4x with the pitch kept, and the
   speed changes smoothly. Night mode evens out loud and quiet scenes.
+- **Bitstreaming without set-up.** Dolby TrueHD and DTS-HD, with Atmos and DTS:X, can go
+  to a receiver undecoded. Track by track, Sharpsight finds out what the device takes and
+  decodes the rest itself, so a track never plays silent because of a format the device
+  wouldn't take.
 - **Sound that survives unplugging.** When the output device goes away or the default
   changes, playback carries on and the sound comes back on the new device.
 - **No set-up.** There are no codec packs, filter chains or renderer menus. FFmpeg (LGPL)

@@ -15,6 +15,8 @@ mod clock;
 mod device;
 mod dsp;
 mod engine;
+#[cfg(windows)]
+mod exclusive;
 mod feed;
 mod stretch;
 
@@ -62,6 +64,24 @@ pub struct Layout {
     pub from_device: bool,
 }
 
+/// What a bitstream carries, which Windows needs told: each has a format of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BitstreamKind {
+    Ac3,
+    Eac3,
+    Dts,
+    DtsHd,
+    TrueHd,
+}
+
+/// IEC 61937 bursts, as the 16-bit PCM that carries them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BitstreamFormat {
+    pub kind: BitstreamKind,
+    pub rate: u32,
+    pub channels: u16,
+}
+
 /// What became of a [`push`](Output::push).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pushed {
@@ -103,10 +123,15 @@ pub(crate) struct Shared {
     /// Frames the engine holds beyond what's playing.
     ahead: AtomicU64,
     clock: clock::Cell,
+    /// The samples are IEC 61937 bursts, to go out bit for bit: no stretching, volume or
+    /// night mode (muting sends silence).
+    bitstream: bool,
+    /// The device went away and won't be reopened (bitstreaming, which is exclusive).
+    lost: AtomicBool,
 }
 
 impl Shared {
-    fn new(rate: u32, channels: u16, o: &Options) -> Self {
+    fn new(rate: u32, channels: u16, o: &Options, bitstream: bool) -> Self {
         Self {
             epoch: Instant::now(),
             rate,
@@ -123,6 +148,8 @@ impl Shared {
             latency_ns: AtomicI64::new(0),
             ahead: AtomicU64::new(0),
             clock: clock::Cell::default(),
+            bitstream,
+            lost: AtomicBool::new(false),
         }
     }
 
@@ -132,7 +159,7 @@ impl Shared {
     }
 
     fn speed(&self) -> f64 {
-        f64::from_bits(self.speed.load(Ordering::Relaxed))
+        if self.bitstream { 1.0 } else { f64::from_bits(self.speed.load(Ordering::Relaxed)) }
     }
 
     /// The amplitude to apply now.
@@ -171,8 +198,14 @@ const PUSH_POLL: Duration = Duration::from_millis(3);
 
 impl Core {
     /// The shared state and push side, and the engine that renders what's pushed.
-    fn new(rate: u32, channels: u16, o: &Options, map: Option<Vec<usize>>) -> Result<(Self, engine::Engine)> {
-        let shared = Arc::new(Shared::new(rate, channels, o));
+    fn new(
+        rate: u32,
+        channels: u16,
+        o: &Options,
+        map: Option<Vec<usize>>,
+        bitstream: bool,
+    ) -> Result<(Self, engine::Engine)> {
+        let shared = Arc::new(Shared::new(rate, channels, o, bitstream));
         let queue = (o.queue.as_secs_f64().clamp(0.1, 10.0) * rate as f64) as usize;
         // Room for the queue at 4x, and a bit.
         let (feeder, samples, markers) = Feeder::new(channels as usize, rate, queue * 4 + rate as usize / 2);
@@ -249,6 +282,7 @@ pub struct Output {
     layout: Layout,
     device: Arc<Mutex<String>>,
     supervisor: Option<(Sender<device::Event>, JoinHandle<()>)>,
+    bitstream: Option<BitstreamFormat>,
 }
 
 impl Output {
@@ -258,7 +292,50 @@ impl Output {
         let Some(device::Opened { core, layout, name, supervisor }) = device::open_default(&opts)? else {
             return Ok(None);
         };
-        Ok(Some(Output { core, layout, device: name, supervisor: Some(supervisor) }))
+        Ok(Some(Output { core, layout, device: name, supervisor: Some(supervisor), bitstream: None }))
+    }
+
+    /// Opens the default device exclusively, to send IEC 61937 bursts to a receiver bit for
+    /// bit (pushed as 16-bit values over 32768: `word as f32 / 32768.0`). Volume, speed and
+    /// night mode don't apply; muting sends silence. Fails if the device doesn't take the
+    /// format, or something else has it (and everywhere but Windows).
+    pub fn open_bitstream(opts: Options, format: BitstreamFormat) -> Result<Output> {
+        #[cfg(windows)]
+        {
+            let device::Opened { core, layout, name, supervisor } = exclusive::open(&opts, format)?;
+            Ok(Output { core, layout, device: name, supervisor: Some(supervisor), bitstream: Some(format) })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (opts, format);
+            anyhow::bail!("bitstreaming is only on Windows for now")
+        }
+    }
+
+    /// Whether the default device would take this bitstream format (asked without opening
+    /// it, so while this or another output has it). Errs with why not.
+    pub fn can_bitstream(format: BitstreamFormat) -> Result<()> {
+        #[cfg(windows)]
+        {
+            exclusive::supported(format)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = format;
+            anyhow::bail!("bitstreaming is only on Windows for now")
+        }
+    }
+
+    /// Whether this is a bitstream, and its format.
+    pub fn bitstream(&self) -> Option<BitstreamFormat> {
+        self.bitstream
+    }
+
+    /// The device went away and isn't coming back to this output (only bitstreams, which
+    /// hold the device exclusively, aren't reopened): open another. The clock carries on
+    /// meanwhile.
+    pub fn lost(&self) -> bool {
+        self.core.shared.lost.load(Ordering::Relaxed)
     }
 
     /// The sample rate to decode to: the device's own (its shared-mode mix rate on Windows),

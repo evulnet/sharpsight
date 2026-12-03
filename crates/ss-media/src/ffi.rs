@@ -68,6 +68,10 @@ pub struct ssm_adec {
 pub struct ssm_sdec {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct ssm_spdif {
+    _private: [u8; 0],
+}
 
 pub type ssm_log_fn = unsafe extern "C" fn(level: c_int, line: *const c_char);
 
@@ -351,6 +355,17 @@ unsafe extern "C" {
     pub fn ssm_adec_send(d: *mut ssm_adec, p: *const ssm_packet) -> c_int;
     pub fn ssm_adec_receive(d: *mut ssm_adec, out: *mut ssm_audio_chunk) -> c_int;
     pub fn ssm_adec_flush(d: *mut ssm_adec);
+
+    pub fn ssm_spdif_open(
+        m: *mut ssm_media,
+        stream: c_int,
+        dtshd_rate: c_int,
+        out: *mut *mut ssm_spdif,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn ssm_spdif_close(s: *mut ssm_spdif);
+    pub fn ssm_spdif_write(s: *mut ssm_spdif, p: *const ssm_packet, data: *mut *const u8, len: *mut c_int) -> c_int;
 
     pub fn ssm_sdec_open(
         m: *mut ssm_media,

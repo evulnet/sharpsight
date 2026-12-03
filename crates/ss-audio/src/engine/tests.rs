@@ -11,8 +11,12 @@ use crate::{Core, Options, Pushed};
 const RATE: u32 = 48_000;
 
 fn setup(channels: u16, queue_secs: f64) -> (Core, Engine) {
+    setup_as(channels, queue_secs, false)
+}
+
+fn setup_as(channels: u16, queue_secs: f64, bitstream: bool) -> (Core, Engine) {
     let opts = Options { queue: Duration::from_secs_f64(queue_secs), ..Default::default() };
-    let (core, engine) = Core::new(RATE, channels, &opts, None).unwrap();
+    let (core, engine) = Core::new(RATE, channels, &opts, None, bitstream).unwrap();
     core.shared.playing.store(true, Ordering::Relaxed);
     (core, engine)
 }
@@ -140,6 +144,33 @@ fn plain_playback_is_bit_exact_and_timed() {
         let m = run.media(k).unwrap();
         assert!((m - (10.0 + k as f64 / RATE as f64)).abs() < 1e-9, "frame {k}: {m}");
     }
+}
+
+/// Bitstreamed bursts come out bit for bit as 16-bit samples, whatever the speed, volume
+/// and night mode say, and the clock runs at 1x. Muting sends silence.
+#[test]
+fn bitstream_is_bit_exact_at_any_setting() {
+    let (core, mut e) = setup_as(2, 2.0, true);
+    set_speed(&core, 2.0);
+    core.shared.volume.store(0.3f32.to_bits(), Ordering::Relaxed);
+    core.shared.night.store(true, Ordering::Relaxed);
+    // Every 16-bit value, as the player pushes them (v / 32768).
+    let words: Vec<i16> = (0..RATE as usize).map(|i| (i as i64 * 7919 % 65_536 - 32_768) as i16).collect();
+    let input: Vec<f32> = words.iter().map(|&w| w as f32 / 32_768.0).collect();
+    push_all(&core, &input, 2, 3.0);
+    let mut out = vec![0i16; words.len()];
+    for (i, chunk) in out.chunks_mut(960).enumerate() {
+        e.fill(chunk, Run::time(i * 480), 0);
+    }
+    assert_eq!(out, words);
+    let s = core.shared.clock.load().unwrap();
+    assert!((s.slope - 1.0).abs() < 1e-9, "slope {}", s.slope);
+
+    core.shared.muted.store(true, Ordering::Relaxed);
+    push_all(&core, &input, 2, 3.5);
+    let mut out = vec![1i16; 960];
+    e.fill(&mut out, Run::time(RATE as usize), 0);
+    assert!(out.iter().all(|&w| w == 0));
 }
 
 /// The heart of A/V sync at other speeds: a burst's sound comes out exactly when the clock

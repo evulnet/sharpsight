@@ -25,6 +25,7 @@
 //! build's `bin\` on PATH or next to the exe.
 
 mod audio;
+mod bitstream;
 mod ffi;
 mod format;
 mod info;
@@ -40,6 +41,7 @@ use std::sync::Once;
 use anyhow::{Result, bail};
 
 pub use audio::{AudioChunk, AudioDecoder, AudioOutput};
+pub use bitstream::{Bitstream, BitstreamCodec, Spdif};
 pub use format::{Memory, Plane, PlaneFormat};
 pub use info::{
     Attachment, AudioInfo, Chapter, ChromaLocation, Colour, ColourRange, ContentLightLevel, Disposition, DolbyVision,

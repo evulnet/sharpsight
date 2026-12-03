@@ -580,7 +580,7 @@ impl Ui {
                         night: self.settings.night,
                         ..Default::default()
                     };
-                    Audio::start(demuxer, stream, s.start_time(), opts).unwrap_or_else(|e| {
+                    Audio::start(demuxer, stream, s.start_time(), opts, self.settings.passthrough).unwrap_or_else(|e| {
                         log::warn!("no sound: {e:#}");
                         None
                     })
@@ -761,8 +761,8 @@ impl Ui {
         m.player.resumed = m.player.playing;
         m.player.clock.run(m.player.playing);
         m.engine.send(Command::Play(m.player.playing));
-        if let Some(a) = &m.audio {
-            a.output().set_playing(m.player.playing && !m.player.awaiting());
+        if let Some(o) = m.audio.as_ref().and_then(|a| a.output()) {
+            o.set_playing(m.player.playing && !m.player.awaiting());
         }
     }
 
@@ -1149,14 +1149,17 @@ impl Ui {
         // Frames the GPU's done copying go back to the engine.
         self.display.poll();
         let tick = m.player.tick();
-        if let Some(a) = &m.audio {
-            a.output().set_volume(self.settings.volume);
-            a.output().set_muted(self.settings.muted || self.force_mute);
-            a.output().set_speed(self.settings.speed);
-            a.output().set_delay(self.settings.audio_delay);
-            a.output().set_night(self.settings.night);
-            // Held till the picture's there (after opening or a seek).
-            a.output().set_playing(m.player.playing && !m.player.awaiting());
+        if let Some(a) = &mut m.audio {
+            a.prefer(self.settings.passthrough, self.settings.speed, m.player.position());
+            if let Some(o) = a.output() {
+                o.set_volume(self.settings.volume);
+                o.set_muted(self.settings.muted || self.force_mute);
+                o.set_speed(self.settings.speed);
+                o.set_delay(self.settings.audio_delay);
+                o.set_night(self.settings.night);
+                // Held till the picture's there (after opening or a seek).
+                o.set_playing(m.player.playing && !m.player.awaiting());
+            }
         }
         if tick.dropped + tick.late > 0 {
             log::debug!(
@@ -1300,6 +1303,7 @@ impl Ui {
                 subs_ms: self.media.as_ref().filter(|m| m.subs.showing()).map(|m| m.subs.draw_ms),
                 bars: self.media.as_ref().and_then(|m| m.frame.as_ref()).and_then(|f| f.bars),
                 has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
+                bitstreaming: self.media.as_ref().and_then(|m| m.audio.as_ref()?.bitstreaming()),
                 display: self.display_state,
                 thumb,
                 panel_open,
@@ -1726,6 +1730,9 @@ pub struct Screenshot {
     /// Variable refresh: draw each frame when it's due.
     #[arg(long)]
     vrr: bool,
+    /// Bitstream Dolby and DTS (muted: silence goes out), where the device takes it.
+    #[arg(long)]
+    passthrough: bool,
     /// Play the sound too (muted), so the picture follows its clock.
     #[arg(long)]
     audio: bool,
@@ -1796,6 +1803,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.sharpen = a.sharpen;
     settings.enhance.auto = a.auto;
     settings.variable_refresh = a.vrr;
+    settings.passthrough = a.passthrough;
     if let Some(q) = &a.frame_gen {
         settings.enhance.frame_gen.enabled = true;
         settings.enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
@@ -1889,7 +1897,10 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     }
     if let Some(m) = &ui.media {
         let pos = m.audio.as_ref().and_then(|a| a.position());
-        let st = m.audio.as_ref().map(|a| a.output().stats());
+        let st = m.audio.as_ref().and_then(|a| a.output()).map(|o| o.stats());
+        if let Some(b) = m.audio.as_ref().and_then(|a| a.bitstreaming()) {
+            println!("bitstreaming {b}");
+        }
         println!(
             "position {:.3}, audio {pos:?} {st:?}, dropped {} late {}",
             m.player.position(),

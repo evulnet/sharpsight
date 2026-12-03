@@ -1207,6 +1207,107 @@ void ssm_adec_flush(ssm_adec *d) {
     d->has_next = 0;
 }
 
+/* ---- Bitstreaming (IEC 61937) ---- */
+
+struct ssm_spdif {
+    AVFormatContext *oc;
+    AVPacket *pkt;
+    uint8_t *out; /* what the muxer wrote since the last ssm_spdif_write */
+    int len, cap;
+};
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+static int spdif_out(void *opaque, const uint8_t *buf, int size) {
+#else
+static int spdif_out(void *opaque, uint8_t *buf, int size) {
+#endif
+    ssm_spdif *s = opaque;
+    if (s->len + size > s->cap) {
+        int cap = FFMAX(s->cap * 2, s->len + size);
+        uint8_t *grown = av_realloc(s->out, cap);
+        if (!grown) return AVERROR(ENOMEM);
+        s->out = grown;
+        s->cap = cap;
+    }
+    memcpy(s->out + s->len, buf, size);
+    s->len += size;
+    return size;
+}
+
+int ssm_spdif_open(ssm_media *m, int stream, int dtshd_rate, ssm_spdif **out, char *err, size_t err_len) {
+    const AVStream *in = m->fmt->streams[stream];
+    ssm_spdif *s = av_mallocz(sizeof *s);
+    if (!s) return AVERROR(ENOMEM);
+    int ret = avformat_alloc_output_context2(&s->oc, NULL, "spdif", NULL);
+    if (ret < 0 || !s->oc) {
+        set_err(err, err_len, "this FFmpeg has no spdif muxer", ret);
+        ssm_spdif_close(s);
+        return ret < 0 ? ret : AVERROR_MUXER_NOT_FOUND;
+    }
+    AVStream *st = avformat_new_stream(s->oc, NULL);
+    s->pkt = av_packet_alloc();
+    unsigned char *buf = av_malloc(4096);
+    if (!st || !s->pkt || !buf) {
+        av_free(buf);
+        ssm_spdif_close(s);
+        return AVERROR(ENOMEM);
+    }
+    s->oc->pb = avio_alloc_context(buf, 4096, 1, s, NULL, spdif_out, NULL);
+    if (!s->oc->pb) {
+        av_free(buf);
+        ssm_spdif_close(s);
+        return AVERROR(ENOMEM);
+    }
+    s->oc->flags |= AVFMT_FLAG_CUSTOM_IO;
+    ret = avcodec_parameters_copy(st->codecpar, in->codecpar);
+    if (ret >= 0) {
+        st->time_base = in->time_base;
+        AVDictionary *opts = NULL;
+        if (dtshd_rate > 0) av_dict_set_int(&opts, "dtshd_rate", dtshd_rate, 0);
+        ret = avformat_write_header(s->oc, &opts);
+        av_dict_free(&opts);
+    }
+    if (ret < 0) {
+        set_err(err, err_len, "couldn't start wrapping it for bitstreaming", ret);
+        ssm_spdif_close(s);
+        return ret;
+    }
+    *out = s;
+    return 0;
+}
+
+void ssm_spdif_close(ssm_spdif *s) {
+    if (!s) return;
+    if (s->oc) {
+        if (s->oc->pb) {
+            av_freep(&s->oc->pb->buffer);
+            avio_context_free(&s->oc->pb);
+        }
+        avformat_free_context(s->oc);
+    }
+    av_packet_free(&s->pkt);
+    av_free(s->out);
+    av_free(s);
+}
+
+int ssm_spdif_write(ssm_spdif *s, const ssm_packet *p, const uint8_t **data, int *len) {
+    s->len = 0;
+    *data = NULL;
+    *len = 0;
+    int ret = av_packet_ref(s->pkt, p->pkt);
+    if (ret < 0) return code(ret);
+    s->pkt->stream_index = 0;
+    /* The muxer takes no timestamps; the caller times the bursts. */
+    s->pkt->pts = s->pkt->dts = AV_NOPTS_VALUE;
+    ret = av_write_frame(s->oc, s->pkt);
+    av_packet_unref(s->pkt);
+    if (ret < 0) return code(ret);
+    avio_flush(s->oc->pb);
+    *data = s->out;
+    *len = s->len;
+    return SSM_OK;
+}
+
 /* ---- Subtitles ---- */
 
 int ssm_sdec_open(ssm_media *m, int stream, ssm_sdec **out, char *err, size_t err_len) {

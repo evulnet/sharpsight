@@ -283,7 +283,12 @@ impl Engine {
             short |= step.real < n;
             let mix = &mut self.mix[..n * ch];
             mix[step.real * ch..].fill(0.0);
-            self.dsp.process(mix, gain, night);
+            if !shared.bitstream {
+                self.dsp.process(mix, gain, night);
+            } else if gain == 0.0 {
+                // Muted: silence, which the receiver takes as no sound.
+                mix.fill(0.0);
+            }
             match &self.map {
                 None => chunk.iter_mut().zip(mix.iter()).for_each(|(d, s)| *d = T::from_sample(*s)),
                 Some(map) => {

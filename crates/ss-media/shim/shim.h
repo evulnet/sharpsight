@@ -49,6 +49,7 @@ typedef struct ssm_vdec ssm_vdec;
 typedef struct ssm_frame ssm_frame;
 typedef struct ssm_adec ssm_adec;
 typedef struct ssm_sdec ssm_sdec;
+typedef struct ssm_spdif ssm_spdif;
 
 /* Gets every line FFmpeg logs at or below the level set (AV_LOG_* numbers). */
 typedef void (*ssm_log_fn)(int level, const char *line);
@@ -220,6 +221,16 @@ void ssm_adec_close(ssm_adec *d);
 int ssm_adec_send(ssm_adec *d, const ssm_packet *p); /* p null: end of stream */
 int ssm_adec_receive(ssm_adec *d, ssm_audio_chunk *out);
 void ssm_adec_flush(ssm_adec *d);
+
+/* Wraps one audio stream's packets, undecoded, in IEC 61937 bursts (FFmpeg's spdif muxer), to
+ * bitstream to a receiver: little-endian 16-bit words, played as PCM. dtshd_rate: for DTS,
+ * the IEC 958 rate to send DTS-HD at (768000 for 192 kHz, 8 channels), or 0 for the core
+ * only. */
+int ssm_spdif_open(ssm_media *m, int stream, int dtshd_rate, ssm_spdif **out, char *err, size_t err_len);
+void ssm_spdif_close(ssm_spdif *s);
+/* Wraps a packet. *data and *len are the bytes it made (none, while TrueHD gathers a frame),
+ * valid until the next call. */
+int ssm_spdif_write(ssm_spdif *s, const ssm_packet *p, const uint8_t **data, int *len);
 
 int ssm_sdec_open(ssm_media *m, int stream, ssm_sdec **out, char *err, size_t err_len);
 void ssm_sdec_close(ssm_sdec *d);

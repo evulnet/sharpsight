@@ -43,7 +43,7 @@ pub(crate) fn open_default(opts: &Options) -> Result<Option<Opened>> {
     let config = device.default_output_config().context("querying the sound output device")?;
     let (rate, channels) = (config.sample_rate(), config.channels());
     let layout = layout(channels);
-    let (core, engine) = Core::new(rate, channels, opts, channel_map(host.id(), channels))?;
+    let (core, engine) = Core::new(rate, channels, opts, channel_map(host.id(), channels), false)?;
     let engine = Arc::new(Mutex::new(engine));
     let (tx, rx) = mpsc::channel();
     let link = Link { shared: core.shared.clone(), engine, events: tx.clone() };
@@ -143,6 +143,12 @@ fn sample_format(device: &cpal::Device, rate: u32, channels: u16) -> Result<Samp
         return Ok(SampleFormat::F32);
     }
     Ok(device.default_output_config().context("querying the sound output device")?.sample_format())
+}
+
+/// The default output device's name, for display.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn default_name() -> String {
+    cpal::default_host().default_output_device().map_or_else(|| "default device".to_string(), |d| device_name(&d))
 }
 
 fn device_name(device: &cpal::Device) -> String {

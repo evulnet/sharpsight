@@ -13,8 +13,8 @@ cpal = "0.18"
 rtrb = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-# The same version cpal uses, only to read the device's speaker layout.
-windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_System_Com"] }
+# The same version cpal uses: the device's speaker layout, and exclusive mode to bitstream.
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_System_Com", "Win32_System_Threading", "Win32_Security"] }
 
 [build-dependencies]
 cc = "1"
