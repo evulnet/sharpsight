@@ -1,5 +1,9 @@
 //! Sharpsight: a video player that makes video look better as it plays.
 
+// A window, not a console, on Windows; [`attach_console`] gives the commands that print
+// somewhere to print when started from a terminal.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod bench;
@@ -52,7 +56,29 @@ enum Command {
     VsrProbe,
 }
 
+/// Started from a terminal with nowhere else for output to go: print to that terminal.
+/// (Output already redirected is left where it goes.)
+#[cfg(windows)]
+fn attach_console() {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: plain calls; a null handle means there's none.
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() && GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_console();
     let cli = Cli::parse();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if cli.debug {
         "debug"

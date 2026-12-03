@@ -27,3 +27,6 @@ egui-winit.workspace = true
 egui-wgpu.workspace = true
 bytemuck.workspace = true
 rfd.workspace = true
+
+[build-dependencies]
+embed-resource = "3"

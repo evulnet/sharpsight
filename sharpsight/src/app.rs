@@ -284,6 +284,24 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
+/// The icon: the exe's own on Windows (every size Windows wants), else drawn from the PNG.
+fn window_icon() -> Option<winit::window::Icon> {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::IconExtWindows;
+        winit::window::Icon::from_resource(1, None).map_err(|e| log::warn!("no icon: {e}")).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut r = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png"))).read_info().ok()?;
+        let mut buf = vec![0; r.output_buffer_size()?];
+        let info = r.next_frame(&mut buf).ok()?;
+        (info.color_type == png::ColorType::Rgba).then_some(())?;
+        buf.truncate(info.buffer_size());
+        winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
+    }
+}
+
 impl Ui {
     fn new(el: &ActiveEventLoop, proxy: EventLoopProxy<Wake>) -> Result<Self> {
         let window = Arc::new(
@@ -291,7 +309,8 @@ impl Ui {
                 Window::default_attributes()
                     .with_title("Sharpsight")
                     .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0))
-                    .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 300.0)),
+                    .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 300.0))
+                    .with_window_icon(window_icon()),
             )?,
         );
         let display = Display::new(Some(window.clone()), (0, 0))?;
