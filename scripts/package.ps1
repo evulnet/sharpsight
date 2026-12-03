@@ -92,7 +92,16 @@ if ($Installer) {
         (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found" }
-    & $iscc /Q "/DAppVersion=$version" "/DSourceDir=$dir" "/O$Out" packaging\sharpsight.iss
+    # Windows' file version is numbers only ("1.0.0-rc.1" is 1.0.0).
+    $fileVersion = ($version -split '[-+]')[0]
+    # NVIDIA's package, which the installer can download: the exe says where, and its checksum.
+    # (It's a windowed exe: & wouldn't wait for it or catch what it prints.)
+    $said = Join-Path $Out "wheel.txt"
+    $p = Start-Process (Join-Path $dir "sharpsight.exe") -ArgumentList "setup", "--wheel" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $said
+    $wheel = @(Get-Content $said | Where-Object { $_ })
+    Remove-Item $said
+    if ($p.ExitCode -ne 0 -or $wheel.Count -ne 2) { throw "sharpsight setup --wheel failed" }
+    & $iscc /Q "/DAppVersion=$version" "/DFileVersion=$fileVersion" "/DSourceDir=$dir" "/DVsrUrl=$($wheel[0])" "/DVsrSha256=$($wheel[1])" "/O$Out" packaging\sharpsight.iss
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
     "installer: $(Join-Path $Out "Sharpsight-$version-setup.exe")"
 }

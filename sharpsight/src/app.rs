@@ -968,7 +968,7 @@ impl Ui {
                 *status.lock().unwrap() = Some(s.to_string());
                 wake(Wake::Engine);
             };
-            let result = sharpsight_vfx::setup::install(&say);
+            let result = sharpsight_vfx::setup::install(None, &say);
             *status.lock().unwrap() = match result {
                 Ok(_) => None,
                 Err(e) => Some(format!("Setup failed: {e:#}")),

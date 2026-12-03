@@ -45,9 +45,16 @@ pub fn is_installed(dir: &Path) -> bool {
     dir.join(DONE).is_file()
 }
 
-/// Downloads and unpacks the SDK into [`dir`], unless it's there. `status` hears how it's
-/// going (a line at a time).
-pub fn install(status: &dyn Fn(&str)) -> Result<PathBuf> {
+/// Where NVIDIA's package for this system is, and its SHA-256 (for an installer that
+/// downloads it itself, then hands it to [`install`]).
+pub fn wheel() -> Option<(String, &'static str)> {
+    WHEEL.map(|w| (format!("{INDEX}/{}", w.file), w.sha256))
+}
+
+/// Downloads and unpacks the SDK into [`dir`], unless it's there. `from` is NVIDIA's
+/// package already downloaded (checked all the same, and left where it is). `status`
+/// hears how it's going (a line at a time).
+pub fn install(from: Option<&Path>, status: &dyn Fn(&str)) -> Result<PathBuf> {
     let dir = dir();
     if is_installed(&dir) {
         return Ok(dir);
@@ -55,16 +62,22 @@ pub fn install(status: &dyn Fn(&str)) -> Result<PathBuf> {
     let Some(wheel) = WHEEL else { bail!("NVIDIA's Video Effects SDK isn't available for this system") };
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let part = dir.join("download.part");
-    status("Downloading NVIDIA's Video Effects SDK (about 440 MB)…");
-    download(&format!("{INDEX}/{}", wheel.file), &part)?;
+    let package = match from {
+        Some(p) => p,
+        None => {
+            status("Downloading NVIDIA's Video Effects SDK (about 440 MB)…");
+            download(&format!("{INDEX}/{}", wheel.file), &part)?;
+            &part
+        }
+    };
     status("Checking it…");
-    let got = sha256_file(&part)?;
+    let got = sha256_file(package).with_context(|| format!("reading {}", package.display()))?;
     if got != wheel.sha256 {
         let _ = std::fs::remove_file(&part);
         bail!("NVIDIA's Video Effects SDK didn't download correctly (its checksum is wrong); try again");
     }
     status("Unpacking it…");
-    let n = unpack_libs(&part, &dir)?;
+    let n = unpack_libs(package, &dir)?;
     let _ = std::fs::remove_file(&part);
     if n == 0 {
         bail!("NVIDIA's package had no libraries in it");

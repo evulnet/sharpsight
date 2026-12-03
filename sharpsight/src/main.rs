@@ -48,7 +48,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Download NVIDIA's Video Effects SDK (RTX Video Super Resolution), about 440 MB.
-    Setup,
+    Setup(Setup),
     /// Time Video Super Resolution on a video's frames.
     Bench(bench::Bench),
     /// Play a file without a window, printing the performance readouts.
@@ -68,6 +68,16 @@ enum Command {
     Register,
     /// Stop offering it.
     Unregister,
+}
+
+#[derive(clap::Args)]
+struct Setup {
+    /// NVIDIA's package, already downloaded (it's checked all the same).
+    #[arg(long, value_name = "WHEEL")]
+    from: Option<std::path::PathBuf>,
+    /// Print where NVIDIA's package is and its SHA-256, a line each (for the installer).
+    #[arg(long, hide = true, conflicts_with = "from")]
+    wheel: bool,
 }
 
 /// Started from a terminal with nowhere else for output to go: print to that terminal.
@@ -102,8 +112,14 @@ fn main() -> Result<()> {
     .init();
     match cli.command {
         None => app::run(cli.file),
-        Some(Command::Setup) => {
-            let dir = sharpsight_vfx::setup::install(&|s| println!("{s}"))?;
+        Some(Command::Setup(Setup { wheel: true, .. })) => {
+            let (url, sha256) =
+                sharpsight_vfx::setup::wheel().ok_or_else(|| anyhow::anyhow!("not available for this system"))?;
+            println!("{url}\n{sha256}");
+            Ok(())
+        }
+        Some(Command::Setup(s)) => {
+            let dir = sharpsight_vfx::setup::install(s.from.as_deref(), &|s| println!("{s}"))?;
             println!("in {}", dir.display());
             Ok(())
         }

@@ -82,4 +82,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes --title "Sharpsight ${GITHUB_REF_NAME#v}"
+        # A tag like v1.0.0-rc.1 is a pre-release: not "latest", so the update check skips it.
+        run: |
+          pre=()
+          case "$GITHUB_REF_NAME" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --draft "${pre[@]}" --generate-notes --title "Sharpsight ${GITHUB_REF_NAME#v}"
