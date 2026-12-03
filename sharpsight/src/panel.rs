@@ -65,6 +65,9 @@ pub struct View<'a> {
     pub display: DisplayState,
     /// Black bars found (when they're looked for).
     pub bars: Option<crate::crop::Bars>,
+    /// The thumbnail for where the pointer's over the seek bar: its time, the texture and
+    /// its size in pixels.
+    pub thumb: Option<(f64, egui::TextureId, egui::Vec2)>,
 }
 
 /// What the window's display is, as last looked at.
@@ -93,6 +96,8 @@ pub struct PanelState {
     sub_langs: Option<String>,
     /// Waiting for a key to give this job to.
     pub capture: Option<Act>,
+    /// The time under the pointer on the seek bar, as last drawn.
+    pub hover_at: Option<f64>,
 }
 
 pub fn time(secs: f64) -> String {
@@ -196,10 +201,13 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                     duration > 0.0,
                     egui::Slider::new(&mut pos, 0.0..=duration.max(0.001)).show_value(false).trailing_fill(true),
                 );
-                if duration > 0.0
-                    && let Some(t) = v.tracks
-                {
-                    chapter_ticks(ui, &r, t, duration);
+                if duration > 0.0 {
+                    if let Some(t) = v.tracks {
+                        chapter_ticks(ui, &r, t, duration);
+                    }
+                    st.hover_at = seek_tip(ui, &r, v, duration);
+                } else {
+                    st.hover_at = None;
                 }
                 if r.dragged() || r.changed() {
                     st.drag = Some(pos);
@@ -303,6 +311,31 @@ fn volume(ui: &mut Ui, v: &View, s: &mut Settings) {
     });
 }
 
+/// The time under the pointer on the seek bar (and its chapter's name, and a thumbnail
+/// when there's one), in a tooltip. Returns the time.
+fn seek_tip(ui: &mut Ui, r: &egui::Response, v: &View, duration: f64) -> Option<f64> {
+    let p = r.hover_pos()?;
+    let rect = r.rect;
+    let inset = rect.height() / 2.5;
+    let (left, width) = (rect.left() + inset, (rect.width() - 2.0 * inset).max(1.0));
+    let at = ((p.x - left) / width).clamp(0.0, 1.0) as f64 * duration;
+    let name = v.tracks.and_then(|t| t.chapter_at(at).map(|i| t.chapters[i].title.as_str()));
+    let text = match name {
+        Some(n) => format!("{}  {n}", time(at)),
+        None => time(at),
+    };
+    egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), r.id.with("seek-tip"), egui::PopupAnchor::Pointer)
+        .show(|ui| {
+            if let Some((_, tex, size)) = v.thumb {
+                // 200 points wide (from 320 pixels, so it's sharp at up to 160% scaling).
+                let size = size * (200.0 / size.x.max(1.0));
+                ui.image(egui::load::SizedTexture::new(tex, size));
+            }
+            ui.label(text);
+        });
+    Some(at)
+}
+
 /// Marks on the seek bar where chapters start, with their names on hover.
 fn chapter_ticks(ui: &mut Ui, r: &egui::Response, t: &Tracks, duration: f64) {
     let rect = r.rect;
@@ -314,16 +347,6 @@ fn chapter_ticks(ui: &mut Ui, r: &egui::Response, t: &Tracks, duration: f64) {
         let x = left + width * (c.start / duration) as f32;
         ui.painter()
             .line_segment([egui::pos2(x, rect.center().y - 6.0), egui::pos2(x, rect.center().y + 6.0)], (2.0, colour));
-    }
-    if let Some(p) = r.hover_pos() {
-        let at = ((p.x - left) / width).clamp(0.0, 1.0) as f64 * duration;
-        let name = t.chapter_at(at).map(|i| t.chapters[i].title.as_str());
-        let text = match name {
-            Some(n) => format!("{}  {n}", time(at)),
-            None => time(at),
-        };
-        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), r.id.with("seek-tip"), egui::PopupAnchor::Pointer)
-            .show(|ui| ui.label(text));
     }
 }
 

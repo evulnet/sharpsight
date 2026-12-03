@@ -192,10 +192,15 @@ and film-sourced DVDs still often come out combed or juddery.
   session, cached.
 - **An on-screen display** for volume, seeking, track changes and mode changes.
 - **Customisable shortcuts,** with a preset that matches MPC-HC's defaults.
-- **Done so far:** the on-screen display (speed, delay, volume, shape, zoom, crop,
-  screenshots, the mode the field stage is in, and "picked up at" on resuming). Every
-  action can be put on any keys from the panel, starting from Sharpsight's set or
-  MPC-HC's.
+- **Done:** hovering over the seek bar shows a thumbnail. A second reader of the file and
+  its own decoder (NVDEC when there's a GPU, on a thread of its own) decode the keyframe
+  at or before the time, and it's made 320 pixels wide on the CPU, with HDR tone mapped
+  on the largest component as the player does. Only the latest request is decoded, and
+  up to 400 are kept. The on-screen display covers speed, delay, volume, shape, zoom,
+  crop, screenshots, the mode the field stage is in, and "picked up at" on resuming.
+  Every action can be put on any keys from the panel, starting from Sharpsight's set or
+  MPC-HC's. Holding O shows the original, unenhanced, while it's held (phase 1's
+  leftover).
 
 ## Later (not started until asked)
 

@@ -69,6 +69,8 @@ struct Media {
     subs: Subs,
     /// The last step back's target, while it's being made.
     step_target: Option<f64>,
+    /// The seek bar's thumbnails (for files whose length is known).
+    thumbs: Option<crate::thumbs::Thumbs>,
 }
 
 /// Where the UI runs: a window, or (for checks without a screen) an offscreen picture.
@@ -144,6 +146,8 @@ pub struct Ui {
     egui: egui::Context,
     settings: Settings,
     panel: PanelState,
+    /// The thumbnail shown over the seek bar: its texture, and which (time, generation).
+    thumb_tex: Option<(egui::TextureHandle, (u64, u64))>,
     media: Option<Media>,
     stats: Stats,
     error: Option<String>,
@@ -157,6 +161,8 @@ pub struct Ui {
     sent_compare: bool,
     /// The wipe line, as a fraction across the video.
     wipe: f32,
+    /// The key held down to see the original (all of it, unenhanced) while it's held.
+    hold: Option<winit::keyboard::PhysicalKey>,
     last_save: Instant,
     /// No sound at all (checks without a screen).
     audio_off: bool,
@@ -242,6 +248,13 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::DroppedFile(path) => {
                 ui.open(&path);
             }
+            // Let go of the key held for the original, whatever has the keyboard now.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released && ui.hold == Some(event.physical_key) =>
+            {
+                ui.release_hold();
+            }
+            WindowEvent::Focused(false) if ui.hold.is_some() => ui.release_hold(),
             WindowEvent::KeyboardInput { event, .. } if !response.consumed && !ui.egui.egui_wants_keyboard_input() => {
                 ui.key(&event);
                 if ui.quit {
@@ -312,6 +325,7 @@ impl Ui {
             egui,
             settings,
             panel: PanelState::default(),
+            thumb_tex: None,
             media: None,
             stats: Stats::default(),
             error: None,
@@ -322,6 +336,7 @@ impl Ui {
             sent_target: (0, 0),
             sent_compare: false,
             wipe: 0.5,
+            hold: None,
             last_save: Instant::now(),
             pending_target: None,
             screen: engine::Screen::default(),
@@ -403,6 +418,10 @@ impl Ui {
         let (sub_track, subs) = sub_track;
         let info = source.info();
         let wake = self.host.wake();
+        let thumbs = info.duration.filter(|&d| d > 2.0).map(|d| {
+            let wake = wake.clone();
+            crate::thumbs::Thumbs::start(path.to_path_buf(), d, info.aspect, move || wake(Wake::Engine))
+        });
         // The size it's shown at is sent once it's laid out, on the next redraw.
         let engine = engine::start(source, self.settings.enhance.clone(), None, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
@@ -440,6 +459,7 @@ impl Ui {
             sub2_track: None,
             subs,
             step_target: None,
+            thumbs,
         });
         self.settings.opened(path);
         let duration = self.media.as_ref().and_then(|m| m.info.duration);
@@ -663,8 +683,21 @@ impl Ui {
             self.keys = (self.settings.shortcuts.clone(), self.settings.shortcuts.map());
         }
         if let Some(&act) = self.keys.1.get(&chord) {
-            self.act(act);
+            if act == Act::HoldOriginal {
+                if !e.repeat && self.hold.is_none() {
+                    self.hold = Some(e.physical_key);
+                    self.say("Original (unenhanced) while held");
+                }
+            } else {
+                self.act(act);
+            }
         }
+        self.host.request_redraw();
+    }
+
+    fn release_hold(&mut self) {
+        self.hold = None;
+        self.osd = None;
         self.host.request_redraw();
     }
 
@@ -757,6 +790,16 @@ impl Ui {
                 self.say(text);
             }
             Act::Compare => s.compare = !s.compare,
+            // From a key, while it's held (see `key`); otherwise on and off.
+            Act::HoldOriginal => {
+                if self.hold.is_some() {
+                    self.release_hold();
+                } else {
+                    use winit::keyboard::{NativeKeyCode, PhysicalKey};
+                    self.hold = Some(PhysicalKey::Unidentified(NativeKeyCode::Unidentified));
+                    self.say("Original (unenhanced) while held");
+                }
+            }
             Act::Open => self.open_dialog(),
             Act::Screenshot => {
                 if self.media.is_some() {
@@ -970,6 +1013,21 @@ impl Ui {
         }
     }
 
+    /// The thumbnail for where the pointer's over the seek bar (as last drawn), as a
+    /// texture: (its time, the texture, its size).
+    fn thumb(&mut self) -> Option<(f64, egui::TextureId, egui::Vec2)> {
+        let at = self.panel.hover_at?;
+        let t = self.media.as_mut()?.thumbs.as_mut()?.get(at)?;
+        let key = (t.pts.to_bits(), t.width as u64);
+        if self.thumb_tex.as_ref().is_none_or(|(_, k)| *k != key) {
+            let image = egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.rgba);
+            let tex = self.egui.load_texture("thumbnail", image, egui::TextureOptions::LINEAR);
+            self.thumb_tex = Some((tex, key));
+        }
+        let (tex, _) = self.thumb_tex.as_ref()?;
+        Some((t.pts, tex.id(), egui::vec2(t.width as f32, t.height as f32)))
+    }
+
     pub fn redraw(&mut self) -> Result<()> {
         let started = Instant::now();
         self.take_frames();
@@ -988,6 +1046,7 @@ impl Ui {
         let mut pan_drag = egui::Vec2::ZERO;
         let mut wheel = (0.0f32, false);
         let osd = self.osd.as_ref().filter(|(_, t)| t.elapsed() < OSD_FOR).map(|(s, t)| (s.clone(), t.elapsed()));
+        let thumb = self.thumb();
         let output = {
             let view = panel::View {
                 video: self.media.as_ref().map(|m| &m.info),
@@ -1009,11 +1068,12 @@ impl Ui {
                 bars: self.media.as_ref().and_then(|m| m.frame.as_ref()).and_then(|f| f.bars),
                 has_sound: self.media.as_ref().is_some_and(|m| m.audio.is_some()),
                 display: self.display_state,
+                thumb,
             };
             let settings = &mut self.settings;
             let state = &mut self.panel;
             let wipe = self.wipe;
-            let compare = settings.compare;
+            let compare = settings.compare && self.hold.is_none();
             let enhanced = view.frame.is_some_and(|f| f.enhanced);
             self.egui.run_ui(raw, |ui| {
                 egui::Panel::bottom("controls").show(ui, |ui| {
@@ -1170,8 +1230,12 @@ impl Ui {
         }
 
         let primitives = self.egui.tessellate(output.shapes, ppp);
-        let wipe =
-            (self.settings.compare && self.rect.w > 0.0).then(|| (self.rect.x + self.rect.w * self.wipe).round());
+        // Held for the original: the wipe past the right edge, so it's all original.
+        let wipe = if self.hold.is_some() && self.rect.w > 0.0 {
+            Some(self.rect.x + self.rect.w + 8.0)
+        } else {
+            (self.settings.compare && self.rect.w > 0.0).then(|| (self.rect.x + self.rect.w * self.wipe).round())
+        };
         self.display.draw(&Frame {
             rect: self.rect,
             crop: self.crop,
@@ -1329,7 +1393,8 @@ impl Ui {
             self.pending_target = None;
         }
         // The original's made too when comparing, or for a screenshot that needs it.
-        let compare = self.settings.compare || self.pending_shot.iter().any(|k| k.needs_original());
+        let compare =
+            self.settings.compare || self.hold.is_some() || self.pending_shot.iter().any(|k| k.needs_original());
         if compare != self.sent_compare {
             m.engine.send(Command::Compare(compare));
             self.sent_compare = compare;

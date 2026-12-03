@@ -40,6 +40,7 @@ pub enum Act {
     Panel,
     Vsr,
     Compare,
+    HoldOriginal,
     Open,
     Screenshot,
     ZoomIn,
@@ -55,7 +56,7 @@ pub enum Act {
 }
 
 impl Act {
-    pub const ALL: [Act; 42] = [
+    pub const ALL: [Act; 43] = [
         Act::PlayPause,
         Act::BackSmall,
         Act::ForwardSmall,
@@ -86,6 +87,7 @@ impl Act {
         Act::Panel,
         Act::Vsr,
         Act::Compare,
+        Act::HoldOriginal,
         Act::Open,
         Act::Screenshot,
         Act::ZoomIn,
@@ -132,6 +134,7 @@ impl Act {
             Act::Panel => "Show / hide the panel",
             Act::Vsr => "VSR on / off",
             Act::Compare => "Before / after wipe",
+            Act::HoldOriginal => "Original while held",
             Act::Open => "Open a file",
             Act::Screenshot => "Screenshot",
             Act::ZoomIn => "Zoom in",
@@ -208,6 +211,7 @@ const SHARPSIGHT: &[(&str, Act)] = &[
     ("Tab", Act::Panel),
     ("E", Act::Vsr),
     ("C", Act::Compare),
+    ("O", Act::HoldOriginal),
     ("Ctrl+O", Act::Open),
     ("Ctrl+S", Act::Screenshot),
     ("Ctrl+=", Act::ZoomIn),

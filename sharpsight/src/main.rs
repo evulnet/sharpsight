@@ -17,6 +17,7 @@ mod shot;
 mod source;
 mod stats;
 mod subs;
+mod thumbs;
 mod tracks;
 
 use anyhow::Result;

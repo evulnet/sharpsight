@@ -274,41 +274,102 @@ pub mod ffmpeg {
             let frame_time = 1.0 / self.info.fps.max(1.0);
             let pts = f.pts.or(self.last_pts.map(|p| p + f.duration.unwrap_or(frame_time))).unwrap_or(self.start);
             self.last_pts = Some(pts);
-            let fmt = f.format;
-            let code = f.colour.effective_matrix(f.width, f.height);
-            let matrix = YuvMatrix::from_h273(code).unwrap_or_else(|| {
-                YuvMatrix::guess(f.width, f.height, f.colour.primaries == sharpsight_media::h273::primaries::BT2020)
-            });
-            let layout = Layout {
-                width: f.width,
-                height: f.height,
-                bytes: fmt.bytes_per_sample as u32,
-                bits: fmt.bit_depth as u32,
-                msb_aligned: fmt.msb_aligned,
-                chroma_shift: (fmt.chroma_shift_x as u32, fmt.chroma_shift_y as u32),
-                interleaved: fmt.interleaved_uv,
-                matrix,
-                full_range: f.colour.is_full_range(),
-                chroma_location: chroma(f.colour.chroma_location),
-                colours: Colours {
-                    primaries: Primaries::from_h273(f.colour.primaries)
-                        .unwrap_or_else(|| Primaries::guess(f.width, f.height)),
-                    transfer: Transfer::from_h273(f.colour.transfer),
-                    peak: hdr_peak(if f.hdr.is_empty() { &self.hdr } else { &f.hdr }),
-                },
-            };
-            let pitches = f.planes.iter().map(|p| p.pitch).collect();
-            let planes = match f.memory {
-                Memory::Cuda => Planes::Cuda { ptrs: f.planes.iter().map(|p| p.ptr).collect(), pitches },
-                Memory::Host => {
-                    Planes::Host { ptrs: f.planes.iter().map(|p| p.ptr as usize as *const u8).collect(), pitches }
+            Ok(picture(f, pts - self.start, &self.hdr))
+        }
+    }
+
+    /// A decoded frame as a picture at `pts` (from the file's start); `hdr`, the stream's
+    /// HDR metadata, for frames without their own.
+    fn picture(f: VideoFrame, pts: f64, hdr: &sharpsight_media::HdrMetadata) -> Picture {
+        let fmt = f.format;
+        let code = f.colour.effective_matrix(f.width, f.height);
+        let matrix = YuvMatrix::from_h273(code).unwrap_or_else(|| {
+            YuvMatrix::guess(f.width, f.height, f.colour.primaries == sharpsight_media::h273::primaries::BT2020)
+        });
+        let layout = Layout {
+            width: f.width,
+            height: f.height,
+            bytes: fmt.bytes_per_sample as u32,
+            bits: fmt.bit_depth as u32,
+            msb_aligned: fmt.msb_aligned,
+            chroma_shift: (fmt.chroma_shift_x as u32, fmt.chroma_shift_y as u32),
+            interleaved: fmt.interleaved_uv,
+            matrix,
+            full_range: f.colour.is_full_range(),
+            chroma_location: chroma(f.colour.chroma_location),
+            colours: Colours {
+                primaries: Primaries::from_h273(f.colour.primaries)
+                    .unwrap_or_else(|| Primaries::guess(f.width, f.height)),
+                transfer: Transfer::from_h273(f.colour.transfer),
+                peak: hdr_peak(if f.hdr.is_empty() { hdr } else { &f.hdr }),
+            },
+        };
+        let pitches = f.planes.iter().map(|p| p.pitch).collect();
+        let planes = match f.memory {
+            Memory::Cuda => Planes::Cuda { ptrs: f.planes.iter().map(|p| p.ptr).collect(), pitches },
+            Memory::Host => {
+                Planes::Host { ptrs: f.planes.iter().map(|p| p.ptr as usize as *const u8).collect(), pitches }
+            }
+        };
+        let (interlaced, tff) = (f.interlaced, f.top_field_first);
+        let mut p = Picture::new(pts, layout, planes, Box::new(f));
+        p.interlaced = interlaced;
+        p.top_field_first = tff;
+        p
+    }
+
+    /// Single pictures from anywhere in a file, quickly, for the seek bar's thumbnails: its
+    /// own reading of the file and its own decoder (on the GPU if there is one), from the
+    /// keyframe at or before the time asked for (not decoding on to it exactly).
+    pub struct Stills {
+        media: Media,
+        decoder: VideoDecoder,
+        stream: usize,
+        start: f64,
+        hdr: sharpsight_media::HdrMetadata,
+    }
+
+    impl Stills {
+        pub fn open(path: &Path) -> Result<Self> {
+            let media = Media::open(path)?;
+            let Some(stream) = media.best_stream(StreamKind::Video, None) else { bail!("there's no video in it") };
+            let vi = media.info().streams[stream].video.clone().context("the video stream has no picture size")?;
+            let mut opts = VideoDecoderOptions { extra_hw_frames: 0, threads: 2, ..Default::default() };
+            if let Ok(cuda) = sharpsight_cuda::Cuda::get() {
+                opts.cuda_context = Some(CudaContext(cuda.context()));
+            }
+            let decoder = VideoDecoder::new(&media, stream, &opts)?;
+            let start = media.info().start_time.unwrap_or(0.0);
+            Ok(Self { media, decoder, stream, start, hdr: vi.hdr })
+        }
+
+        /// The picture from the keyframe at or before `secs`, or None past the end.
+        pub fn at(&mut self, secs: f64) -> Result<Option<Picture>> {
+            self.media.seek(secs + self.start)?;
+            self.decoder.flush();
+            let mut sent_eof = false;
+            // However many packets it takes (bounded, for a broken file).
+            for _ in 0..5000 {
+                if let Some(f) = self.decoder.receive()? {
+                    let pts = f.pts.unwrap_or(secs + self.start) - self.start;
+                    return Ok(Some(picture(f, pts, &self.hdr)));
                 }
-            };
-            let (interlaced, tff) = (f.interlaced, f.top_field_first);
-            let mut p = Picture::new(pts - self.start, layout, planes, Box::new(f));
-            p.interlaced = interlaced;
-            p.top_field_first = tff;
-            Ok(p)
+                if self.decoder.finished() {
+                    return Ok(None);
+                }
+                if sent_eof {
+                    continue;
+                }
+                match self.media.read_packet()? {
+                    Some(p) if p.stream == self.stream => self.decoder.send(&p)?,
+                    Some(_) => {}
+                    None => {
+                        self.decoder.send_eof()?;
+                        sent_eof = true;
+                    }
+                }
+            }
+            Ok(None)
         }
     }
 
