@@ -3,6 +3,7 @@
 //! let programs make themselves the default; the user picks it there.
 
 /// The extensions offered for.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const EXTENSIONS: &[&str] = &[
     "3g2", "3gp", "asf", "avi", "divx", "flv", "m2t", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "mts", "ogm",
     "ogv", "rm", "rmvb", "ts", "vob", "webm", "wmv", "y4m",
