@@ -1341,6 +1341,16 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \
              so it adds little ringing. Nearly free, at any size.",
         );
+        ui.add(egui::Slider::new(&mut e.deband, 0.0..=1.0).text("Debanding")).on_hover_text(
+            "Smooths the steps compression leaves in skies, shadows and other soft gradients, \
+             before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
+             values smooth stronger steps, and at the top, faint texture too. 0 is off.",
+        );
+        ui.checkbox(&mut e.chroma_from_luma, "Sharper colour edges").on_hover_text(
+            "Most video keeps colour at half the size of brightness. On, colour is brought back to \
+             full size following the edges in the brightness, where the two line up, so red text or a \
+             coloured outline is as sharp as the rest. Off, it's smoothly scaled.",
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label("Output size");
             let scale = matches!(e.output, OutputSize::Scale(_));

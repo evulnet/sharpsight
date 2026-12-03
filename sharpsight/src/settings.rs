@@ -22,6 +22,10 @@ pub struct Enhance {
     pub hdr: Hdr,
     /// Contrast-adaptive sharpening as it's drawn, 0 (none) to 1.
     pub sharpen: f32,
+    /// Subsampled colour (4:2:0 and 4:2:2) sharpened along luma's edges as it's upsampled.
+    pub chroma_from_luma: bool,
+    /// Smoothing of banding in gradients, 0 (off) to 1.
+    pub deband: f32,
     /// Frames made in between the video's, up to the display's refresh rate.
     pub frame_gen: FrameGen,
     /// The best VSR level (and frame generation quality) the GPU keeps up with, chosen as
@@ -65,6 +69,8 @@ impl Default for Enhance {
             output: OutputSize::Fit,
             hdr: Hdr::default(),
             sharpen: 0.0,
+            chroma_from_luma: true,
+            deband: 0.0,
             frame_gen: FrameGen::default(),
             auto: false,
         }

@@ -37,6 +37,12 @@ pub struct Bench {
     /// these qualities instead: low, medium, high.
     #[arg(long, value_delimiter = ',')]
     pub frame_gen: Vec<String>,
+    /// Colour upsampled along luma's edges as it's converted.
+    #[arg(long)]
+    pub cfl: bool,
+    /// Debanding as it's converted, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    pub deband: f32,
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -126,6 +132,20 @@ fn run_inner(args: Bench) -> Result<()> {
         }
         return Ok(());
     }
+    // Converting alone, the same frame over and over (decoding's not in it).
+    {
+        source.seek(0.0).context("rewinding")?;
+        let Some(first) = next_picture(&mut source)? else { bail!("the video has no frames") };
+        convert(&mut conv, &first, &stream, &args)?;
+        let mut times = Vec::with_capacity(args.frames);
+        for _ in 0..args.frames.max(1) {
+            let t = Instant::now();
+            convert(&mut conv, &first, &stream, &args)?;
+            times.push(t.elapsed());
+        }
+        let (mean, p95) = stats(&mut times);
+        println!("{:<20} {w}x{h}  {:6.2} ms/frame (95% under {:6.2})", "convert", ms(mean), ms(p95));
+    }
     for mode in modes {
         let (ow, oh) = match args.size {
             _ if !mode.scales() => (w, h),
@@ -135,7 +155,7 @@ fn run_inner(args: Bench) -> Result<()> {
         // Rewind and convert the first frame, so VSR is built on the plane it'll read.
         source.seek(0.0).context("rewinding")?;
         let Some(first) = next_picture(&mut source)? else { bail!("the video has no frames") };
-        convert(&mut conv, &first, &stream)?;
+        convert(&mut conv, &first, &stream, &args)?;
         let input = conv.rgba.as_ref().expect("converted");
         let output = Plane::new(sdk.cuda, ow, oh)?;
         let started = Instant::now();
@@ -154,7 +174,7 @@ fn run_inner(args: Bench) -> Result<()> {
         for i in 0..args.frames.max(1) {
             let Some(p) = pic.take().map_or_else(|| next_picture(&mut source), |p| Ok(Some(p)))? else { break };
             let t = Instant::now();
-            if convert(&mut conv, &p, &stream)? {
+            if convert(&mut conv, &p, &stream, &args)? {
                 bail!("the video changed size part-way");
             }
             sr.run()?;
@@ -212,7 +232,7 @@ fn time_frame_gen(
     let mut times = Vec::with_capacity(args.frames);
     for i in 0..args.frames.max(3) {
         let Some(p) = next_picture(source)? else { break };
-        convert(conv, &p, stream)?;
+        convert(conv, &p, stream, args)?;
         previous.copy_from(&current, stream)?;
         current.copy_from(conv.rgba.as_ref().expect("converted"), stream)?;
         stream.sync()?;
@@ -261,17 +281,15 @@ fn next_picture(source: &mut FfmpegSource) -> Result<Option<Picture>> {
 
 /// Converts `pic` into the converter's RGBA plane, finished before returning. True if the
 /// plane was made anew.
-fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream) -> Result<bool> {
+fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream, args: &Bench) -> Result<bool> {
     let (ptrs, pitches, _) = conv.upload(pic, stream)?;
-    let fresh = conv.convert(
-        &pic.layout,
-        &ptrs,
-        &pitches,
-        stream,
-        &sharpsight_cuda::kernels::Target::SDR,
-        crate::engine::Pixel::Rgba8,
-        pic.layout.colours,
-    )?;
+    let target = sharpsight_cuda::kernels::Target {
+        chroma_from_luma: if args.cfl { 1.0 } else { 0.0 },
+        deband: args.deband,
+        ..sharpsight_cuda::kernels::Target::SDR
+    };
+    let fresh =
+        conv.convert(&pic.layout, &ptrs, &pitches, stream, &target, crate::engine::Pixel::Rgba8, pic.layout.colours)?;
     stream.sync()?;
     Ok(fresh)
 }

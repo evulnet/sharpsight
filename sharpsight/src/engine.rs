@@ -85,6 +85,7 @@ impl Screen {
                 peak,
                 sdr_white: white,
                 tone_map: self.tone_map,
+                ..Target::SDR
             };
             return if vsr {
                 (t(Primaries::Bt2020, Transfer::Pq), Encoding::Pq)
@@ -98,6 +99,7 @@ impl Screen {
             peak: self.sdr_white,
             sdr_white: self.sdr_white,
             tone_map: self.tone_map,
+            ..Target::SDR
         };
         (t, if colours.transfer == Transfer::Srgb { Encoding::Srgb } else { Encoding::Gamma })
     }
@@ -950,12 +952,14 @@ pub struct Converter {
     /// Host pictures' planes, uploaded.
     uploads: Vec<(DeviceBuffer, usize)>,
     pub rgba: Option<Plane>,
+    /// Luma under each chroma sample, for chroma from luma.
+    proxy: Option<DeviceBuffer>,
     frame: u32,
 }
 
 impl Converter {
     pub fn new(cuda: &'static Cuda) -> Result<Self> {
-        Ok(Self { cuda, kernels: Kernels::get(cuda)?, uploads: Vec::new(), rgba: None, frame: 0 })
+        Ok(Self { cuda, kernels: Kernels::get(cuda)?, uploads: Vec::new(), rgba: None, proxy: None, frame: 0 })
     }
 
     /// Queues the copy of a CPU-decoded picture's planes to the GPU, returning where its
@@ -1013,6 +1017,7 @@ impl Converter {
             full_range: l.full_range,
             chroma_location: l.chroma_location,
             colours: l.colours,
+            proxy: 0,
         }
     }
 
@@ -1035,7 +1040,18 @@ impl Converter {
             self.rgba = Some(Plane::with_pixel(self.cuda, w, h, pixel)?);
         }
         let rgba = self.rgba.as_ref().expect("just made");
-        let yuv = YuvPicture { colours, ..Self::picture(&l, ptrs, pitches) };
+        let mut yuv = YuvPicture { colours, ..Self::picture(&l, ptrs, pitches) };
+        if target.chroma_from_luma > 0.0 && l.chroma_shift != (0, 0) {
+            let bytes = Kernels::proxy_bytes(&yuv);
+            if self.proxy.as_ref().is_none_or(|b| b.len() < bytes) {
+                self.proxy = Some(DeviceBuffer::new(self.cuda, bytes)?);
+            }
+            let proxy = self.proxy.as_ref().expect("just made").ptr();
+            // SAFETY: the planes stay valid till the stream's synced; the buffer's ours, big
+            // enough, and kept while the conversion after this on the stream reads it.
+            unsafe { self.kernels.luma_proxy(stream, &yuv, proxy)? };
+            yuv.proxy = proxy;
+        }
         self.frame = self.frame.wrapping_add(1);
         // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours,
         // w x h at its depth.
@@ -1247,7 +1263,13 @@ impl Gpu {
         } else {
             g.measured_ready = None;
         }
-        let (colour_target, encoding) = self.screen.target(&colours, vsr);
+        let (mut colour_target, encoding) = self.screen.target(&colours, vsr);
+        // Colour brought to full size is part of showing the video at all; debanding
+        // changes it, so it's an enhancement.
+        colour_target.chroma_from_luma = if enhance.chroma_from_luma { 1.0 } else { 0.0 };
+        if enhance.enabled {
+            colour_target.deband = enhance.deband;
+        }
         let stage = ColourStage::plan(&colours, &colour_target);
         // RTX HDR: SDR video, made HDR for an HDR display. It takes 8-bit only.
         let sdr_to_hdr = enhance.enabled
@@ -1255,7 +1277,8 @@ impl Gpu {
             && g.sdk.is_ok()
             && !colours.transfer.is_hdr()
             && self.screen.hdr.is_some();
-        let deep = l.bits > 8 || stage.is_some();
+        // Debanded gradients have steps finer than 8 bits: they're kept, or dithered.
+        let deep = l.bits > 8 || stage.is_some() || colour_target.deband > 0.0;
         let pixel = match (deep && !sdr_to_hdr, vsr) {
             (false, _) => Pixel::Rgba8,
             (true, true) => Pixel::Rgb10a2,

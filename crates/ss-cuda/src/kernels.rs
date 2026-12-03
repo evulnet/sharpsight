@@ -352,13 +352,24 @@ pub struct Target {
     pub sdr_white: f32,
     /// Tone map HDR above `peak` (off clips it).
     pub tone_map: bool,
+    /// How far subsampled chroma follows luma's edges, 0 (plain Catmull-Rom) to 1.
+    pub chroma_from_luma: f32,
+    /// Debanding strength, 0 (off) to 1.
+    pub deband: f32,
 }
 
 impl Target {
     /// An ordinary SDR monitor: BT.709, with HDR brought down to SDR white (203 nits, as
     /// BT.2408 puts HDR's diffuse white).
-    pub const SDR: Target =
-        Target { primaries: Primaries::Bt709, transfer: None, peak: 203.0, sdr_white: 203.0, tone_map: true };
+    pub const SDR: Target = Target {
+        primaries: Primaries::Bt709,
+        transfer: None,
+        peak: 203.0,
+        sdr_white: 203.0,
+        tone_map: true,
+        chroma_from_luma: 0.0,
+        deband: 0.0,
+    };
 }
 
 /// A picture's colours: what its RGB means.
@@ -397,6 +408,8 @@ pub struct YuvPicture {
     pub full_range: bool,
     pub chroma_location: ChromaLocation,
     pub colours: Colours,
+    /// For chroma from luma: where [`Kernels::luma_proxy`] put its floats (0: none).
+    pub proxy: DevicePtr,
 }
 
 /// The kernels' `Yuv` (kernels/convert.cu): the same fields, in the same order.
@@ -429,7 +442,11 @@ struct YuvArgs {
     dst_peak: f32,
     hlg_peak: f32,
     out_scale: f32,
-    pad: f32,
+    cfl: f32,
+    deband: f32,
+    deband_range: i32,
+    seed: u32,
+    proxy: u64,
 }
 
 /// The kernels' colour stage, for `colours` shown on `target`: None when there's nothing
@@ -559,9 +576,25 @@ impl YuvPicture {
             dst_peak: stage.and_then(|s| s.tone_map).map_or(0.0, |t| t.1),
             hlg_peak: stage.map_or(1000.0, |s| s.hlg_peak),
             out_scale: stage.map_or(1.0, |s| s.out_scale),
-            pad: 0.0,
+            cfl: target.chroma_from_luma.clamp(0.0, 1.0),
+            deband: deband_threshold(target.deband),
+            deband_range: deband_range(self.height),
+            seed: 0,
+            proxy: self.proxy,
         }
     }
+}
+
+/// The difference (0 to 1 of the range) under which debanding takes neighbours to be one
+/// gradient, for a strength of 0 to 1: from one 8-bit step and a bit (the bands themselves)
+/// to four, which smooths soft texture too.
+fn deband_threshold(strength: f32) -> f32 {
+    if strength <= 0.0 { 0.0 } else { (1.2 + 2.8 * strength.min(1.0)) / 255.0 }
+}
+
+/// How far away debanding looks, pixels: bands are wide, and wider in bigger pictures.
+fn deband_range(height: u32) -> i32 {
+    ((16.0 * height as f32 / 1080.0).round() as i32).clamp(6, 32)
 }
 
 /// The blocks [`Kernels::measure_pq`] measures, across and down.
@@ -598,6 +631,7 @@ pub struct Kernels {
     yuv_to_rgb10a2: Function,
     yuv_to_rgba8_thumb: Function,
     measure_pq: Function,
+    luma_proxy: Function,
     _convert: Module,
 }
 
@@ -616,6 +650,7 @@ impl Kernels {
             yuv_to_rgb10a2: convert.function("yuv_to_rgb10a2")?,
             yuv_to_rgba8_thumb: convert.function("yuv_to_rgba8_thumb")?,
             measure_pq: convert.function("measure_pq")?,
+            luma_proxy: convert.function("luma_proxy")?,
             _convert: convert,
         })
     }
@@ -637,8 +672,9 @@ impl Kernels {
     ) -> Result<()> {
         let mut a = src.args(target);
         let (mut out, mut pitch) = (out, out_pitch as i32);
-        // Deep sources, and colours that had to be worked on, land between 8-bit steps.
-        let mut dither: f32 = if src.bits > 8 || a.manage != 0 { 1.0 } else { 0.0 };
+        // Deep sources, colours that had to be worked on and debanded gradients land
+        // between 8-bit steps.
+        let mut dither: f32 = if src.bits > 8 || a.manage != 0 || a.deband > 0.0 { 1.0 } else { 0.0 };
         let mut frame = frame;
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch), arg(&mut dither), arg(&mut frame)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
@@ -661,7 +697,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut a = src.args(target);
         let (mut out, mut pitch) = (out, out_pitch as i32);
-        let mut dither: f32 = if src.bits > 10 || a.manage != 0 { 1.0 } else { 0.0 };
+        let mut dither: f32 = if src.bits > 10 || a.manage != 0 || a.deband > 0.0 { 1.0 } else { 0.0 };
         let mut frame = frame;
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch), arg(&mut dither), arg(&mut frame)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
@@ -685,6 +721,28 @@ impl Kernels {
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
         unsafe { self.yuv_to_rgbaf16.launch_2d(stream, src.width, src.height, &mut args) }
+    }
+
+    /// The bytes [`luma_proxy`](Self::luma_proxy) writes for `src`: a float for each chroma
+    /// sample.
+    pub fn proxy_bytes(src: &YuvPicture) -> usize {
+        let (sx, sy) = src.chroma_shift;
+        (src.width.div_ceil(1 << sx) * src.height.div_ceil(1 << sy)) as usize * 4
+    }
+
+    /// Works out, into `out`, the luma where each of `src`'s chroma samples sits, for
+    /// chroma from luma to read (set [`YuvPicture::proxy`] to it).
+    ///
+    /// # Safety
+    /// `src`'s planes, and `out` ([`proxy_bytes`](Self::proxy_bytes) or more), must stay
+    /// valid until the stream gets past this.
+    pub unsafe fn luma_proxy(&self, stream: &Stream, src: &YuvPicture, out: DevicePtr) -> Result<()> {
+        let mut a = src.args(&Target::SDR);
+        let mut out = out;
+        let (sx, sy) = src.chroma_shift;
+        let mut args = [arg(&mut a), arg(&mut out)];
+        // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
+        unsafe { self.luma_proxy.launch_2d(stream, src.width.div_ceil(1 << sx), src.height.div_ceil(1 << sy), &mut args) }
     }
 
     /// Measures how bright `src` (PQ) is into `out`: two 32-bit floats, the largest 8x8
@@ -790,8 +848,9 @@ mod tests {
 
     #[test]
     fn kernel_args_layout() {
-        // Must match the CUDA struct: 3 pointers, 8 ints, 15 floats, 4 ints, 15 floats.
-        assert_eq!(std::mem::size_of::<YuvArgs>(), 192);
+        // Must match the CUDA struct: 3 pointers, 8 ints, 15 floats, 4 ints, 16 floats,
+        // 2 ints, 4 bytes' padding and a pointer.
+        assert_eq!(std::mem::size_of::<YuvArgs>(), 216);
     }
 
     #[test]

@@ -1880,6 +1880,12 @@ pub struct Screenshot {
     /// Sharpening, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     sharpen: f32,
+    /// Debanding, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    deband: f32,
+    /// Colour upsampled smoothly, not along luma's edges.
+    #[arg(long)]
+    no_cfl: bool,
     /// RTX HDR on (for SDR video on an HDR display).
     #[arg(long)]
     rtx_hdr: bool,
@@ -1967,6 +1973,8 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.enabled = !a.off;
     settings.enhance.hdr.enabled = a.rtx_hdr;
     settings.enhance.sharpen = a.sharpen;
+    settings.enhance.deband = a.deband;
+    settings.enhance.chroma_from_luma = !a.no_cfl;
     settings.enhance.auto = a.auto;
     settings.variable_refresh = a.vrr;
     settings.passthrough = a.passthrough;
