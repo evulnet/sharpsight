@@ -73,6 +73,8 @@ impl Default for Enhance {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Family {
+    /// Chosen for each video from its bitrate (see [`Family::guess`]).
+    Auto,
     /// VSR's default: upscaling that also cleans up compression.
     Standard,
     /// For clean sources (Blu-ray remuxes, lossless): keeps fine detail and grain.
@@ -84,10 +86,12 @@ pub enum Family {
 }
 
 impl Family {
-    pub const ALL: [Family; 4] = [Family::Standard, Family::HighBitrate, Family::Streaming, Family::Bicubic];
+    pub const ALL: [Family; 5] =
+        [Family::Auto, Family::Standard, Family::HighBitrate, Family::Streaming, Family::Bicubic];
 
     pub fn label(self) -> &'static str {
         match self {
+            Family::Auto => "Auto",
             Family::Standard => "Standard",
             Family::HighBitrate => "High bitrate",
             Family::Streaming => "Streaming",
@@ -97,6 +101,10 @@ impl Family {
 
     pub fn hint(self) -> &'static str {
         match self {
+            Family::Auto => {
+                "Chosen for each video from how much data it has for its size, frame rate and codec: \
+                 Streaming for heavily compressed video, High bitrate for clean sources, Standard between."
+            }
             Family::Standard => "VSR's default: upscales and cleans up compression artefacts.",
             Family::HighBitrate => "For clean sources (Blu-ray, high-bitrate files): keeps fine detail and film grain.",
             Family::Streaming => {
@@ -116,6 +124,45 @@ impl Family {
         }
     }
 
+    /// The source type for a video, and why: from its bits per pixel per frame, made
+    /// comparable across codecs by how much more each packs in than H.264.
+    /// For example, 1080p24 H.264 at 25 Mb/s (a Blu-ray) is 0.5; a 5 Mb/s stream of the same
+    /// is 0.1; 1080p30 AV1 at 2 Mb/s is 0.03 by bits, 0.06 as H.264 would need.
+    pub fn guess(codec: &str, bits_per_pixel: Option<f64>) -> (Family, String) {
+        // Mastering, intra-only and lossless codecs: clean, whatever the rate.
+        const CLEAN: [&str; 14] = [
+            "prores", "dnxhd", "dnxhr", "ffv1", "rawvideo", "huffyuv", "ffvhuff", "utvideo", "v210", "v410", "cfhd",
+            "magicyuv", "r210", "jpeg2000",
+        ];
+        if CLEAN.contains(&codec) {
+            return (Family::HighBitrate, format!("{codec} is a mastering codec"));
+        }
+        let Some(bpp) = bits_per_pixel.filter(|b| b.is_finite() && *b > 0.0) else {
+            return (Family::Standard, "the file doesn't say its bitrate".into());
+        };
+        // How many times H.264's efficiency each has, roughly.
+        let k = match codec {
+            "av1" => 1.9,
+            "hevc" | "vvc" => 1.6,
+            "vp9" => 1.5,
+            "h264" => 1.0,
+            "vc1" | "wmv3" | "vp8" => 0.8,
+            "mpeg4" | "msmpeg4v3" | "msmpeg4v2" => 0.7,
+            "mpeg2video" => 0.5,
+            "mpeg1video" | "h263" | "mjpeg" => 0.4,
+            _ => 1.0,
+        };
+        let h264 = bpp * k;
+        let family = if h264 < STREAMING_BELOW {
+            Family::Streaming
+        } else if h264 >= HIGH_BITRATE_FROM {
+            Family::HighBitrate
+        } else {
+            Family::Standard
+        };
+        (family, format!("{h264:.2} bits a pixel, as H.264 would need"))
+    }
+
     /// Which of `levels` a level runs as.
     pub fn step(self, level: Level) -> usize {
         let levels = self.levels();
@@ -126,6 +173,12 @@ impl Family {
         self.levels()[self.step(level)].1
     }
 }
+
+/// Bits per pixel per frame, as H.264, below which video counts as heavily compressed
+/// (a 5 Mb/s stream of 1080p24 is about 0.1; YouTube's 1080p30 about 0.06), and from which as
+/// clean (a Blu-ray is about 0.5; a 10 Mb/s web copy 0.2).
+const STREAMING_BELOW: f64 = 0.12;
+const HIGH_BITRATE_FROM: f64 = 0.3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,14 +191,15 @@ pub struct Upscale {
 
 impl Default for Upscale {
     fn default() -> Self {
-        Self { family: Family::Standard, level: Level::High, strength: 1.0 }
+        Self { family: Family::Auto, level: Level::High, strength: 1.0 }
     }
 }
 
 impl Upscale {
     pub fn mode(&self) -> Mode {
         match self.family {
-            Family::Standard => Mode::Standard(self.level),
+            // Resolved before it gets this far (see `Family::guess`).
+            Family::Auto | Family::Standard => Mode::Standard(self.level),
             Family::HighBitrate => Mode::HighBitrate(self.level),
             Family::Streaming => Mode::Streaming(self.level),
             Family::Bicubic => Mode::Bicubic,
@@ -330,6 +384,9 @@ pub struct Settings {
     /// due, so the display refreshes then, rather than at its own fixed rate.
     pub variable_refresh: bool,
     /// In full screen, switch the display to a refresh rate that fits the video's frame rate.
+    /// A source type chosen by hand carries on to the next videos (it becomes the profile's),
+    /// rather than being for that video only.
+    pub source_carries_on: bool,
     /// The panel's folded details: about the picture, and time by stage.
     pub show_details: bool,
     pub show_stages: bool,
@@ -430,6 +487,9 @@ pub struct FileProfile {
     pub name: String,
     /// When, as a count (bigger is later).
     pub used: u64,
+    /// The source type chosen for this video by hand, over the profile's Auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Family>,
 }
 
 /// Where a file was left.
@@ -680,10 +740,27 @@ impl Settings {
     }
 
     /// Remembers `video` is played with the profile in use.
+    /// The source type chosen by hand for `video`, if one was.
+    pub fn file_source(&self, video: &Path) -> Option<Family> {
+        self.file_profiles.get(&*video.to_string_lossy())?.source
+    }
+
+    /// Remembers (or with None, forgets) the source type chosen by hand for `video`.
+    pub fn set_file_source(&mut self, video: &Path, source: Option<Family>) {
+        let key = video.to_string_lossy().into_owned();
+        if !self.file_profiles.contains_key(&key) {
+            self.played_with_profile(video);
+        }
+        if let Some(f) = self.file_profiles.get_mut(&key) {
+            f.source = source;
+        }
+    }
+
     pub fn played_with_profile(&mut self, video: &Path) {
         let used = self.file_profiles.values().map(|f| f.used).max().unwrap_or(0) + 1;
-        self.file_profiles
-            .insert(video.to_string_lossy().into_owned(), FileProfile { name: self.profile.clone(), used });
+        let key = video.to_string_lossy().into_owned();
+        let source = self.file_profiles.get(&key).and_then(|f| f.source);
+        self.file_profiles.insert(key, FileProfile { name: self.profile.clone(), used, source });
         while self.file_profiles.len() > RESUME_KEPT {
             let Some(oldest) = self.file_profiles.iter().min_by_key(|(_, f)| f.used).map(|(k, _)| k.clone()) else {
                 break;
@@ -751,6 +828,7 @@ impl Default for Settings {
             resume: true,
             variable_refresh: false,
             match_refresh: false,
+            source_carries_on: false,
             show_details: false,
             show_stages: false,
             passthrough: false,
@@ -817,6 +895,51 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bits per pixel per frame for a bitrate at 1080p, 24 fps.
+    fn bpp_1080p24(mbps: f64) -> Option<f64> {
+        Some(mbps * 1e6 / (1920.0 * 1080.0 * 24.0))
+    }
+
+    #[test]
+    fn source_type_is_guessed_from_the_bitrate() {
+        // A Blu-ray: about 25 Mb/s of H.264.
+        assert_eq!(Family::guess("h264", bpp_1080p24(25.0)).0, Family::HighBitrate);
+        // A typical stream: 5 Mb/s, or 2 of AV1 (worth about 3.8 of H.264).
+        assert_eq!(Family::guess("h264", bpp_1080p24(5.0)).0, Family::Streaming);
+        assert_eq!(Family::guess("av1", bpp_1080p24(2.0)).0, Family::Streaming);
+        // Between: 10 Mb/s of H.264, or 8 of HEVC.
+        assert_eq!(Family::guess("h264", bpp_1080p24(10.0)).0, Family::Standard);
+        assert_eq!(Family::guess("hevc", bpp_1080p24(8.0)).0, Family::Standard);
+        // A UHD Blu-ray: 4K24 HEVC at 60 Mb/s.
+        let uhd = 60e6 / (3840.0 * 2160.0 * 24.0);
+        assert_eq!(Family::guess("hevc", Some(uhd)).0, Family::HighBitrate);
+        // A DVD: 720x480 MPEG-2 at 6 Mb/s, 30 fps; plenty of bits, but MPEG-2's.
+        assert_eq!(Family::guess("mpeg2video", Some(6e6 / (720.0 * 480.0 * 29.97))).0, Family::Standard);
+        // Mastering codecs whatever the rate, and Standard when nothing's known.
+        assert_eq!(Family::guess("prores", None).0, Family::HighBitrate);
+        assert_eq!(Family::guess("h264", None).0, Family::Standard);
+        assert_eq!(Family::guess("h264", Some(f64::NAN)).0, Family::Standard);
+    }
+
+    #[test]
+    fn a_videos_own_source_type_is_kept() {
+        let mut s = Settings::default();
+        let a = Path::new("a.mkv");
+        s.played_with_profile(a);
+        assert_eq!(s.file_source(a), None);
+        s.set_file_source(a, Some(Family::Streaming));
+        // Played again later: still its own.
+        s.played_with_profile(a);
+        assert_eq!(s.file_source(a), Some(Family::Streaming));
+        s.set_file_source(a, None);
+        assert_eq!(s.file_source(a), None);
+        // Chosen for a video not yet remembered.
+        let b = Path::new("b.mkv");
+        s.set_file_source(b, Some(Family::HighBitrate));
+        assert_eq!(s.file_source(b), Some(Family::HighBitrate));
+        assert_eq!(Settings::default().enhance.upscale.family, Family::Auto);
+    }
 
     #[test]
     fn streaming_has_two_levels() {

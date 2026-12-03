@@ -50,6 +50,17 @@ pub enum Action {
     RenameProfile(String),
     /// The profile in use deleted.
     DeleteProfile,
+    /// The source type for the open video, over the profile's Auto (None: back to Auto).
+    SourceType(Option<Family>),
+}
+
+/// The open video's source type, when the profile leaves it to Auto.
+#[derive(Debug, Clone)]
+pub struct SourceView {
+    /// Chosen by hand for this video.
+    pub chosen: Option<Family>,
+    /// What Auto makes of it, and why.
+    pub guess: (Family, String),
 }
 
 /// What the panel shows that isn't a setting.
@@ -89,6 +100,7 @@ pub struct View<'a> {
     pub thumb: Option<(f64, egui::TextureId, egui::Vec2)>,
     /// The panel's showing (docked, or over the video in full screen).
     pub panel_open: bool,
+    pub source: Option<SourceView>,
 }
 
 /// What the window's display is, as last looked at.
@@ -1273,22 +1285,53 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         ui.add_space(6.0);
         ui.label(RichText::new("Upscaling").strong());
+        // With the profile on Auto and a video open, a choice here is for this video only.
+        let per_video = e.upscale.family == Family::Auto && v.source.is_some() && !s.source_carries_on;
+        let (shown, hint) = match &v.source {
+            Some(src) if per_video => match src.chosen {
+                Some(f) => (Some(f), format!("{} Chosen for this video; others get Auto.", f.hint())),
+                None => (None, format!("Auto: {}, from {}.", src.guess.0.label(), src.guess.1)),
+            },
+            _ => (Some(e.upscale.family), e.upscale.family.hint().to_string()),
+        };
+        // The family the controls below are for.
+        let family = match (&v.source, shown) {
+            (_, Some(f)) if f != Family::Auto => f,
+            (Some(src), _) => src.guess.0,
+            _ => Family::Standard,
+        };
         ui.horizontal(|ui| {
             ui.label("Source type").on_hover_text(
                 "What the video is like, so VSR is tuned for it: compressed, clean (high bitrate) or \
                  streamed. Or no AI at all, to compare against.",
             );
-            egui::ComboBox::from_id_salt("family").selected_text(e.upscale.family.label()).show_ui(ui, |ui| {
+            let text = match shown {
+                Some(f) => f.label().to_string(),
+                None => format!("Auto ({})", family.label()),
+            };
+            egui::ComboBox::from_id_salt("family").selected_text(text).show_ui(ui, |ui| {
                 for f in Family::ALL {
-                    ui.selectable_value(&mut e.upscale.family, f, f.label()).on_hover_text(f.hint());
+                    let on = shown.unwrap_or(Family::Auto) == f;
+                    if ui.selectable_label(on, f.label()).on_hover_text(f.hint()).clicked() && !on {
+                        if per_video {
+                            actions.push(Action::SourceType((f != Family::Auto).then_some(f)));
+                        } else {
+                            e.upscale.family = f;
+                        }
+                    }
                 }
             });
         });
-        ui.label(RichText::new(e.upscale.family.hint()).weak().small());
-        if e.upscale.family != Family::Bicubic {
+        ui.label(RichText::new(hint).weak().small());
+        ui.checkbox(&mut s.source_carries_on, "Keep a type I choose for the next videos").on_hover_text(
+            "Off: a source type chosen by hand is for that video only, and the rest get Auto. On: it \
+             carries on to every video after it (a playlist or a folder of the same kind), until Auto is \
+             chosen again.",
+        );
+        if family != Family::Bicubic {
             // Auto chooses the level (shown above).
             if !e.auto {
-                level_slider(ui, &mut e.upscale.level, e.upscale.family)
+                level_slider(ui, &mut e.upscale.level, family)
                     .on_hover_text("Higher levels clean up more and cost more GPU time.");
             }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))

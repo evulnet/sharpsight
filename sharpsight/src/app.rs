@@ -18,7 +18,7 @@ use crate::engine::{self, Command, EngineEvent, FrameInfo};
 use crate::panel::{self, Action, PanelState};
 use crate::player::Player;
 use crate::render::{Display, Frame, Rect};
-use crate::settings::{ASPECTS, Enhance, SPEEDS, Settings, ZOOM, delay_label, speed_label};
+use crate::settings::{ASPECTS, Enhance, Family, SPEEDS, Settings, ZOOM, delay_label, speed_label};
 use crate::shortcuts::{Act, Chord};
 use crate::shot::ShotKind;
 use crate::source::{Source, VideoInfo, ffmpeg::FfmpegSource};
@@ -654,7 +654,15 @@ impl Ui {
         });
         // The size it's shown at is sent once it's laid out, on the next redraw.
         let share = self.display.sharer.clone();
-        let engine = engine::start(source, self.settings.enhance.clone(), None, share, move || wake(Wake::Engine));
+        let enhance = resolved(&self.settings, path, &info);
+        if self.settings.enhance.upscale.family == Family::Auto || self.settings.file_source(path).is_some() {
+            log::info!(
+                "source type: {} ({})",
+                enhance.upscale.family.label(),
+                source_reason(&self.settings, path, &info)
+            );
+        }
+        let engine = engine::start(source, enhance.clone(), None, share, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
         engine.send(Command::Deinterlace(self.settings.deinterlace));
         self.sent_deint = Some(self.settings.deinterlace);
@@ -670,7 +678,7 @@ impl Ui {
         player.clock.set_speed(self.settings.speed);
         player.clock.run(true);
         engine.send(Command::Play(true));
-        self.sent_enhance = Some(self.settings.enhance.clone());
+        self.sent_enhance = Some(enhance);
         self.sent_target = (0, 0);
         self.pending_target = None;
         self.sent_compare = self.settings.compare;
@@ -1370,6 +1378,10 @@ impl Ui {
                 display: self.display_state,
                 thumb,
                 panel_open,
+                source: self.media.as_ref().map(|m| panel::SourceView {
+                    chosen: self.settings.file_source(&m.path),
+                    guess: Family::guess(&m.info.codec_name, m.info.bits_per_pixel),
+                }),
             };
             let settings = &mut self.settings;
             let state = &mut self.panel;
@@ -1549,6 +1561,14 @@ impl Ui {
                 Action::RenameProfile(name) => {
                     if self.settings.rename_profile(&name) {
                         self.say(format!("Profile renamed: {name}"));
+                    }
+                }
+                Action::SourceType(f) => {
+                    if let Some(m) = &self.media {
+                        let path = m.path.clone();
+                        self.settings.set_file_source(&path, f);
+                        let label = f.map_or("Auto".to_string(), |f| format!("{} for this video", f.label()));
+                        self.say(format!("Source type: {label}"));
                     }
                 }
                 Action::DeleteProfile => {
@@ -1788,9 +1808,10 @@ impl Ui {
             self.sent_screen = Some(self.screen);
             changed = true;
         }
-        if self.sent_enhance.as_ref() != Some(&self.settings.enhance) {
-            m.engine.send(Command::Enhance(self.settings.enhance.clone()));
-            self.sent_enhance = Some(self.settings.enhance.clone());
+        let enhance = resolved(&self.settings, &m.path, &m.info);
+        if self.sent_enhance.as_ref() != Some(&enhance) {
+            m.engine.send(Command::Enhance(enhance.clone()));
+            self.sent_enhance = Some(enhance);
             changed = true;
         }
         if self.sent_deint != Some(self.settings.deinterlace) {
@@ -2060,4 +2081,23 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     crate::enginetest::save_png(&a.png, w, h, &px)?;
     println!("saved {w}x{h}");
     Ok(())
+}
+
+/// The settings as the engine gets them for this video: with the source type the video
+/// was given by hand, or for Auto, the one its bitrate suggests.
+fn resolved(settings: &Settings, path: &Path, info: &VideoInfo) -> Enhance {
+    let mut e = settings.enhance.clone();
+    if e.upscale.family == Family::Auto {
+        e.upscale.family =
+            settings.file_source(path).unwrap_or_else(|| Family::guess(&info.codec_name, info.bits_per_pixel).0);
+    }
+    e
+}
+
+/// Why `resolved` chose the source type it did.
+fn source_reason(settings: &Settings, path: &Path, info: &VideoInfo) -> String {
+    match settings.file_source(path) {
+        Some(_) => "chosen for this video".into(),
+        None => Family::guess(&info.codec_name, info.bits_per_pixel).1,
+    }
 }

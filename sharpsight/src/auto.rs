@@ -45,7 +45,9 @@ pub struct Situation {
 /// The choices, best first.
 fn ladder(s: &Situation) -> Vec<Choice> {
     let levels: &[Level] = match s.family {
-        Family::Standard | Family::HighBitrate => &[Level::Ultra, Level::High, Level::Medium, Level::Low],
+        Family::Auto | Family::Standard | Family::HighBitrate => {
+            &[Level::Ultra, Level::High, Level::Medium, Level::Low]
+        }
         // Streaming only has two (Low and High round to them).
         Family::Streaming => &[Level::Ultra, Level::Medium],
         Family::Bicubic => &[Level::High],

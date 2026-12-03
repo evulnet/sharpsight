@@ -90,6 +90,11 @@ pub struct VideoInfo {
     pub duration: Option<f64>,
     /// "H.264 (High)".
     pub codec: String,
+    /// FFmpeg's short name for it: "h264".
+    pub codec_name: String,
+    /// The video's bits for each pixel of each frame, from its bitrate (or, where the file
+    /// doesn't give that, the file's less its other streams').
+    pub bits_per_pixel: Option<f64>,
 }
 
 pub enum Next {
@@ -227,6 +232,14 @@ pub mod ffmpeg {
                 let end = last_time(&mut media, stream);
                 end.map(|e| e - start).filter(sane)
             });
+            let bits = si.bit_rate.or_else(|| {
+                let all = media.info().bit_rate?;
+                let others: u64 =
+                    media.info().streams.iter().filter(|s| s.index != stream).filter_map(|s| s.bit_rate).sum();
+                all.checked_sub(others).filter(|&b| b > 0)
+            });
+            let pixels = vi.width as f64 * vi.height as f64 * fps;
+            let bits_per_pixel = bits.map(|b| b as f64 / pixels).filter(|b| b.is_finite());
             let info = VideoInfo {
                 width: vi.width,
                 height: vi.height,
@@ -235,6 +248,8 @@ pub mod ffmpeg {
                 fps,
                 duration,
                 codec,
+                codec_name: si.codec.clone(),
+                bits_per_pixel,
             };
             let mut streams = vec![(stream, Role::Active)];
             streams.extend(
