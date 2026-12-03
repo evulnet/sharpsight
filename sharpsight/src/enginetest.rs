@@ -24,6 +24,9 @@ pub struct EngineTest {
     size: String,
     #[arg(long)]
     off: bool,
+    /// The upscaling mode, as bench takes it: standard-high, streaming-medium, bicubic...
+    #[arg(long, value_parser = crate::bench::parse_mode)]
+    upscale: Option<sharpsight_vfx::Mode>,
     #[arg(long)]
     denoise: bool,
     #[arg(long)]
@@ -61,6 +64,21 @@ pub fn run(a: EngineTest) -> Result<()> {
     let info = source.info();
     println!("video {}x{} {:.3} fps {} aspect {:.3}", info.width, info.height, info.fps, info.codec, info.aspect);
     let mut enhance = Enhance { enabled: !a.off, output: OutputSize::Fit, ..Enhance::default() };
+    if let Some(m) = a.upscale {
+        use crate::settings::Family;
+        use sharpsight_vfx::Mode;
+        let (family, level) = match m {
+            Mode::Standard(l) => (Family::Standard, Some(l)),
+            Mode::HighBitrate(l) => (Family::HighBitrate, Some(l)),
+            Mode::Streaming(l) => (Family::Streaming, Some(l)),
+            Mode::Bicubic => (Family::Bicubic, None),
+            Mode::Denoise(_) | Mode::Deblur(_) => anyhow::bail!("--upscale takes an upscaling mode"),
+        };
+        enhance.upscale.family = family;
+        if let Some(l) = level {
+            enhance.upscale.level = l;
+        }
+    }
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;
     }
