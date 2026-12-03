@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use sharpsight_vfx::{Level, Mode, Sdk, Stream, SuperRes};
+use sharpsight_vfx::{FrameGen, FrameGenQuality, Level, Mode, Sdk, Stream, SuperRes};
 
 use crate::engine::{Converter, Plane, read_back};
 use crate::source::ffmpeg::FfmpegSource;
@@ -33,6 +33,10 @@ pub struct Bench {
     /// Save the first frame, and each mode's result, as PNGs in this folder.
     #[arg(long)]
     pub png: Option<PathBuf>,
+    /// Time frame generation (an in-between of each two frames, at the video's size) at
+    /// these qualities instead: low, medium, high.
+    #[arg(long, value_delimiter = ',')]
+    pub frame_gen: Vec<String>,
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -113,6 +117,15 @@ fn run_inner(args: Bench) -> Result<()> {
     let mut saved_source = false;
     let mut conv = Converter::new(sdk.cuda)?;
     let stream = std::sync::Arc::new(Stream::new(sdk.cuda)?);
+    if !args.frame_gen.is_empty() {
+        for q in &args.frame_gen {
+            let Some(quality) = FrameGenQuality::parse(q) else {
+                bail!("frame generation qualities are low, medium and high")
+            };
+            time_frame_gen(sdk, &mut source, &mut conv, &stream, quality, &args)?;
+        }
+        return Ok(());
+    }
     for mode in modes {
         let (ow, oh) = match args.size {
             _ if !mode.scales() => (w, h),
@@ -176,6 +189,62 @@ fn run_inner(args: Bench) -> Result<()> {
             DecodePath::Gpu => "straight from NVDEC on the GPU".to_string(),
             DecodePath::Cpu { reason } => format!("through the CPU ({reason})"),
         }
+    );
+    Ok(())
+}
+
+fn time_frame_gen(
+    sdk: &'static Sdk,
+    source: &mut FfmpegSource,
+    conv: &mut Converter,
+    stream: &std::sync::Arc<Stream>,
+    quality: FrameGenQuality,
+    args: &Bench,
+) -> Result<()> {
+    source.seek(0.0).context("rewinding")?;
+    let info = source.info();
+    let plane = || Plane::new(sdk.cuda, info.width, info.height);
+    let (previous, current, output) = (plane()?, plane()?, plane()?);
+    let started = Instant::now();
+    let mut fg =
+        FrameGen::new(sdk, previous.view(sdk)?, current.view(sdk)?, output.view(sdk)?, quality, stream.clone())?;
+    let load = started.elapsed();
+    let mut times = Vec::with_capacity(args.frames);
+    for i in 0..args.frames.max(3) {
+        let Some(p) = next_picture(source)? else { break };
+        convert(conv, &p, stream)?;
+        previous.copy_from(&current, stream)?;
+        current.copy_from(conv.rgba.as_ref().expect("converted"), stream)?;
+        stream.sync()?;
+        if i == 0 {
+            continue;
+        }
+        let t = Instant::now();
+        fg.run_at(0.5)?;
+        stream.sync()?;
+        if i > 1 {
+            times.push(t.elapsed());
+        }
+        if i == 1
+            && let Some(dir) = &args.png
+        {
+            std::fs::create_dir_all(dir)?;
+            let name = |n: &str| dir.join(format!("framegen-{}-{n}.png", quality.name().to_lowercase()));
+            save(&name("0"), sdk, stream, &previous)?;
+            save(&name("half"), sdk, stream, &output)?;
+            save(&name("1"), sdk, stream, &current)?;
+        }
+    }
+    drop(fg);
+    let (mean, p95) = stats(&mut times);
+    println!(
+        "framegen-{:<10} {}x{}  {:6.2} ms/frame (95% under {:6.2}), loading {:.0} ms",
+        quality.name().to_lowercase(),
+        info.width,
+        info.height,
+        ms(mean),
+        ms(p95),
+        ms(load)
     );
     Ok(())
 }

@@ -387,3 +387,81 @@ mod tests {
         assert!(!Mode::Deblur(Level::Low).scales());
     }
 }
+
+/// How hard Video Frame Generation works at its in-between frames: its `Mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum FrameGenQuality {
+    Low,
+    Medium,
+    High,
+}
+
+impl FrameGenQuality {
+    pub const ALL: [FrameGenQuality; 3] = [FrameGenQuality::Low, FrameGenQuality::Medium, FrameGenQuality::High];
+
+    /// From "low", "medium" or "high".
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|q| q.name().eq_ignore_ascii_case(s))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FrameGenQuality::Low => "Low",
+            FrameGenQuality::Medium => "Medium",
+            FrameGenQuality::High => "High",
+        }
+    }
+}
+
+/// Video Frame Generation: a frame in between two others, all RGBA8 or all RGB10A2, one
+/// size, in CUDA memory.
+pub struct FrameGen {
+    effect: Effect,
+    previous: Image,
+    current: Image,
+    output: Image,
+    quality: FrameGenQuality,
+}
+
+impl FrameGen {
+    /// Makes in-betweens of the frames in `previous` (t = 0) and `current` (t = 1) into
+    /// `output`, which it keeps.
+    pub fn new(
+        sdk: &'static Sdk,
+        previous: Image,
+        current: Image,
+        output: Image,
+        quality: FrameGenQuality,
+        stream: Arc<Stream>,
+    ) -> Result<Self> {
+        let size = |i: &Image| (i.width(), i.height(), i.is_rgb10a2());
+        if size(&previous) != size(&output) || size(&current) != size(&output) {
+            bail!("frame generation's frames are all one size and format");
+        }
+        keep_ngx_running(sdk);
+        let effect = Effect::new(sdk, "VideoFrameGeneration", stream)?;
+        let mut f = Self { effect, previous, current, output, quality };
+        f.effect.set_u32("InputWidth", f.output.width())?;
+        f.effect.set_u32("InputHeight", f.output.height())?;
+        f.effect.set_u32("Mode", quality as u32)?;
+        f.effect.set_image("SrcImage0", &mut f.previous)?;
+        f.effect.set_image("SrcImage1", &mut f.current)?;
+        f.effect.set_image("DstImage0", &mut f.output)?;
+        f.effect.load()?;
+        if let Some(info) = f.effect.info() {
+            log::debug!("VideoFrameGeneration: {info}");
+        }
+        Ok(f)
+    }
+
+    pub fn quality(&self) -> FrameGenQuality {
+        self.quality
+    }
+
+    /// Queues the frame at `t` (between 0 and 1) into the output.
+    pub fn run_at(&mut self, t: f32) -> Result<()> {
+        self.effect.set_u32("FrameMultiplier", 0)?;
+        self.effect.set_f32("Timestep", t.clamp(0.001, 0.999))?;
+        self.effect.run()
+    }
+}

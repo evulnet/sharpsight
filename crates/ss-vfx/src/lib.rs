@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 pub use sharpsight_cuda::{Cuda, Stream};
 
-pub use effect::{Effect, Level, Mode, SuperRes, TrueHdr, TrueHdrTuning};
+pub use effect::{Effect, FrameGen, FrameGenQuality, Level, Mode, SuperRes, TrueHdr, TrueHdrTuning};
 pub use image::{Colour, Image, Matrix, Pixels};
 
 /// The SDK, loaded.

@@ -52,6 +52,12 @@ pub struct EngineTest {
     /// Deinterlace without motion compensation.
     #[arg(long)]
     no_mc: bool,
+    /// Frame generation, at this quality: low, medium or high.
+    #[arg(long)]
+    frame_gen: Option<String>,
+    /// The display's refresh rate, Hz (for frame generation).
+    #[arg(long, default_value_t = 120.0)]
+    hz: f64,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
@@ -82,8 +88,14 @@ pub fn run(a: EngineTest) -> Result<()> {
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;
     }
+    if let Some(q) = &a.frame_gen {
+        enhance.frame_gen.enabled = true;
+        enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
+            .ok_or_else(|| anyhow::anyhow!("--frame-gen takes low, medium or high"))?;
+    }
     let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), None, || {});
     engine.send(Command::Compare(a.compare));
+    engine.send(Command::Screen(engine::Screen { refresh_hz: a.hz, ..Default::default() }));
     let mode = match a.deint.as_str() {
         "off" => crate::settings::DeintMode::Off,
         "always" => crate::settings::DeintMode::Always,
@@ -115,7 +127,9 @@ pub fn run(a: EngineTest) -> Result<()> {
         while let Ok(ev) = engine.events.try_recv() {
             match ev {
                 EngineEvent::Frame(out) => {
-                    stats.processed(out.info.stages);
+                    if !out.generated {
+                        stats.processed(out.info.stages);
+                    }
                     made += 1;
                     if let Some(p) = last_pts.replace(out.pts)
                         && !out.refresh
@@ -207,7 +221,7 @@ pub fn run(a: EngineTest) -> Result<()> {
             let f =
                 |t: Option<crate::stats::Timing>| t.map_or("-".to_string(), |t| format!("{:.2}/{:.2}", t.mean, t.p95));
             println!(
-                "pos {:7.3} fps {:5.1} | decode {} upload {} convert {} restore {} upscale {} readback {} | gpu {} | dropped {} late {}",
+                "pos {:7.3} fps {:5.1} | decode {} upload {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
                 player.position(),
                 s.fps,
                 f(s.decode),
@@ -216,10 +230,14 @@ pub fn run(a: EngineTest) -> Result<()> {
                 f(s.restore),
                 f(s.upscale),
                 f(s.readback),
+                f(s.framegen),
                 f(s.gpu),
                 stats.dropped,
                 stats.late
             );
+            if let Some(n) = last_info.as_ref().and_then(|i| i.framegen.as_deref()) {
+                println!("  frame generation: {n}");
+            }
             if let Some(i) = &last_info {
                 println!(
                     "  {:?} | {} | {} | out {}x{} | vsr error {:?} | fields {} ms {}, {} fps",

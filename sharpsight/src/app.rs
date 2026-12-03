@@ -80,6 +80,16 @@ pub enum Host {
 }
 
 impl Host {
+    /// The display's refresh rate, Hz (SHARPSIGHT_TEST_HZ without a window; else 60).
+    fn refresh_hz(&self) -> f64 {
+        let window = match self {
+            Host::Window { window, .. } => window.current_monitor().and_then(|m| m.refresh_rate_millihertz()),
+            Host::Headless { .. } => None,
+        };
+        let test = std::env::var("SHARPSIGHT_TEST_HZ").ok().and_then(|v| v.parse::<f64>().ok());
+        window.map(|mhz| mhz as f64 / 1000.0).or(test).filter(|hz| *hz >= 20.0).unwrap_or(60.0)
+    }
+
     fn request_redraw(&self) {
         if let Host::Window { window, .. } = self {
             window.request_redraw();
@@ -181,7 +191,8 @@ pub struct Ui {
     screen: engine::Screen,
     display_state: panel::DisplayState,
     sent_screen: Option<engine::Screen>,
-    screen_checked: Option<Instant>,
+    /// When the display was last looked at, and the playing speed then.
+    screen_checked: Option<(Instant, f64)>,
     /// A message over the video, and when it was put up.
     osd: Option<(String, Instant)>,
     /// The keys, as last worked out from the settings.
@@ -1031,7 +1042,10 @@ impl Ui {
         while let Ok(ev) = m.engine.events.try_recv() {
             match ev {
                 EngineEvent::Frame(out) => {
-                    self.stats.processed(out.info.stages);
+                    // An in-between's timings are the real frame's after it.
+                    if !out.generated {
+                        self.stats.processed(out.info.stages);
+                    }
                     // What's done about fields changed (film found, say): said over the video.
                     let was = m.frame.as_ref().map(|f| f.fields.clone());
                     if was.is_some_and(|w| w != out.info.fields)
@@ -1462,10 +1476,11 @@ impl Ui {
     /// Looks at the display (every couple of seconds, or `now`): whether it's in HDR mode,
     /// how bright it is, and so how HDR video's to be shown.
     fn check_screen(&mut self, now: bool) {
-        if !now && self.screen_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        let speed = self.settings.speed;
+        if !now && self.screen_checked.is_some_and(|(t, s)| t.elapsed() < Duration::from_secs(2) && s == speed) {
             return;
         }
-        self.screen_checked = Some(Instant::now());
+        self.screen_checked = Some((Instant::now(), speed));
         let o = self.settings.hdr_output;
         let info = match std::env::var("SHARPSIGHT_TEST_HDR").ok().and_then(|v| v.parse::<f32>().ok()) {
             // Checks without an HDR display: as if there were one.
@@ -1502,6 +1517,8 @@ impl Ui {
             tone_map: o.tone_map,
             measure: o.measure,
             sdr_white: o.sdr_white,
+            // Played faster, each frame's on screen for fewer refreshes.
+            refresh_hz: self.host.refresh_hz() / self.settings.speed.max(0.1),
         };
     }
 
@@ -1589,6 +1606,13 @@ pub struct Screenshot {
     /// RTX HDR on (for SDR video on an HDR display).
     #[arg(long)]
     rtx_hdr: bool,
+    /// Frame generation at this quality (low, medium, high), for a display of
+    /// SHARPSIGHT_TEST_HZ (60 if unset).
+    #[arg(long)]
+    frame_gen: Option<String>,
+    /// VSR's level: low, medium, high or ultra.
+    #[arg(long)]
+    level: Option<String>,
     /// Play the sound too (muted), so the picture follows its clock.
     #[arg(long)]
     audio: bool,
@@ -1657,6 +1681,17 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.enabled = !a.off;
     settings.enhance.hdr.enabled = a.rtx_hdr;
     settings.enhance.sharpen = a.sharpen;
+    if let Some(q) = &a.frame_gen {
+        settings.enhance.frame_gen.enabled = true;
+        settings.enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
+            .ok_or_else(|| anyhow::anyhow!("--frame-gen takes low, medium or high"))?;
+    }
+    if let Some(l) = &a.level {
+        settings.enhance.upscale.level = crate::bench::parse_mode(&format!("standard-{l}"))
+            .ok()
+            .and_then(|m| m.level())
+            .ok_or_else(|| anyhow::anyhow!("--level takes low, medium, high or ultra"))?;
+    }
     let mut ui = Ui::headless(size, settings)?;
     ui.audio_off = !a.audio;
     ui.force_mute = true;
@@ -1706,12 +1741,17 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
             }
             println!("{t:.1}s: done, position was {was:?}");
         }
+        let drew = Instant::now();
         ui.redraw()?;
         if a.paused && !paused && started.elapsed().as_secs_f64() > a.after * 0.5 {
             ui.toggle_play();
             paused = true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        // Drawn about as often as the display it stands for refreshes (less the drawing).
+        let frame = 1.0 / ui.host.refresh_hz();
+        if let Some(rest) = std::time::Duration::from_secs_f64(frame).checked_sub(drew.elapsed()) {
+            std::thread::sleep(rest);
+        }
     }
     // A couple more so the panel's readouts settle on the last state.
     for _ in 0..3 {

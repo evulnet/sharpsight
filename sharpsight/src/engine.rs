@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvPicture};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
-use sharpsight_vfx::{Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
+use sharpsight_vfx::{FrameGen, FrameGenQuality, Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
 
 use crate::deint::{Fields, Frame, Src};
 use crate::interop::{SharedBuffer, Sharer};
@@ -60,11 +60,13 @@ pub struct Screen {
     pub measure: bool,
     /// For SDR displays: the HDR brightness shown as white, nits.
     pub sdr_white: f32,
+    /// Pictures it shows a second (its refresh rate), over the playing speed.
+    pub refresh_hz: f64,
 }
 
 impl Default for Screen {
     fn default() -> Self {
-        Self { hdr: None, tone_map: true, measure: true, sdr_white: 203.0 }
+        Self { hdr: None, tone_map: true, measure: true, sdr_white: 203.0, refresh_hz: 60.0 }
     }
 }
 
@@ -223,6 +225,8 @@ pub struct Stages {
     /// RTX HDR.
     pub hdr: Option<f32>,
     pub readback: f32,
+    /// Frame generation, for all the in-betweens made after this frame (with their copies).
+    pub framegen: Option<f32>,
 }
 
 impl Stages {
@@ -234,6 +238,7 @@ impl Stages {
             + self.upscale.unwrap_or(0.0)
             + self.hdr.unwrap_or(0.0)
             + self.readback
+            + self.framegen.unwrap_or(0.0)
     }
 }
 
@@ -273,6 +278,10 @@ pub struct FrameInfo {
     pub enhanced: bool,
     /// Black bars found, when they're looked for.
     pub bars: Option<crate::crop::Bars>,
+    /// Frames made between this and the one before (0 when there's no frame generation).
+    pub generated: u32,
+    /// What frame generation's doing, or why it isn't, when it's on.
+    pub framegen: Option<String>,
 }
 
 pub struct Output {
@@ -282,6 +291,8 @@ pub struct Output {
     pub refresh: bool,
     pub slot: Slot,
     pub info: FrameInfo,
+    /// An in-between made by frame generation (its info is the next real frame's).
+    pub generated: bool,
 }
 
 pub enum Event_ {
@@ -535,9 +546,12 @@ impl Engine {
                 if self.last.as_ref().is_some_and(|p| (p.pts - pts).abs() < 1e-3) {
                     self.refresh = true;
                 } else {
-                    // The held picture is a later one (decoded ahead before pausing).
+                    // The held picture is a later one (decoded ahead before pausing), and
+                    // so is anything decoded since.
                     self.last = None;
                     self.ended = false;
+                    self.pending.clear();
+                    self.held = None;
                     self.forget_fields();
                     self.source.seek(pts).context("seeking")?;
                     self.refresh = true;
@@ -658,7 +672,9 @@ impl Engine {
             }
             let want_new = (self.playing || self.last.is_none() || self.steps > 0) && !self.ended;
             let redo = self.refresh && !self.playing && self.last.is_some();
-            if !want_new && !redo || self.slots_out >= SLOTS || self.target.is_none() {
+            let slots =
+                SLOTS + 2 * (self.enhance.frame_gen.multiplier(self.fps, self.gpu.screen.refresh_hz) as usize - 1);
+            if !want_new && !redo || self.slots_out >= slots || self.target.is_none() {
                 if let Flow::Quit = self.drain(Some(Duration::from_millis(20)))? {
                     return Ok(());
                 }
@@ -745,19 +761,37 @@ impl Engine {
             let slot = self.spare.pop().unwrap_or_default();
             let path = self.source.path();
             self.find_bars(&frame);
-            let (slot, mut info) =
-                self.gpu.process(&frame, slot, &self.enhance, target, self.compare, decode_ms, path)?;
+            let run = Run {
+                compare: self.compare,
+                decode_ms,
+                path,
+                playing: self.playing && !is_refresh,
+                frame_time: frame.rate.map_or(1.0 / self.fps.max(1.0), |r| 1.0 / r.max(1.0)),
+            };
+            let (slot, mut info, between) =
+                self.gpu.process(&frame, slot, &self.enhance, target, &run, &mut self.spare)?;
             info.bars = self.bars.as_ref().map(|b| b.bars);
             if let Some(p) = std::env::var_os("SHARPSIGHT_DUMP_LUMA") {
                 crate::deint::dump_luma(&frame, std::path::Path::new(&p))?;
             }
-            self.slots_out += 1;
-            let out = Output { pts: frame.pts, serial: self.serial, refresh: is_refresh, slot, info };
-            // Kept without its timing, so a refresh doesn't count it again.
+            // All for the serial they were made for: a seek or refresh while they're sent
+            // makes the rest stale too.
+            let serial = self.serial;
+            let pts = frame.pts;
+            // Kept without its timing, so a refresh doesn't count it again. Kept before the
+            // in-betweens go, so a refresh while they do finds it.
             self.last = Some(Frame { deint_ms: None, ..frame });
             if !self.playing && want_new {
                 self.steps = self.steps.saturating_sub(1);
             }
+            for (at, slot) in between {
+                self.slots_out += 1;
+                let info = info.clone();
+                let out = Output { pts: at, serial, refresh: false, slot, info, generated: true };
+                self.send(EngineEvent::Frame(Box::new(out)))?;
+            }
+            self.slots_out += 1;
+            let out = Output { pts, serial, refresh: is_refresh, slot, info, generated: false };
             self.send(EngineEvent::Frame(Box::new(out)))?;
             if let Flow::Quit = self.drain(None)? {
                 return Ok(());
@@ -817,6 +851,21 @@ impl Plane {
         // dropped before it (they're rebuilt together).
         unsafe { Image::view(sdk, self.buf.ptr(), self.width, self.height, self.pitch as u32, self.pixel.vfx()) }
     }
+
+    /// Queues a copy of `other` (the same size and pixels) into this.
+    pub fn copy_from(&self, other: &Plane, stream: &Stream) -> Result<()> {
+        if (self.width, self.height, self.pixel) != (other.width, other.height, other.pixel) {
+            anyhow::bail!("copying between planes of different sizes");
+        }
+        let copy = Copy2d {
+            src: other.buf.mem(other.pitch),
+            dst: self.buf.mem(self.pitch),
+            row_bytes: self.width as usize * self.pixel.bytes(),
+            rows: self.height as usize,
+        };
+        // SAFETY: both ours, the same size.
+        unsafe { copy.enqueue(stream) }
+    }
 }
 
 /// RTX HDR on one picture (`key`: the input's memory and size), into a 10-bit PQ plane.
@@ -849,6 +898,29 @@ struct Gpu {
     meter: PeakMeter,
     /// Frames go to the display in memory shared with it, while that works.
     share: Option<Arc<Sharer>>,
+}
+
+/// About the frame being processed, beyond the frame itself.
+struct Run {
+    compare: bool,
+    decode_ms: f32,
+    path: DecodePath,
+    /// Playing on (not paused, nor redoing a frame): in-betweens are wanted.
+    playing: bool,
+    /// Seconds between the video's frames.
+    frame_time: f64,
+}
+
+/// Frame generation for one size, pixel format and quality, and the last two frames.
+struct FrameGenPass {
+    key: (u32, u32, Pixel, FrameGenQuality),
+    // Before the planes it has views of.
+    effect: FrameGen,
+    previous: Plane,
+    current: Plane,
+    out: Plane,
+    /// The time of the frame in `current`, if there's one.
+    at: Option<f64>,
 }
 
 /// Turns decoded pictures into RGBA in CUDA memory: uploading those decoded on the CPU,
@@ -981,6 +1053,9 @@ struct GpuState {
     count: u64,
     /// The SDK passes' times as last measured, ms: restore, upscale, RTX HDR.
     pass_ms: [f32; 3],
+    frame_gen: Option<FrameGenPass>,
+    /// Frame generation couldn't be started like this, and why.
+    frame_gen_failed: Option<((u32, u32, Pixel, FrameGenQuality), String)>,
 }
 
 /// The SDK's passes are timed (by waiting for the GPU either side) one frame in this many;
@@ -1002,6 +1077,8 @@ impl GpuState {
             measured_ready: None,
             count: 0,
             pass_ms: [0.0; 3],
+            frame_gen: None,
+            frame_gen_failed: None,
             cuda,
             sdk,
             stream,
@@ -1038,17 +1115,18 @@ fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(
 }
 
 impl Gpu {
-    #[allow(clippy::too_many_arguments)]
+    /// Makes `frame` ready to show in `slot`, with any in-betweens before it (their times,
+    /// and slots from `spare`).
     fn process(
         &mut self,
         frame: &Frame,
         mut slot: Slot,
         enhance: &Enhance,
         target: (u32, u32),
-        compare: bool,
-        decode_ms: f32,
-        path: DecodePath,
-    ) -> Result<(Slot, FrameInfo)> {
+        run: &Run,
+        spare: &mut Vec<Slot>,
+    ) -> Result<(Slot, FrameInfo, Vec<(f64, Slot)>)> {
+        let (compare, decode_ms, path) = (run.compare, run.decode_ms, run.path.clone());
         if self.state.is_none() && self.failed.is_none() {
             match GpuState::new() {
                 Ok(s) => self.state = Some(s),
@@ -1288,6 +1366,88 @@ impl Gpu {
         ev[5].record(&stream)?;
         stream.sync()?;
 
+        // Frame generation, after everything else: in-betweens of the last frame and this.
+        let multiplier = if enhance.enabled {
+            enhance.frame_gen.multiplier(1.0 / run.frame_time, self.screen.refresh_hz)
+        } else {
+            1
+        };
+        let mut between = Vec::new();
+        let mut framegen_ms = None;
+        let framegen = if !enhance.enabled || !enhance.frame_gen.enabled {
+            g.frame_gen = None;
+            None
+        } else if multiplier < 2 {
+            g.frame_gen = None;
+            Some(format!(
+                "off: the display shows {:.0} pictures a second, no more than the video has",
+                self.screen.refresh_hz
+            ))
+        } else if last.pixel == Pixel::RgbaF16 {
+            g.frame_gen = None;
+            Some("off: it takes 8- or 10-bit frames, and these are 16-bit float".into())
+        } else if let Some(sdk) = g.sdk.as_ref().ok().copied() {
+            let key = (last.width, last.height, last.pixel, enhance.frame_gen.quality);
+            if g.frame_gen.as_ref().is_none_or(|f| f.key != key)
+                && g.frame_gen_failed.as_ref().is_none_or(|(k, _)| *k != key)
+            {
+                g.frame_gen = None;
+                match build_frame_gen(sdk, &stream, key) {
+                    Ok(f) => {
+                        g.frame_gen = Some(f);
+                        g.frame_gen_failed = None;
+                    }
+                    Err(e) => {
+                        log::warn!("frame generation: {e:#}");
+                        g.frame_gen_failed = Some((key, format!("{e:#}")));
+                    }
+                }
+            }
+            match &mut g.frame_gen {
+                Some(f) => {
+                    let started = Instant::now();
+                    f.previous.copy_from(&f.current, &stream)?;
+                    f.current.copy_from(last, &stream)?;
+                    let before = f.at.replace(frame.pts);
+                    let gap = before.map(|b| frame.pts - b);
+                    // Only between frames that follow each other (not across a seek).
+                    if run.playing
+                        && !compare
+                        && let (Some(b), Some(gap)) = (before, gap)
+                        && gap > 0.0
+                        && gap < run.frame_time * 2.5
+                    {
+                        for k in 1..multiplier {
+                            let t = k as f64 / multiplier as f64;
+                            f.effect.run_at(t as f32)?;
+                            let mut s = spare.pop().unwrap_or_default();
+                            let mut rgba = read_back(g.cuda, &stream, &f.out, s.enhanced.take(), &mut self.share)?;
+                            rgba.encoding = shown_encoding;
+                            s.enhanced = Some(rgba);
+                            s.source = None;
+                            between.push((b + gap * t, s));
+                        }
+                    }
+                    stream.sync()?;
+                    if !between.is_empty() {
+                        framegen_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+                    }
+                    let fps = 1.0 / run.frame_time;
+                    Some(format!(
+                        "{multiplier}x, {:.0} to {:.0} fps, {} quality",
+                        fps,
+                        fps * multiplier as f64,
+                        enhance.frame_gen.quality.name()
+                    ))
+                }
+                None => {
+                    Some(format!("couldn't start: {}", g.frame_gen_failed.as_ref().map_or("?", |(_, e)| e.as_str())))
+                }
+            }
+        } else {
+            Some("needs NVIDIA's SDK: run setup".into())
+        };
+
         let ms = |a: usize, b: usize| ev[b].since(&ev[a]).unwrap_or(0.0);
         let stages = Stages {
             decode: decode_ms,
@@ -1298,6 +1458,7 @@ impl Gpu {
             upscale: ran_upscale.then(|| ms(3, 4).max(upscale_cpu)),
             hdr: hdr_cpu.map(|c| ms(4, 6).max(c)),
             readback: ms(6, 5),
+            framegen: framegen_ms,
         };
         let format = format!(
             "{} {} {}",
@@ -1348,9 +1509,24 @@ impl Gpu {
             rebuilt,
             enhanced: !shown_is_source,
             bars: None,
+            generated: between.len() as u32,
+            framegen,
         };
-        Ok((slot, info))
+        Ok((slot, info, between))
     }
+}
+
+fn build_frame_gen(
+    sdk: &'static Sdk,
+    stream: &Arc<Stream>,
+    key: (u32, u32, Pixel, FrameGenQuality),
+) -> Result<FrameGenPass> {
+    let (w, h, pixel, quality) = key;
+    let plane = || Plane::with_pixel(sdk.cuda, w, h, pixel);
+    let (previous, current, out) = (plane()?, plane()?, plane()?);
+    let effect = FrameGen::new(sdk, previous.view(sdk)?, current.view(sdk)?, out.view(sdk)?, quality, stream.clone())
+        .with_context(|| format!("starting frame generation at {w}x{h}"))?;
+    Ok(FrameGenPass { key, effect, previous, current, out, at: None })
 }
 
 fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: ChainKey, e: &Enhance) -> Result<Chain> {
@@ -1424,7 +1600,6 @@ pub fn mode_label(m: Mode) -> String {
     }
 }
 
-/// Queues a copy of `plane` into page-locked memory (reusing `reuse` if it fits).
 /// Copies `plane` out for the display: into memory shared with it (`share`, dropped if
 /// that fails), or else system memory. `reuse` is a previous frame's, kept if it fits.
 pub fn read_back(

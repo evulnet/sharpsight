@@ -22,6 +22,35 @@ pub struct Enhance {
     pub hdr: Hdr,
     /// Contrast-adaptive sharpening as it's drawn, 0 (none) to 1.
     pub sharpen: f32,
+    /// Frames made in between the video's, up to the display's refresh rate.
+    pub frame_gen: FrameGen,
+}
+
+/// Video Frame Generation: in-between frames, as many as the display has room for (60 fps
+/// on a 120 Hz display gets one between each two; 24 on 144 Hz, five).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrameGen {
+    pub enabled: bool,
+    pub quality: sharpsight_vfx::FrameGenQuality,
+}
+
+impl Default for FrameGen {
+    fn default() -> Self {
+        Self { enabled: false, quality: sharpsight_vfx::FrameGenQuality::Medium }
+    }
+}
+
+impl FrameGen {
+    /// How many frames to show for each of the video's (1: none made), for video of `fps`
+    /// on a display of `hz` (refreshes a second, for the speed it's played at).
+    pub fn multiplier(&self, fps: f64, hz: f64) -> u32 {
+        if !self.enabled || fps <= 0.0 || hz <= 0.0 {
+            return 1;
+        }
+        // A little slack, so 59.94 fps doubles on a 120 Hz display.
+        ((hz / fps) * 1.002).floor().clamp(1.0, 8.0) as u32
+    }
 }
 
 impl Default for Enhance {
@@ -33,6 +62,7 @@ impl Default for Enhance {
             output: OutputSize::Fit,
             hdr: Hdr::default(),
             sharpen: 0.0,
+            frame_gen: FrameGen::default(),
         }
     }
 }
@@ -184,7 +214,8 @@ impl Enhance {
     /// The same VSR settings, whether or not enhancement is on (presets don't hold RTX HDR's,
     /// which are kept as they are when one's chosen).
     pub fn same_as(&self, other: &Enhance) -> bool {
-        let vsr = |e: &Enhance| Enhance { enabled: true, hdr: Hdr::default(), ..e.clone() };
+        let vsr =
+            |e: &Enhance| Enhance { enabled: true, hdr: Hdr::default(), frame_gen: FrameGen::default(), ..e.clone() };
         vsr(self) == vsr(other)
     }
 }
@@ -613,5 +644,19 @@ mod tests {
                 assert_ne!(a.enhance, b.enhance, "{} and {}", a.name, b.name);
             }
         }
+    }
+
+    #[test]
+    fn frame_gen_fills_the_refresh_rate() {
+        let f = FrameGen { enabled: true, ..FrameGen::default() };
+        assert_eq!(f.multiplier(60.0, 120.0), 2);
+        assert_eq!(f.multiplier(59.94, 120.0), 2);
+        // Near enough: a frame dropped every few seconds beats none made.
+        assert_eq!(f.multiplier(60.0, 119.88), 2);
+        assert_eq!(f.multiplier(24.0, 144.0), 6);
+        assert_eq!(f.multiplier(23.976, 60.0), 2);
+        assert_eq!(f.multiplier(60.0, 60.0), 1);
+        assert_eq!(f.multiplier(10.0, 240.0), 8);
+        assert_eq!(FrameGen::default().multiplier(24.0, 144.0), 1);
     }
 }

@@ -1014,10 +1014,18 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
     // Made from fields, the rate's what that makes (59.94 from 29.97i, 23.976 from film).
     // Played faster or slower, as many more or fewer a second.
     let fps = (v.frame.and_then(|f| f.rate).or(v.video.map(|i| i.fps)).unwrap_or(0.0) * speed) as f32;
+    // With frame generation, the GPU's work for each of the video's frames covers the
+    // in-betweens too, and more frames a second are shown.
+    let generated = v.frame.map_or(0, |f| f.generated) as f32;
+    let shown_fps = fps * (1.0 + generated);
     if v.playing {
-        let colour = if fps <= 0.0 || sm.fps >= fps * 0.97 { GREEN } else { AMBER };
-        ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, fps)).color(colour).size(16.0))
-            .on_hover_text("New frames shown a second, over the last second, against the video's frame rate.");
+        let colour = if shown_fps <= 0.0 || sm.fps >= shown_fps * 0.97 { GREEN } else { AMBER };
+        ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, shown_fps)).color(colour).size(16.0))
+            .on_hover_text(if generated > 0.0 {
+                "New frames shown a second, over the last second, against the video's frame rate with the in-betweens made."
+            } else {
+                "New frames shown a second, over the last second, against the video's frame rate."
+            });
     } else {
         ui.label(RichText::new("Paused").size(16.0)).on_hover_text("Timings are from the last second played.");
     }
@@ -1027,7 +1035,7 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
         ui.label(RichText::new("mean ms").strong());
         ui.label(RichText::new("95% ms").strong());
         ui.end_row();
-        let rows: [(&str, Option<Timing>, &str); 9] = [
+        let rows: [(&str, Option<Timing>, &str); 10] = [
             ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
             ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
             ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
@@ -1036,10 +1044,11 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
             ("Upscale", sm.upscale, "VSR upscaling"),
             ("RTX HDR", sm.hdr, "SDR made HDR (RTX HDR)"),
             ("Readback", sm.readback, "Copying the result for display"),
+            ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
             ("Display", sm.display, "Drawing the window (CPU time)"),
         ];
         for (name, t, hint) in rows {
-            if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR") {
+            if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR" | "Frame gen") {
                 continue;
             }
             let (a, b) = ms(t);
@@ -1080,6 +1089,9 @@ fn performance(ui: &mut Ui, v: &View, speed: f64, actions: &mut Vec<Action>) {
         }
         if let Some(t) = sm.hdr {
             ui.label(format!("RTX HDR takes {:.0}% of each frame's time", t.mean / budget * 100.0));
+        }
+        if let Some(t) = sm.framegen {
+            ui.label(format!("Frame generation takes {:.0}% of each frame's time", t.mean / budget * 100.0));
         }
     }
     ui.horizontal(|ui| {
@@ -1171,6 +1183,32 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
     });
 
     ui.add_space(6.0);
+    ui.label(RichText::new("Frame generation").strong());
+    ui.add_enabled_ui(s.enhance.enabled, |ui| {
+        let f = &mut s.enhance.frame_gen;
+        ui.checkbox(&mut f.enabled, "Fill the display's refresh rate").on_hover_text(
+            "NVIDIA's Video Frame Generation makes frames in between the video's, as many as the display \
+             has room for: 60 fps on a 120 Hz display gets one between each two, 24 fps on 144 Hz five. \
+             Smoother motion; the sound stays in sync. Off while comparing. RTX 40 series and newer.",
+        );
+        if f.enabled {
+            ui.horizontal(|ui| {
+                ui.label("Quality");
+                for q in sharpsight_vfx::FrameGenQuality::ALL {
+                    ui.radio_value(&mut f.quality, q, q.name());
+                }
+            })
+            .response
+            .on_hover_text(
+                "At 4K, each in-between takes about 1.4 ms on Low, 3.5 on Medium and 15 on High (RTX 5070 Ti).",
+            );
+        }
+        if let Some(note) = v.frame.and_then(|i| i.framegen.as_deref()) {
+            ui.label(RichText::new(note).weak());
+        }
+    });
+
+    ui.add_space(6.0);
     ui.label(RichText::new("Compare").strong());
     ui.checkbox(&mut s.compare, "Before / after (C)").on_hover_text(
         "The original, as an ordinary player scales it, left of the line; enhanced right of it. Drag the line on the video.",
@@ -1187,9 +1225,9 @@ fn presets(ui: &mut Ui, e: &mut Enhance, mine: &mut Vec<Preset>, st: &mut PanelS
             |ui| {
                 for p in builtin.iter().chain(mine.iter()) {
                     if ui.selectable_label(current.as_deref() == Some(&p.name), &p.name).clicked() {
-                        let (enabled, hdr) = (e.enabled, e.hdr);
+                        let (enabled, hdr, frame_gen) = (e.enabled, e.hdr, e.frame_gen);
                         *e = p.enhance.clone();
-                        (e.enabled, e.hdr) = (enabled, hdr);
+                        (e.enabled, e.hdr, e.frame_gen) = (enabled, hdr, frame_gen);
                     }
                 }
             },
