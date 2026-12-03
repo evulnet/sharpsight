@@ -4,9 +4,11 @@
 struct View {
     // The video's rectangle on the surface, in pixels: x, y, width, height.
     rect: vec4<f32>,
-    // x: the wipe line's position in pixels (or -1 with no wipe); y: its width.
+    // x: the wipe line's position in pixels (or -1 with no wipe); y: its width; z: the
+    // surface's steps (255, 1023) to dither deep pictures to, or 0 not to.
     wipe: vec4<f32>,
-    // x: the enhanced picture is exactly the rectangle's size (draw it 1:1).
+    // x: the enhanced picture is exactly the rectangle's size (draw it 1:1); y: a frame
+    // counter, to vary the dither.
     flags: vec4<u32>,
 }
 
@@ -56,6 +58,33 @@ fn bicubic(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     return clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
+// A hash to dither with: different every pixel and every frame, 0 to 1.
+fn noise(p: vec2<u32>, frame: u32, channel: u32) -> f32 {
+    var h = p.x * 0x8da6b343u ^ p.y * 0xd8163841u ^ frame * 0xcb1ab31fu ^ channel * 0x165667b1u;
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12u;
+    h *= 0x297a2d39u;
+    h ^= h >> 15u;
+    return f32(h & 0xffffffu) / 16777216.0;
+}
+
+// Triangular dither of one step, so gradients finer than the surface's steps don't band.
+fn dither(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    let steps = view.wipe.z;
+    if (steps <= 0.0) {
+        return c;
+    }
+    let p = vec2<u32>(px);
+    let f = view.flags.y;
+    let d = vec3<f32>(
+        noise(p, f, 0u) + noise(p, f, 3u) - 1.0,
+        noise(p, f, 1u) + noise(p, f, 4u) - 1.0,
+        noise(p, f, 2u) + noise(p, f, 5u) - 1.0,
+    );
+    return clamp(round(c * steps + d) / steps, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
     let px = in.pos.xy;
@@ -78,7 +107,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         }
     }
     if (view.flags.x != 0u) {
-        return vec4<f32>(textureLoad(enhanced, vec2<i32>(local), 0).rgb, 1.0);
+        return vec4<f32>(dither(textureLoad(enhanced, vec2<i32>(local), 0).rgb, px), 1.0);
     }
-    return vec4<f32>(bicubic(enhanced, uv).rgb, 1.0);
+    return vec4<f32>(dither(bicubic(enhanced, uv).rgb, px), 1.0);
 }

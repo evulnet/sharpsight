@@ -190,6 +190,192 @@ impl ChromaLocation {
     }
 }
 
+/// The colours a picture's RGB means: ITU-T H.273's `ColourPrimaries`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Primaries {
+    Bt709,
+    /// NTSC 1953 (H.273's 4); its white point (illuminant C) is taken as D65.
+    Bt470M,
+    /// PAL and SECAM (625-line "BT.601").
+    Bt470Bg,
+    /// NTSC and SMPTE C (525-line "BT.601"); SMPTE 240M has the same.
+    Smpte170M,
+    Bt2020,
+    /// Display P3 (H.273's 12).
+    DisplayP3,
+}
+
+impl Primaries {
+    /// H.273's code point, or None for unspecified and the ones not handled (then
+    /// [`guess`](Self::guess)).
+    pub fn from_h273(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Bt709,
+            4 => Self::Bt470M,
+            5 => Self::Bt470Bg,
+            6 | 7 => Self::Smpte170M,
+            9 => Self::Bt2020,
+            12 => Self::DisplayP3,
+            _ => return None,
+        })
+    }
+
+    /// What a video that doesn't say probably has: from its height, as for the matrix.
+    pub fn guess(width: u32, height: u32) -> Self {
+        if width >= 1280 || height > 576 {
+            Self::Bt709
+        } else if height > 486 {
+            Self::Bt470Bg
+        } else {
+            Self::Smpte170M
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bt709 => "BT.709",
+            Self::Bt470M => "BT.470 M",
+            Self::Bt470Bg => "BT.601 (625)",
+            Self::Smpte170M => "BT.601 (525)",
+            Self::Bt2020 => "BT.2020",
+            Self::DisplayP3 => "Display P3",
+        }
+    }
+
+    /// Red, green and blue, as CIE 1931 x, y.
+    fn xy(self) -> [[f64; 2]; 3] {
+        match self {
+            Self::Bt709 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]],
+            Self::Bt470M => [[0.67, 0.33], [0.21, 0.71], [0.14, 0.08]],
+            Self::Bt470Bg => [[0.64, 0.33], [0.29, 0.60], [0.15, 0.06]],
+            Self::Smpte170M => [[0.630, 0.340], [0.310, 0.595], [0.155, 0.070]],
+            Self::Bt2020 => [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
+            Self::DisplayP3 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]],
+        }
+    }
+
+    /// Linear RGB to CIE XYZ, white (D65) at Y = 1.
+    fn to_xyz(self) -> [[f64; 3]; 3] {
+        let xyz = |[x, y]: [f64; 2]| [x / y, 1.0, (1.0 - x - y) / y];
+        let p = self.xy().map(xyz);
+        let cols = [[p[0][0], p[1][0], p[2][0]], [p[0][1], p[1][1], p[2][1]], [p[0][2], p[1][2], p[2][2]]];
+        let w = xyz([0.3127, 0.3290]);
+        let s = mul_vec(&invert(&cols), w);
+        cols.map(|row| [row[0] * s[0], row[1] * s[1], row[2] * s[2]])
+    }
+
+    /// The linear-light matrix taking this gamut's RGB to `to`'s.
+    pub fn conversion_to(self, to: Primaries) -> [[f64; 3]; 3] {
+        mul(&invert(&to.to_xyz()), &self.to_xyz())
+    }
+}
+
+fn mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+}
+
+fn mul_vec(a: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| (0..3).map(|k| a[r][k] * v[k]).sum())
+}
+
+fn invert(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let [[a, b, c], [d, e, f], [g, h, i]] = *m;
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    [
+        [(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
+        [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
+        [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det],
+    ]
+}
+
+/// How a picture's RGB numbers become light: ITU-T H.273's `TransferCharacteristics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    /// SDR video (BT.709, 601, 2020 at 10 and 12 bits), shown with BT.1886's gamma 2.4.
+    Gamma,
+    Srgb,
+    /// SMPTE ST 2084 (HDR10, Dolby Vision).
+    Pq,
+    /// ARIB STD-B67 (broadcast HDR).
+    Hlg,
+    Linear,
+}
+
+impl Transfer {
+    /// H.273's code point; unspecified and unknown ones are SDR video's.
+    pub fn from_h273(code: u8) -> Self {
+        match code {
+            8 => Self::Linear,
+            13 => Self::Srgb,
+            16 => Self::Pq,
+            18 => Self::Hlg,
+            _ => Self::Gamma,
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::Pq | Self::Hlg)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gamma => "SDR",
+            Self::Srgb => "sRGB",
+            Self::Pq => "PQ",
+            Self::Hlg => "HLG",
+            Self::Linear => "linear",
+        }
+    }
+
+    fn code(self) -> i32 {
+        match self {
+            Self::Gamma => 1,
+            Self::Pq => 2,
+            Self::Hlg => 3,
+            Self::Srgb => 4,
+            Self::Linear => 5,
+        }
+    }
+}
+
+/// What the converted picture is for: the display's colours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Target {
+    pub primaries: Primaries,
+    /// SDR displays: None keeps the source's own SDR transfer (shows it as it was
+    /// mastered to be seen); HDR sources are encoded with gamma 2.4 for them.
+    /// HDR displays: PQ, or linear (scRGB, 1.0 = 80 nits).
+    pub transfer: Option<Transfer>,
+    /// The brightest the display shows, nits: HDR above it is tone mapped.
+    pub peak: f32,
+    /// SDR white, nits: where SDR content and HDR's diffuse white sit.
+    pub sdr_white: f32,
+    /// Tone map HDR above `peak` (off clips it).
+    pub tone_map: bool,
+}
+
+impl Target {
+    /// An ordinary SDR monitor: BT.709, with HDR brought down to SDR white (203 nits, as
+    /// BT.2408 puts HDR's diffuse white).
+    pub const SDR: Target =
+        Target { primaries: Primaries::Bt709, transfer: None, peak: 203.0, sdr_white: 203.0, tone_map: true };
+}
+
+/// A picture's colours: what its RGB means.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Colours {
+    pub primaries: Primaries,
+    pub transfer: Transfer,
+    /// For HDR, the brightest it's meant to get, nits (from its mastering metadata).
+    pub peak: f32,
+}
+
+impl Default for Colours {
+    fn default() -> Self {
+        Self { primaries: Primaries::Bt709, transfer: Transfer::Gamma, peak: 100.0 }
+    }
+}
+
 /// A YUV picture in GPU memory, as the kernels take it.
 #[derive(Debug, Clone, Copy)]
 pub struct YuvPicture {
@@ -210,6 +396,7 @@ pub struct YuvPicture {
     pub matrix: YuvMatrix,
     pub full_range: bool,
     pub chroma_location: ChromaLocation,
+    pub colours: Colours,
 }
 
 /// The kernels' `Yuv` (kernels/convert.cu): the same fields, in the same order.
@@ -232,6 +419,66 @@ struct YuvArgs {
     voff: f32,
     m: [f32; 9],
     off: [f32; 3],
+    manage: i32,
+    in_tf: i32,
+    out_tf: i32,
+    tonemap: i32,
+    g: [f32; 9],
+    sdr_white: f32,
+    src_peak: f32,
+    dst_peak: f32,
+    hlg_peak: f32,
+    out_scale: f32,
+    pad: f32,
+}
+
+/// The kernels' colour stage, for `colours` shown on `target`: None when there's nothing
+/// to do (the same gamut and an SDR transfer kept as it is).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColourStage {
+    pub in_tf: Transfer,
+    pub out_tf: Transfer,
+    pub gamut: [[f64; 3]; 3],
+    pub tone_map: Option<(f32, f32)>,
+    pub sdr_white: f32,
+    pub hlg_peak: f32,
+    pub out_scale: f32,
+}
+
+impl ColourStage {
+    pub fn plan(colours: &Colours, target: &Target) -> Option<Self> {
+        let out_tf = match (target.transfer, colours.transfer.is_hdr()) {
+            (Some(t), _) => t,
+            (None, true) => Transfer::Gamma,
+            (None, false) => colours.transfer,
+        };
+        if colours.transfer == out_tf && colours.primaries == target.primaries {
+            return None;
+        }
+        // HLG is shown as BT.2100 has it for a 1000-nit display, unless the display's dimmer.
+        let hlg_peak = target.peak.clamp(target.sdr_white, 1000.0);
+        let src_peak = match colours.transfer {
+            Transfer::Pq => colours.peak,
+            Transfer::Hlg => hlg_peak,
+            _ => target.sdr_white,
+        };
+        let tone_map = (target.tone_map && colours.transfer.is_hdr() && src_peak > target.peak * 1.01)
+            .then_some((src_peak, target.peak));
+        Some(Self {
+            in_tf: colours.transfer,
+            out_tf,
+            gamut: colours.primaries.conversion_to(target.primaries),
+            tone_map,
+            sdr_white: target.sdr_white,
+            hlg_peak,
+            // scRGB's 1.0 is 80 nits.
+            out_scale: if out_tf == Transfer::Linear && target.transfer.is_some() {
+                target.sdr_white / 80.0
+            } else {
+                1.0
+            },
+        })
+    }
 }
 
 /// `rgb = m * (code - off)`, where `code` is each sample's value from 0 to 1.
@@ -278,7 +525,8 @@ pub(crate) fn conversion(matrix: YuvMatrix, full_range: bool, bits: u32) -> ([f3
 }
 
 impl YuvPicture {
-    fn args(&self) -> YuvArgs {
+    fn args(&self, target: &Target) -> YuvArgs {
+        let stage = ColourStage::plan(&self.colours, target);
         let (m, off) = conversion(self.matrix, self.full_range, self.bits);
         let container = if self.bytes == 1 { 8 } else { 16 };
         let shift = if self.msb_aligned { container - self.bits } else { 0 };
@@ -301,6 +549,17 @@ impl YuvPicture {
             voff,
             m,
             off,
+            manage: i32::from(stage.is_some()),
+            in_tf: stage.map_or(0, |s| s.in_tf.code()),
+            out_tf: stage.map_or(0, |s| s.out_tf.code()),
+            tonemap: i32::from(stage.is_some_and(|s| s.tone_map.is_some())),
+            g: stage.map_or([0.0; 9], |s| std::array::from_fn(|i| s.gamut[i / 3][i % 3] as f32)),
+            sdr_white: target.sdr_white,
+            src_peak: stage.and_then(|s| s.tone_map).map_or(0.0, |t| t.0),
+            dst_peak: stage.and_then(|s| s.tone_map).map_or(0.0, |t| t.1),
+            hlg_peak: stage.map_or(1000.0, |s| s.hlg_peak),
+            out_scale: stage.map_or(1.0, |s| s.out_scale),
+            pad: 0.0,
         }
     }
 }
@@ -308,7 +567,7 @@ impl YuvPicture {
 /// Sharpsight's kernels, loaded.
 pub struct Kernels {
     yuv_to_rgba8: Function,
-    yuv_to_rgba16: Function,
+    yuv_to_rgbaf16: Function,
     yuv_to_rgba8_thumb: Function,
     _convert: Module,
 }
@@ -324,14 +583,14 @@ impl Kernels {
             .context("Sharpsight's GPU code wouldn't load (is the driver too old?)")?;
         Ok(Self {
             yuv_to_rgba8: convert.function("yuv_to_rgba8")?,
-            yuv_to_rgba16: convert.function("yuv_to_rgba16")?,
+            yuv_to_rgbaf16: convert.function("yuv_to_rgbaf16")?,
             yuv_to_rgba8_thumb: convert.function("yuv_to_rgba8_thumb")?,
             _convert: convert,
         })
     }
 
-    /// Converts `src` to 8-bit RGBA at `out` (rows `out_pitch` bytes apart), dithering
-    /// deeper sources. `frame` varies the dither from frame to frame.
+    /// Converts `src` to 8-bit RGBA for `target` at `out` (rows `out_pitch` bytes apart),
+    /// dithering deeper sources. `frame` varies the dither from frame to frame.
     ///
     /// # Safety
     /// `src`'s planes and `out` (width x height x 4 bytes at its pitch) must stay valid
@@ -340,51 +599,56 @@ impl Kernels {
         &self,
         stream: &Stream,
         src: &YuvPicture,
+        target: &Target,
         out: DevicePtr,
         out_pitch: usize,
         frame: u32,
     ) -> Result<()> {
-        let mut a = src.args();
+        let mut a = src.args(target);
         let (mut out, mut pitch) = (out, out_pitch as i32);
-        let mut dither: f32 = if src.bits > 8 { 1.0 } else { 0.0 };
+        // Deep sources, and colours that had to be worked on, land between 8-bit steps.
+        let mut dither: f32 = if src.bits > 8 || a.manage != 0 { 1.0 } else { 0.0 };
         let mut frame = frame;
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch), arg(&mut dither), arg(&mut frame)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
         unsafe { self.yuv_to_rgba8.launch_2d(stream, src.width, src.height, &mut args) }
     }
 
-    /// Converts `src` to 16-bit RGBA at `out`.
+    /// Converts `src` to half-float RGBA for `target` at `out`.
     ///
     /// # Safety
     /// As for [`yuv_to_rgba8`](Self::yuv_to_rgba8), with 8 bytes a pixel.
-    pub unsafe fn yuv_to_rgba16(
+    pub unsafe fn yuv_to_rgbaf16(
         &self,
         stream: &Stream,
         src: &YuvPicture,
+        target: &Target,
         out: DevicePtr,
         out_pitch: usize,
     ) -> Result<()> {
-        let mut a = src.args();
+        let mut a = src.args(target);
         let (mut out, mut pitch) = (out, out_pitch as i32);
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
-        unsafe { self.yuv_to_rgba16.launch_2d(stream, src.width, src.height, &mut args) }
+        unsafe { self.yuv_to_rgbaf16.launch_2d(stream, src.width, src.height, &mut args) }
     }
 
     /// A `width` x `height` 8-bit RGBA picture of `src`, for a thumbnail.
     ///
     /// # Safety
     /// As for [`yuv_to_rgba8`](Self::yuv_to_rgba8), for the thumbnail's size.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn thumbnail(
         &self,
         stream: &Stream,
         src: &YuvPicture,
+        target: &Target,
         out: DevicePtr,
         out_pitch: usize,
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let mut a = src.args();
+        let mut a = src.args(target);
         let (mut out, mut pitch, mut w, mut h) = (out, out_pitch as i32, width as i32, height as i32);
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch), arg(&mut w), arg(&mut h)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
@@ -454,8 +718,45 @@ mod tests {
 
     #[test]
     fn kernel_args_layout() {
-        // Must match the CUDA struct: 3 pointers, 8 ints, then 15 floats (padded to 8 bytes).
-        assert_eq!(std::mem::size_of::<YuvArgs>(), 120);
+        // Must match the CUDA struct: 3 pointers, 8 ints, 15 floats, 4 ints, 15 floats.
+        assert_eq!(std::mem::size_of::<YuvArgs>(), 192);
+    }
+
+    #[test]
+    fn gamut_conversions() {
+        // White stays white; the same gamut is the identity.
+        for p in [Primaries::Bt2020, Primaries::Smpte170M, Primaries::DisplayP3, Primaries::Bt470M] {
+            let m = p.conversion_to(Primaries::Bt709);
+            for row in m {
+                assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{p:?} {m:?}");
+            }
+        }
+        let id = Primaries::Bt709.conversion_to(Primaries::Bt709);
+        assert!((id[0][0] - 1.0).abs() < 1e-12 && id[0][1].abs() < 1e-12);
+        // The well-known BT.2020 to 709 matrix (BT.2087).
+        let m = Primaries::Bt2020.conversion_to(Primaries::Bt709);
+        let want = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]];
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((m[r][c] - want[r][c]).abs() < 1e-3, "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colour_stage_only_when_needed() {
+        let sdr709 = Colours::default();
+        assert_eq!(ColourStage::plan(&sdr709, &Target::SDR), None);
+        let srgb = Colours { transfer: Transfer::Srgb, ..sdr709 };
+        assert_eq!(ColourStage::plan(&srgb, &Target::SDR), None);
+        let ntsc = Colours { primaries: Primaries::Smpte170M, ..sdr709 };
+        let s = ColourStage::plan(&ntsc, &Target::SDR).unwrap();
+        assert_eq!((s.in_tf, s.out_tf, s.tone_map), (Transfer::Gamma, Transfer::Gamma, None));
+        let hdr10 = Colours { primaries: Primaries::Bt2020, transfer: Transfer::Pq, peak: 1000.0 };
+        let s = ColourStage::plan(&hdr10, &Target::SDR).unwrap();
+        assert_eq!((s.in_tf, s.out_tf, s.tone_map), (Transfer::Pq, Transfer::Gamma, Some((1000.0, 203.0))));
+        let off = Target { tone_map: false, ..Target::SDR };
+        assert_eq!(ColourStage::plan(&hdr10, &off).unwrap().tone_map, None);
     }
 
     #[test]

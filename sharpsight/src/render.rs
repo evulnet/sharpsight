@@ -60,6 +60,8 @@ struct Video {
     bind: Option<wgpu::BindGroup>,
     /// A 1x1 black texture standing in for a missing source.
     blank: wgpu::Texture,
+    /// Counts draws, to vary the dither.
+    frame: u32,
 }
 
 /// What to draw this frame.
@@ -98,18 +100,28 @@ impl Display {
         let (format, alpha_mode, (width, height)) = match (&surface, &window) {
             (Some(surface), Some(window)) => {
                 let caps = surface.get_capabilities(&adapter);
-                // A plain (non-sRGB) 8-bit format: the video's values are already
-                // gamma-encoded and go out untouched.
-                let format = caps
-                    .formats
-                    .iter()
-                    .copied()
-                    .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+                // A plain (non-sRGB) format: the video's values are already gamma-encoded and
+                // go out untouched. 10 bits where the display takes it (deep video's
+                // gradients are dithered to whatever it is), else 8.
+                let ten = std::env::var_os("SHARPSIGHT_8BIT_SURFACE").is_none()
+                    && caps.formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm);
+                let format = if ten { Some(wgpu::TextureFormat::Rgb10a2Unorm) } else { None }
+                    .or_else(|| {
+                        caps.formats
+                            .iter()
+                            .copied()
+                            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+                    })
                     .or_else(|| caps.formats.first().map(|f| f.remove_srgb_suffix()))
                     .context("the window's surface offers no formats")?;
+                log::info!("drawing to the window in {format:?}");
                 let size = window.inner_size();
                 let alpha = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
                 (format, alpha, (size.width, size.height))
+            }
+            // SHARPSIGHT_TEST_10BIT draws offscreen as a 10-bit window would be drawn.
+            _ if std::env::var_os("SHARPSIGHT_TEST_10BIT").is_some() => {
+                (wgpu::TextureFormat::Rgb10a2Unorm, wgpu::CompositeAlphaMode::Auto, size)
             }
             _ => (wgpu::TextureFormat::Rgba8Unorm, wgpu::CompositeAlphaMode::Auto, size),
         };
@@ -142,6 +154,11 @@ impl Display {
                 None => self.offscreen = Some(offscreen_texture(&self.device, &self.config)),
             }
         }
+    }
+
+    /// Bits a channel the window shows.
+    pub fn surface_bits(&self) -> u32 {
+        surface_bits(self.config.format)
     }
 
     pub fn max_texture_side(&self) -> usize {
@@ -215,13 +232,26 @@ impl Display {
         let v = &mut self.video;
         let uniform = ViewUniform {
             rect: [frame.rect.x, frame.rect.y, frame.rect.w, frame.rect.h],
-            wipe: [frame.wipe.filter(|_| v.source.is_some()).unwrap_or(-1.0), 2.0, 0.0, 0.0],
+            wipe: [
+                frame.wipe.filter(|_| v.source.is_some()).unwrap_or(-1.0),
+                2.0,
+                // Deep pictures are dithered to the surface's steps.
+                if v.enhanced.as_ref().is_some_and(|t| t.format() == wgpu::TextureFormat::Rgba16Float) {
+                    ((1u32 << surface_bits(self.config.format)) - 1) as f32
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
             flags: [
                 v.enhanced
                     .as_ref()
                     .is_some_and(|t| (t.width() as f32, t.height() as f32) == (frame.rect.w, frame.rect.h))
                     as u32,
-                0,
+                {
+                    v.frame = v.frame.wrapping_add(1);
+                    v.frame
+                },
                 0,
                 0,
             ],
@@ -262,6 +292,13 @@ impl Display {
             self.egui.free_texture(id);
         }
         Ok(())
+    }
+}
+
+fn surface_bits(f: wgpu::TextureFormat) -> u32 {
+    match f {
+        wgpu::TextureFormat::Rgb10a2Unorm => 10,
+        _ => 8,
     }
 }
 
@@ -310,7 +347,16 @@ impl Display {
         let data = slice.get_mapped_range()?;
         let mut px = Vec::with_capacity(w as usize * 4 * h as usize);
         for row in data.chunks(pitch).take(h as usize) {
-            px.extend_from_slice(&row[..w as usize * 4]);
+            let row = &row[..w as usize * 4];
+            if tex.format() == wgpu::TextureFormat::Rgb10a2Unorm {
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let c = |shift: u32| (((v >> shift) & 1023) as f32 * 255.0 / 1023.0).round() as u8;
+                    px.extend_from_slice(&[c(0), c(10), c(20), 255]);
+                }
+            } else {
+                px.extend_from_slice(row);
+            }
         }
         Ok((w, h, px))
     }
@@ -319,14 +365,15 @@ impl Display {
 /// Copies `pic` into `slot`'s texture (made anew if the size changed); true if it was.
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Texture>, pic: &Rgba) -> bool {
     let mut made = false;
-    if slot.as_ref().is_none_or(|t| (t.width(), t.height()) != (pic.width, pic.height)) {
+    let format = if pic.deep { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+    if slot.as_ref().is_none_or(|t| (t.width(), t.height(), t.format()) != (pic.width, pic.height, format)) {
         *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("video"),
             size: wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         }));
@@ -627,7 +674,7 @@ impl Video {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        Self { pipeline, layout, sampler, uniform, enhanced: None, source: None, bind: None, blank }
+        Self { pipeline, layout, sampler, uniform, enhanced: None, source: None, bind: None, blank, frame: 0 }
     }
 
     fn bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {

@@ -4,7 +4,7 @@
 use std::any::Any;
 
 use anyhow::Result;
-use sharpsight_cuda::kernels::{ChromaLocation, YuvMatrix};
+use sharpsight_cuda::kernels::{ChromaLocation, Colours, Primaries, Transfer, YuvMatrix};
 
 /// How a picture's samples are laid out and what they mean.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +20,7 @@ pub struct Layout {
     pub matrix: YuvMatrix,
     pub full_range: bool,
     pub chroma_location: ChromaLocation,
+    pub colours: Colours,
 }
 
 impl Layout {
@@ -133,6 +134,8 @@ pub mod ffmpeg {
         eof_sent: bool,
         /// The last frame's time and duration, for frames without one.
         last_pts: Option<f64>,
+        /// The stream's HDR metadata, for frames that don't carry their own.
+        hdr: sharpsight_media::HdrMetadata,
     }
 
     fn chroma(c: MediaChroma) -> ChromaLocation {
@@ -144,6 +147,19 @@ pub mod ffmpeg {
             MediaChroma::BottomLeft => ChromaLocation::BottomLeft,
             MediaChroma::Bottom => ChromaLocation::Bottom,
         }
+    }
+
+    /// How bright HDR gets, nits: the content's measured peak (MaxCLL) where it's given and
+    /// below the mastering display's, else the mastering display's; else HDR10's usual 1000.
+    fn hdr_peak(h: &sharpsight_media::HdrMetadata) -> f32 {
+        let mastering = h.mastering.and_then(|m| m.luminance).map(|l| l.1).filter(|&l| l > 0.0);
+        let cll = h.light_level.map(|l| f64::from(l.max_cll)).filter(|&l| l > 0.0);
+        let peak = match (cll, mastering) {
+            (Some(c), Some(m)) => c.min(m),
+            (Some(p), None) | (None, Some(p)) => p,
+            (None, None) => 1000.0,
+        };
+        peak.clamp(100.0, 10000.0) as f32
     }
 
     /// The end of `stream`'s last packets, found by seeking near the end of the file; then
@@ -234,6 +250,7 @@ pub mod ffmpeg {
                 drop_before: None,
                 eof_sent: false,
                 last_pts: None,
+                hdr: vi.hdr,
             };
             Ok((s, demuxer))
         }
@@ -268,6 +285,12 @@ pub mod ffmpeg {
                 matrix,
                 full_range: f.colour.is_full_range(),
                 chroma_location: chroma(f.colour.chroma_location),
+                colours: Colours {
+                    primaries: Primaries::from_h273(f.colour.primaries)
+                        .unwrap_or_else(|| Primaries::guess(f.width, f.height)),
+                    transfer: Transfer::from_h273(f.colour.transfer),
+                    peak: hdr_peak(if f.hdr.is_empty() { &self.hdr } else { &f.hdr }),
+                },
             };
             let pitches = f.planes.iter().map(|p| p.pitch).collect();
             let planes = match f.memory {

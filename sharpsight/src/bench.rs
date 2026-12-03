@@ -194,7 +194,7 @@ fn next_picture(source: &mut FfmpegSource) -> Result<Option<Picture>> {
 /// plane was made anew.
 fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream) -> Result<bool> {
     let (ptrs, pitches, _) = conv.upload(pic, stream)?;
-    let fresh = conv.convert(pic, &ptrs, &pitches, stream)?;
+    let fresh = conv.convert(pic, &ptrs, &pitches, stream, &sharpsight_cuda::kernels::Target::SDR, false)?;
     stream.sync()?;
     Ok(fresh)
 }
@@ -246,4 +246,40 @@ mod tests {
         }
         assert!(parse_mode("standard-huge").is_err());
     }
+}
+
+/// Tries VSR (and TrueHDR) with each input and output pixel format, printing which load and run.
+pub fn probe() -> Result<()> {
+    use sharpsight_vfx::{Image, Mode, Pixels, SuperRes, TrueHdr};
+    let sdk = Sdk::get()?;
+    let stream = std::sync::Arc::new(Stream::new(sdk.cuda)?);
+    let all = [Pixels::Rgba8, Pixels::Bgra8, Pixels::Rgb10A2, Pixels::Rgba16, Pixels::RgbaF16, Pixels::RgbaF32];
+    for mode in [Mode::Standard(sharpsight_vfx::Level::High), Mode::Denoise(sharpsight_vfx::Level::High)] {
+        for i in all {
+            for o in all {
+                let (ow, oh) = if mode.scales() { (1280, 720) } else { (640, 360) };
+                let r = (|| -> Result<()> {
+                    let input = Image::gpu(sdk, 640, 360, i)?;
+                    let output = Image::gpu(sdk, ow, oh, o)?;
+                    let mut sr = SuperRes::new(sdk, input, output, mode, 1.0, stream.clone())?;
+                    sr.run()?;
+                    sr.wait()
+                })();
+                println!("VSR {mode:?} {i:?} -> {o:?}: {}", r.map_or_else(|e| format!("no ({e:#})"), |_| "yes".into()));
+            }
+        }
+    }
+    for i in all {
+        for o in all {
+            let r = (|| -> Result<()> {
+                let input = Image::gpu(sdk, 640, 360, i)?;
+                let output = Image::gpu(sdk, 640, 360, o)?;
+                let mut t = TrueHdr::new(sdk, input, output, Default::default(), stream.clone())?;
+                t.run()?;
+                t.wait()
+            })();
+            println!("TrueHDR {i:?} -> {o:?}: {}", r.map_or_else(|e| format!("no ({e:#})"), |_| "yes".into()));
+        }
+    }
+    Ok(())
 }

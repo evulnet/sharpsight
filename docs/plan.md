@@ -85,6 +85,15 @@ The groundwork for HDR.
   NvCVImage knows.
 - A 10-bit swapchain where the display takes one. Otherwise, the output is dithered to 8
   bits, not banded.
+- **Found:** VSR (and its restore modes) accepts only RGBA8 or BGRA8, for both input and
+  output; the probe (`sharpsight vsr-probe`) checked 10-bit, 16-bit and float layouts. So
+  with VSR on, deep video is dithered to 8 bits before it. With VSR off (or when it has
+  nothing to do), the picture stays in half floats all the way to the display, which
+  dithers it to the window's 8 or 10 bits.
+- **Done:** the conversion kernel decodes the transfer function, converts the gamut in
+  linear light, tone maps HDR (BT.2390's EETF on maxRGB in PQ, from MaxCLL or the
+  mastering peak down to SDR white, 203 nits) and encodes for the display. The panel shows
+  the colours read, what they're shown as, and the precision carried.
 
 ## 7. HDR
 

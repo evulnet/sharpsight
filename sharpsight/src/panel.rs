@@ -431,7 +431,7 @@ fn lang_field(ui: &mut Ui, name: &str, langs: &mut Vec<String>, editing: &mut Op
             None => format!("\"{l}\" (not a language I know)"),
         })
         .collect();
-    let text = if read.is_empty() { "Any (the file's default)".to_string() } else { read.join(" → ") };
+    let text = if read.is_empty() { "Any (the file's default)".to_string() } else { read.join(", then ") };
     ui.label(RichText::new(text).weak());
 }
 
@@ -466,6 +466,15 @@ fn decoding(ui: &mut Ui, v: &View) {
         if let Some(f) = v.frame {
             ui.label("Format");
             value(ui, &f.format);
+            ui.end_row();
+            ui.label("Colour");
+            value(ui, &f.colour);
+            ui.end_row();
+            ui.label("Precision").on_hover_text(
+                "How finely the colours are carried to the screen. VSR works in 8 bits, so deeper video is \
+                 dithered for it; without VSR it stays in 16-bit floats until the display.",
+            );
+            value(ui, &f.precision);
             ui.end_row();
             ui.label("Shown at");
             value(ui, format!("{} × {}", f.output_size.0, f.output_size.1));

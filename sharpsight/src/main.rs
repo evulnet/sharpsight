@@ -42,6 +42,9 @@ enum Command {
     /// Draw the window offscreen and save it as a PNG.
     #[command(hide = true)]
     Screenshot(app::Screenshot),
+    /// Try VSR with each pixel format, to see which it takes.
+    #[command(hide = true)]
+    VsrProbe,
 }
 
 fn main() -> Result<()> {
@@ -62,5 +65,6 @@ fn main() -> Result<()> {
         Some(Command::Bench(b)) => bench::run(b),
         Some(Command::EngineTest(t)) => enginetest::run(t),
         Some(Command::Screenshot(s)) => app::screenshot(s),
+        Some(Command::VsrProbe) => bench::probe(),
     }
 }

@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 pub use sharpsight_cuda::{Cuda, Stream};
 
 pub use effect::{Effect, Level, Mode, SuperRes, TrueHdr, TrueHdrTuning};
-pub use image::{Colour, Image, Matrix};
+pub use image::{Colour, Image, Matrix, Pixels};
 
 /// The SDK, loaded.
 pub struct Sdk {

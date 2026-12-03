@@ -5,8 +5,19 @@
 //
 // The host works out the matrix (BT.601, 709, 2020...), the range and the bit depth, and
 // folds them into `Yuv.m` and `Yuv.off`, so this only has to read, upsample and multiply.
+// Then, if the colours need managing (other primaries than the display's, or HDR), the
+// colour stage: decode the transfer function to linear light, convert the gamut, tone map
+// HDR down to the display's peak, and encode for the display.
 
 #include <stdint.h>
+#include <cuda_fp16.h>
+
+// Transfer functions (`Yuv.in_tf`, `Yuv.out_tf`).
+#define TF_GAMMA 1   // BT.1886: gamma 2.4 (SDR video, and what SDR displays are taken to do)
+#define TF_PQ 2      // SMPTE ST 2084, absolute: 1.0 is 10000 nits
+#define TF_HLG 3     // ARIB STD-B67, with the BT.2100 OOTF for the display's peak
+#define TF_SRGB 4
+#define TF_LINEAR 5  // linear, 1.0 is SDR white (scRGB is this, scaled by sdr_white / 80)
 
 struct Yuv {
     unsigned long long y, u, v;  // planes; for interleaved chroma, `u` holds UV pairs
@@ -19,6 +30,17 @@ struct Yuv {
     float hoff, voff;            // where chroma sits, in chroma samples, from its centre
     float m[9];                  // rgb = m * (yuv - off), row-major
     float off[3];
+    // The colour stage, when `manage` is set. Linear light is relative to SDR white (1.0)
+    // throughout; `sdr_white` (nits) ties that to PQ's absolute scale.
+    int manage;
+    int in_tf, out_tf;
+    int tonemap;                 // BT.2390 EETF from src_peak down to dst_peak
+    float g[9];                  // linear gamut conversion, row-major
+    float sdr_white;             // nits
+    float src_peak, dst_peak;    // nits
+    float hlg_peak;              // nits the HLG OOTF is for
+    float out_scale;             // multiplies the result (scRGB: sdr_white / 80)
+    float pad_;
 };
 
 __device__ __forceinline__ float sample(unsigned long long plane, int pitch, int x, int y, int bytes, int step, int index) {
@@ -71,12 +93,125 @@ __device__ void uv_at(const Yuv& p, int x, int y, float* u, float* v) {
     *v = sv;
 }
 
+#define PQ_M1 0.1593017578125f
+#define PQ_M2 78.84375f
+#define PQ_C1 0.8359375f
+#define PQ_C2 18.8515625f
+#define PQ_C3 18.6875f
+
+// PQ signal to nits / 10000.
+__device__ __forceinline__ float pq_eotf(float e) {
+    float p = powf(fmaxf(e, 0.0f), 1.0f / PQ_M2);
+    return powf(fmaxf(p - PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * p), 1.0f / PQ_M1);
+}
+
+// Nits / 10000 to the PQ signal.
+__device__ __forceinline__ float pq_oetf(float y) {
+    float p = powf(fmaxf(y, 0.0f), PQ_M1);
+    return powf((PQ_C1 + PQ_C2 * p) / (1.0f + PQ_C3 * p), PQ_M2);
+}
+
+// HLG signal to scene light, 0 to 1.
+__device__ __forceinline__ float hlg_inverse_oetf(float e) {
+    const float a = 0.17883277f, b = 0.28466892f, c = 0.55991073f;
+    e = fmaxf(e, 0.0f);
+    return e <= 0.5f ? e * e / 3.0f : (expf((e - c) / a) + b) / 12.0f;
+}
+
+__device__ __forceinline__ float srgb_eotf(float v) {
+    return v <= 0.04045f ? v / 12.92f : powf((fmaxf(v, 0.0f) + 0.055f) / 1.055f, 2.4f);
+}
+
+__device__ __forceinline__ float srgb_oetf(float v) {
+    return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+}
+
+// To linear light, 1.0 being SDR white.
+__device__ void to_linear(const Yuv& p, float rgb[3]) {
+    switch (p.in_tf) {
+    case TF_GAMMA:
+        for (int i = 0; i < 3; i++) rgb[i] = powf(fmaxf(rgb[i], 0.0f), 2.4f);
+        break;
+    case TF_SRGB:
+        for (int i = 0; i < 3; i++) rgb[i] = srgb_eotf(rgb[i]);
+        break;
+    case TF_PQ:
+        for (int i = 0; i < 3; i++) rgb[i] = pq_eotf(rgb[i]) * (10000.0f / p.sdr_white);
+        break;
+    case TF_HLG: {
+        // BT.2100's OOTF: display light = peak * Ys^(gamma - 1) * scene light, with the
+        // system gamma for the peak it's shown at (1.2 at 1000 nits).
+        float s[3];
+        for (int i = 0; i < 3; i++) s[i] = hlg_inverse_oetf(rgb[i]);
+        float ys = 0.2627f * s[0] + 0.6780f * s[1] + 0.0593f * s[2];
+        float gamma = 1.2f + 0.42f * log10f(p.hlg_peak / 1000.0f);
+        float k = p.hlg_peak / p.sdr_white * powf(fmaxf(ys, 1e-6f), gamma - 1.0f);
+        for (int i = 0; i < 3; i++) rgb[i] = s[i] * k;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+// BT.2390's EETF: compresses PQ signal `e` (of a source with peak `src`, as a PQ signal)
+// into a display with peak `dst`, leaving the dark and middle alone.
+__device__ __forceinline__ float eetf(float e, float src, float dst) {
+    float x = e / src;              // normalised to the source's range
+    float maxl = dst / src;
+    float ks = 1.5f * maxl - 0.5f;  // where the knee starts
+    if (x <= ks) return e;
+    float t = (x - ks) / (1.0f - ks), t2 = t * t, t3 = t2 * t;
+    float y = (2.0f * t3 - 3.0f * t2 + 1.0f) * ks + (t3 - 2.0f * t2 + t) * (1.0f - ks)
+            + (-2.0f * t3 + 3.0f * t2) * maxl;
+    return fminf(y, maxl) * src;
+}
+
+// Tone maps linear light (relative to SDR white) above the display's peak, on the largest
+// component so hues hold, and in PQ so it follows what eyes see.
+__device__ void tone_map(const Yuv& p, float rgb[3]) {
+    float m = fmaxf(rgb[0], fmaxf(rgb[1], rgb[2]));
+    if (m <= 0.0f) return;
+    float nits = m * p.sdr_white;
+    float src = pq_oetf(p.src_peak / 10000.0f), dst = pq_oetf(p.dst_peak / 10000.0f);
+    float e = pq_oetf(nits / 10000.0f);
+    float mapped = pq_eotf(eetf(e, src, dst)) * 10000.0f;
+    float k = mapped / nits;
+    for (int i = 0; i < 3; i++) rgb[i] *= k;
+}
+
+__device__ void from_linear(const Yuv& p, float rgb[3]) {
+    switch (p.out_tf) {
+    case TF_GAMMA:
+        for (int i = 0; i < 3; i++) rgb[i] = powf(fminf(fmaxf(rgb[i], 0.0f), 1.0f), 1.0f / 2.4f);
+        break;
+    case TF_SRGB:
+        for (int i = 0; i < 3; i++) rgb[i] = srgb_oetf(fminf(fmaxf(rgb[i], 0.0f), 1.0f));
+        break;
+    case TF_PQ:
+        for (int i = 0; i < 3; i++) rgb[i] = pq_oetf(rgb[i] * (p.sdr_white / 10000.0f));
+        break;
+    default:
+        break;
+    }
+}
+
+__device__ void manage(const Yuv& p, float rgb[3]) {
+    to_linear(p, rgb);
+    float c[3] = {rgb[0], rgb[1], rgb[2]};
+    for (int i = 0; i < 3; i++) rgb[i] = p.g[i * 3] * c[0] + p.g[i * 3 + 1] * c[1] + p.g[i * 3 + 2] * c[2];
+    if (p.tonemap) tone_map(p, rgb);
+    from_linear(p, rgb);
+    for (int i = 0; i < 3; i++) rgb[i] *= p.out_scale;
+}
+
 __device__ __forceinline__ void rgb_at(const Yuv& p, int x, int y, float rgb[3]) {
     float yv = sample(p.y, p.pitch_y, x, y, p.bytes, 1, 0) * p.scale;
     float u, v;
     uv_at(p, x, y, &u, &v);
     float c[3] = {yv - p.off[0], u * p.scale - p.off[1], v * p.scale - p.off[2]};
     for (int i = 0; i < 3; i++) rgb[i] = p.m[i * 3] * c[0] + p.m[i * 3 + 1] * c[1] + p.m[i * 3 + 2] * c[2];
+    if (p.manage) manage(p, rgb);
 }
 
 // A hash to dither with: different every pixel and every frame.
@@ -107,18 +242,16 @@ extern "C" __global__ void yuv_to_rgba8(Yuv p, unsigned long long out, int out_p
     *(uchar4*)((unsigned char*)out + (long long)y * out_pitch + x * 4) = o;
 }
 
-// To 16-bit RGBA (alpha full), for the display.
-extern "C" __global__ void yuv_to_rgba16(Yuv p, unsigned long long out, int out_pitch) {
+// To half-float RGBA (alpha 1), for the display: deep sources shown without VSR, and HDR.
+// Values aren't clamped, so scRGB's out-of-gamut and over-white ones survive.
+extern "C" __global__ void yuv_to_rgbaf16(Yuv p, unsigned long long out, int out_pitch) {
     int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= p.width || y >= p.height) return;
     float rgb[3];
     rgb_at(p, x, y, rgb);
-    ushort4 o;
-    o.x = (unsigned short)fminf(fmaxf(rgb[0] * 65535.0f + 0.5f, 0.0f), 65535.0f);
-    o.y = (unsigned short)fminf(fmaxf(rgb[1] * 65535.0f + 0.5f, 0.0f), 65535.0f);
-    o.z = (unsigned short)fminf(fmaxf(rgb[2] * 65535.0f + 0.5f, 0.0f), 65535.0f);
-    o.w = 65535;
-    *(ushort4*)((unsigned char*)out + (long long)y * out_pitch + x * 8) = o;
+    __half2* o = (__half2*)((unsigned char*)out + (long long)y * out_pitch + x * 8);
+    o[0] = __floats2half2_rn(rgb[0], rgb[1]);
+    o[1] = __floats2half2_rn(rgb[2], 1.0f);
 }
 
 // A small RGBA8 picture of the whole frame (for seek-bar thumbnails): each output pixel

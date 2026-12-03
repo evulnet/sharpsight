@@ -31,6 +31,18 @@ impl Image {
         Ok(image)
     }
 
+    /// RGBA of `pixels`, in CUDA memory the SDK allocates (contents undefined).
+    pub fn gpu(sdk: &'static Sdk, width: u32, height: u32, pixels: Pixels) -> Result<Self> {
+        let mut raw = NvCvImage::empty();
+        let (fmt, comp) = pixels.raw();
+        // SAFETY: allocates into an empty image.
+        let status =
+            unsafe { (sdk.fns.image_alloc)(&mut raw, width, height, fmt, comp, layout::CHUNKY, memory::GPU, 0) };
+        let image = Self { raw: Box::new(raw), sdk };
+        check(&sdk.fns, status, "allocating a frame in GPU memory")?;
+        Ok(image)
+    }
+
     /// RGBA, 8 bits a component, in CPU memory the SDK allocates, rows tightly packed.
     pub fn rgba_cpu(sdk: &'static Sdk, width: u32, height: u32) -> Result<Self> {
         let mut raw = NvCvImage::empty();
@@ -147,6 +159,31 @@ impl Drop for Image {
     fn drop(&mut self) {
         // SAFETY: frees what the SDK allocated (nothing, for a view: it has no deletePtr).
         unsafe { (self.sdk.fns.image_dealloc)(&mut *self.raw) };
+    }
+}
+
+/// Ways of storing RGBA pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pixels {
+    Rgba8,
+    Bgra8,
+    /// 10 bits a colour, 2 of alpha, in 32.
+    Rgb10A2,
+    Rgba16,
+    RgbaF16,
+    RgbaF32,
+}
+
+impl Pixels {
+    fn raw(self) -> (i32, i32) {
+        match self {
+            Pixels::Rgba8 => (format::RGBA, component::U8),
+            Pixels::Bgra8 => (format::BGRA, component::U8),
+            Pixels::Rgb10A2 => (format::RGBA, component::U32),
+            Pixels::Rgba16 => (format::RGBA, component::U16),
+            Pixels::RgbaF16 => (format::RGBA, component::F16),
+            Pixels::RgbaF32 => (format::RGBA, component::F32),
+        }
     }
 }
 

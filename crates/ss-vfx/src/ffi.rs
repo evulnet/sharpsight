@@ -20,7 +20,11 @@ pub mod format {
 /// `NvCVImage_ComponentType`.
 pub mod component {
     pub const U8: i32 = 1;
+    pub const U16: i32 = 2;
+    pub const F16: i32 = 4;
+    /// With RGBA: 10 bits a colour and 2 of alpha, packed into 32 (RGB10A2).
     pub const U32: i32 = 5;
+    pub const F32: i32 = 7;
 }
 
 /// The `planar` field, or the layout argument.

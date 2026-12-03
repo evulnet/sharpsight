@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sharpsight_cuda::kernels::{Kernels, YuvPicture};
+use sharpsight_cuda::kernels::{ColourStage, Kernels, Target, Transfer, YuvPicture};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
 use sharpsight_vfx::{Image, Mode, Sdk, SuperRes};
 
@@ -42,6 +42,8 @@ pub struct Rgba {
     pub width: u32,
     pub height: u32,
     pub pitch: usize,
+    /// Half floats (8 bytes a pixel) rather than 8-bit.
+    pub deep: bool,
     pub pixels: PinnedBuffer,
 }
 
@@ -83,6 +85,10 @@ pub struct FrameInfo {
     pub path: DecodePath,
     /// "4:2:0 8-bit BT.709 limited".
     pub format: String,
+    /// "BT.2020 PQ (peak 1000 nits), shown as BT.709 SDR, tone mapped from 1000 to 203 nits".
+    pub colour: String,
+    /// How precisely it's carried to the display: "16-bit float", "8-bit, dithered".
+    pub precision: String,
     /// What the enhancement chain did, or why it didn't ("VSR Standard High", "VSR needs
     /// NVIDIA's SDK: run setup").
     pub chain: String,
@@ -376,18 +382,28 @@ impl Engine {
     }
 }
 
-/// An RGBA picture in GPU memory.
+/// An RGBA picture in GPU memory: 8-bit, or half floats.
 pub struct Plane {
     buf: DeviceBuffer,
     pitch: usize,
     width: u32,
     height: u32,
+    deep: bool,
 }
 
 impl Plane {
     pub fn new(cuda: &'static Cuda, width: u32, height: u32) -> Result<Self> {
-        let (buf, pitch) = DeviceBuffer::rows(cuda, width as usize * 4, height as usize)?;
-        Ok(Self { buf, pitch, width, height })
+        Self::with_depth(cuda, width, height, false)
+    }
+
+    pub fn with_depth(cuda: &'static Cuda, width: u32, height: u32, deep: bool) -> Result<Self> {
+        let bpp = if deep { 8 } else { 4 };
+        let (buf, pitch) = DeviceBuffer::rows(cuda, width as usize * bpp, height as usize)?;
+        Ok(Self { buf, pitch, width, height, deep })
+    }
+
+    fn bytes_per_pixel(&self) -> usize {
+        if self.deep { 8 } else { 4 }
     }
 
     pub fn view(&self, sdk: &'static Sdk) -> Result<Image> {
@@ -469,14 +485,23 @@ impl Converter {
         })
     }
 
-    /// Queues the conversion of `pic`'s planes (at `ptrs`, from `upload`) into `self.rgba`.
-    /// Returns true if that had to be made anew (a new size).
-    pub fn convert(&mut self, pic: &Picture, ptrs: &[u64], pitches: &[usize], stream: &Stream) -> Result<bool> {
+    /// Queues the conversion of `pic`'s planes (at `ptrs`, from `upload`) into `self.rgba`,
+    /// for `target`: in half floats if `deep`, else 8-bit. Returns true if that had to be
+    /// made anew (a new size or depth).
+    pub fn convert(
+        &mut self,
+        pic: &Picture,
+        ptrs: &[u64],
+        pitches: &[usize],
+        stream: &Stream,
+        target: &Target,
+        deep: bool,
+    ) -> Result<bool> {
         let l = pic.layout;
         let (w, h) = (l.width, l.height);
-        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height) != (w, h));
+        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height, p.deep) != (w, h, deep));
         if fresh {
-            self.rgba = Some(Plane::new(self.cuda, w, h)?);
+            self.rgba = Some(Plane::with_depth(self.cuda, w, h, deep)?);
         }
         let rgba = self.rgba.as_ref().expect("just made");
         let yuv = YuvPicture {
@@ -492,10 +517,18 @@ impl Converter {
             matrix: l.matrix,
             full_range: l.full_range,
             chroma_location: l.chroma_location,
+            colours: l.colours,
         };
         self.frame = self.frame.wrapping_add(1);
-        // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours, w x h.
-        unsafe { self.kernels.yuv_to_rgba8(stream, &yuv, rgba.buf.ptr(), rgba.pitch, self.frame)? };
+        // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours,
+        // w x h at its depth.
+        unsafe {
+            if deep {
+                self.kernels.yuv_to_rgbaf16(stream, &yuv, target, rgba.buf.ptr(), rgba.pitch)?;
+            } else {
+                self.kernels.yuv_to_rgba8(stream, &yuv, target, rgba.buf.ptr(), rgba.pitch, self.frame)?;
+            }
+        }
         Ok(fresh)
     }
 }
@@ -508,6 +541,8 @@ struct GpuState {
     conv: Converter,
     chain: Option<Chain>,
     chain_error: Option<String>,
+    /// The display's colours.
+    target: Target,
 }
 
 impl GpuState {
@@ -521,7 +556,7 @@ impl GpuState {
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
-        Ok(Self { cuda, sdk, stream, events, conv, chain: None, chain_error: None })
+        Ok(Self { cuda, sdk, stream, events, conv, chain: None, chain_error: None, target: Target::SDR })
     }
 }
 
@@ -565,10 +600,22 @@ impl Gpu {
         let ev = &g.events;
         ev[0].record(&stream)?;
 
+        // VSR takes 8-bit RGBA only, so when it runs, that's what's made (dithered from deeper
+        // sources); otherwise deep sources, and colours that are worked on, go to the
+        // display in half floats.
+        let key = ChainKey {
+            source: (w, h),
+            restore: enhance.restore.mode().is_some(),
+            upscale: upscale_size(enhance, (w, h), target),
+        };
+        let vsr = enhance.enabled && g.sdk.is_ok() && (key.restore || key.upscale.is_some());
+        let stage = ColourStage::plan(&l.colours, &g.target);
+        let deep = !vsr && (l.bits > 8 || stage.is_some());
+
         // Upload, for pictures decoded on the CPU, then convert to RGBA.
         let (ptrs, pitches, uploaded) = g.conv.upload(pic, &stream)?;
         ev[1].record(&stream)?;
-        if g.conv.convert(pic, &ptrs, &pitches, &stream)? {
+        if g.conv.convert(pic, &ptrs, &pitches, &stream, &g.target, deep)? {
             g.chain = None;
         }
         let rgba = g.conv.rgba.as_ref().expect("converted");
@@ -589,13 +636,8 @@ impl Gpu {
                     chain_desc = "unavailable".into();
                     g.chain_error = Some(e.clone());
                 }
-                Ok(sdk) => {
+                Ok(sdk) if vsr => {
                     let sdk = *sdk;
-                    let key = ChainKey {
-                        source: (w, h),
-                        restore: enhance.restore.mode().is_some(),
-                        upscale: upscale_size(enhance, (w, h), target),
-                    };
                     if g.chain.as_ref().is_none_or(|c| c.key != key) {
                         g.chain = None;
                         rebuilt = true;
@@ -638,11 +680,15 @@ impl Gpu {
                             upscale_cpu = t.elapsed().as_secs_f32() * 1000.0;
                             ran_upscale = true;
                             parts.push(mode_label(mode));
-                        } else if key.upscale.is_none() {
-                            parts.push("no upscaling (shown no bigger than the video)".into());
                         }
-                        chain_desc = parts.join(" → ");
+                        chain_desc = parts.join(", then ");
                     }
+                }
+                Ok(_) => {
+                    // Nothing to do: no restoring, and shown no bigger than the video.
+                    g.chain = None;
+                    g.chain_error = None;
+                    chain_desc = "no upscaling (shown no bigger than the video)".into();
                 }
             }
         }
@@ -682,12 +728,21 @@ impl Gpu {
             l.matrix.name(),
             if l.full_range { "full range" } else { "limited range" }
         );
+        let precision = if last.deep {
+            "16-bit float".to_string()
+        } else if l.bits > 8 || stage.is_some() {
+            format!("8-bit, dithered{}", if vsr { " (VSR takes 8-bit only)" } else { "" })
+        } else {
+            "8-bit".to_string()
+        };
         let info = FrameInfo {
             stages,
             source_size: (w, h),
             output_size: (last.width, last.height),
             path,
             format,
+            colour: describe_colour(&l.colours, &g.target, stage.as_ref()),
+            precision,
             chain: chain_desc,
             vsr_error: g.chain_error.clone(),
             rebuilt,
@@ -723,6 +778,33 @@ fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: Chain
     Ok(Chain { key, restore, upscale })
 }
 
+/// "BT.2020 PQ (peak 1000 nits), shown as BT.709 SDR, tone mapped from 1000 to 203 nits".
+fn describe_colour(c: &sharpsight_cuda::kernels::Colours, t: &Target, stage: Option<&ColourStage>) -> String {
+    let source = match c.transfer {
+        Transfer::Pq => format!("{} PQ (peak {:.0} nits)", c.primaries.name(), c.peak),
+        tf => format!("{} {}", c.primaries.name(), tf.name()),
+    };
+    let Some(s) = stage else { return format!("{source}, shown as it is") };
+    let shown = match s.out_tf {
+        Transfer::Pq => "HDR10".to_string(),
+        Transfer::Linear => "scRGB".to_string(),
+        tf if t.transfer.is_none() => {
+            if c.transfer.is_hdr() {
+                "SDR".to_string()
+            } else {
+                tf.name().to_string()
+            }
+        }
+        tf => tf.name().to_string(),
+    };
+    let how = match s.tone_map {
+        Some((from, to)) => format!(", tone mapped from {from:.0} to {to:.0} nits"),
+        None if c.transfer.is_hdr() => ", clipped".to_string(),
+        None => String::new(),
+    };
+    format!("{source}, shown as {} {shown}{how}", t.primaries.name())
+}
+
 pub fn mode_label(m: Mode) -> String {
     let level = |l: sharpsight_vfx::Level| format!("{l:?}");
     match m {
@@ -737,13 +819,13 @@ pub fn mode_label(m: Mode) -> String {
 
 /// Queues a copy of `plane` into page-locked memory (reusing `reuse` if it fits).
 pub fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Option<Rgba>) -> Result<Rgba> {
-    let pitch = plane.width as usize * 4;
+    let pitch = plane.width as usize * plane.bytes_per_pixel();
     let len = pitch * plane.height as usize;
     let mut out = match reuse {
         Some(r) if r.pixels.len() >= len => r,
-        _ => Rgba { width: 0, height: 0, pitch, pixels: PinnedBuffer::new(cuda, len)? },
+        _ => Rgba { width: 0, height: 0, pitch, deep: false, pixels: PinnedBuffer::new(cuda, len)? },
     };
-    (out.width, out.height, out.pitch) = (plane.width, plane.height, pitch);
+    (out.width, out.height, out.pitch, out.deep) = (plane.width, plane.height, pitch, plane.deep);
     let copy = Copy2d {
         src: plane.buf.mem(plane.pitch),
         dst: out.pixels.mem(pitch),
