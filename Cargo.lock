@@ -2655,9 +2655,7 @@ dependencies = [
  "pollster",
  "rfd",
  "serde",
- "sharpsight-core",
  "sharpsight-cuda",
- "sharpsight-decode",
  "sharpsight-media",
  "sharpsight-vfx",
  "toml",
@@ -2678,28 +2676,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "sharpsight-core"
-version = "0.1.0"
-dependencies = [
- "log",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "sharpsight-cuda"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "libloading",
  "log",
-]
-
-[[package]]
-name = "sharpsight-decode"
-version = "0.1.0"
-dependencies = [
- "log",
- "sharpsight-core",
 ]
 
 [[package]]

@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use sharpsight_core::{Frame, FrameSource, YuvColour, YuvMatrix};
-use sharpsight_decode::{DecodeOptions, FfmpegSource, HwDecode};
-use sharpsight_vfx::{Colour, Image, Level, Matrix, Mode, Sdk, Stream, SuperRes};
+use sharpsight_vfx::{Level, Mode, Sdk, Stream, SuperRes};
+
+use crate::engine::{Converter, Plane, read_back};
+use crate::source::ffmpeg::FfmpegSource;
+use crate::source::{DecodePath, Next, Picture, Source};
 
 #[derive(clap::Args)]
 pub struct Bench {
@@ -83,60 +85,6 @@ fn all_modes() -> Vec<Mode> {
     v
 }
 
-fn colour(c: YuvColour) -> Colour {
-    let matrix = match c.matrix {
-        YuvMatrix::Bt601 => Matrix::Bt601,
-        YuvMatrix::Bt709 => Matrix::Bt709,
-        YuvMatrix::Bt2020 => Matrix::Bt2020,
-    };
-    Colour { matrix, full_range: c.full_range }
-}
-
-/// Puts a decoded frame into `dst` (RGBA in CUDA memory): straight from NVDEC's CUDA
-/// memory where it's there, otherwise uploaded from the CPU through `staging`.
-pub struct Feeder {
-    sdk: &'static Sdk,
-    staging: Option<Image>,
-    pub on_gpu: Option<bool>,
-}
-
-impl Feeder {
-    pub fn new(sdk: &'static Sdk) -> Self {
-        Self { sdk, staging: None, on_gpu: None }
-    }
-
-    pub fn feed(&mut self, frame: &Frame, dst: &mut Image, stream: &Stream) -> Result<()> {
-        let (w, h) = (frame.width, frame.height);
-        if let Some(yuv) = &frame.yuv
-            && let Some(cuda) = &yuv.cuda
-        {
-            let (pitch, ..) = sharpsight_core::gpu_share::nv12_layout(w, h);
-            // SAFETY: the frame holds its CUDA memory (laid out by nv12_layout) while it's used.
-            let src = unsafe { Image::nv12_view(self.sdk, cuda.pointer, w, h, pitch, colour(yuv.colour))? };
-            self.on_gpu.get_or_insert(true);
-            return src.transfer_to(dst, stream);
-        }
-        self.on_gpu.get_or_insert(false);
-        let rgba = match &frame.yuv {
-            Some(yuv) => yuv.to_rgba(w, h),
-            None => frame.rgba.clone(),
-        };
-        let staging = match &mut self.staging {
-            Some(s) if (s.width(), s.height()) == (w, h) => s,
-            s => s.insert(Image::rgba_cpu(self.sdk, w, h)?),
-        };
-        // SAFETY: a tightly packed CPU image of w*h*4 bytes, which nothing else is using.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                rgba.as_ptr(),
-                staging.pointer() as *mut u8,
-                rgba.len().min((w * h * 4) as usize),
-            )
-        };
-        staging.transfer_to(dst, stream)
-    }
-}
-
 fn even(x: f32) -> u32 {
     ((x.round() as u32) / 2 * 2).max(2)
 }
@@ -155,25 +103,30 @@ fn run_inner(args: Bench) -> Result<()> {
     } else {
         args.mode.iter().map(|m| parse_mode(m)).collect::<Result<_>>()?
     };
-    let opts = DecodeOptions { yuv: true, cuda: true, hwdec: HwDecode::Auto, ..Default::default() };
-    let mut source = FfmpegSource::open(&args.video, opts).context("opening the video")?;
+    let (mut source, _demuxer) = FfmpegSource::open(&args.video, &[]).context("opening the video")?;
     let info = source.info();
     let (w, h) = (info.width, info.height);
-    println!("{w}x{h} at {:.2} fps", info.fps);
+    println!("{w}x{h} at {:.2} fps, {}", info.fps, info.codec);
     if let Some(dir) = &args.png {
         std::fs::create_dir_all(dir)?;
     }
     let mut saved_source = false;
-    let mut feeder = Feeder::new(sdk);
+    let mut conv = Converter::new(sdk.cuda)?;
+    let stream = std::sync::Arc::new(Stream::new(sdk.cuda)?);
     for mode in modes {
         let (ow, oh) = match args.size {
             _ if !mode.scales() => (w, h),
             Some((ow, oh)) => (ow, oh),
             None => (even(w as f32 * args.scale), even(h as f32 * args.scale)),
         };
+        // Rewind and convert the first frame, so VSR is built on the plane it'll read.
+        source.seek(0.0).context("rewinding")?;
+        let Some(first) = next_picture(&mut source)? else { bail!("the video has no frames") };
+        convert(&mut conv, &first, &stream)?;
+        let input = conv.rgba.as_ref().expect("converted");
+        let output = Plane::new(sdk.cuda, ow, oh)?;
         let started = Instant::now();
-        let stream = std::sync::Arc::new(Stream::new(sdk.cuda)?);
-        let made = SuperRes::new(sdk, Image::rgba(sdk, w, h)?, Image::rgba(sdk, ow, oh)?, mode, args.strength, stream);
+        let made = SuperRes::new(sdk, input.view(sdk)?, output.view(sdk)?, mode, args.strength, stream.clone());
         let mut sr = match made {
             Ok(sr) => sr,
             Err(e) => {
@@ -183,30 +136,16 @@ fn run_inner(args: Bench) -> Result<()> {
         };
         let load = started.elapsed();
         // Decoding runs ahead on its own thread; only converting and VSR are timed.
-        log::debug!("rewinding");
-        source.seek(0).inspect_err(|e| eprintln!("error: rewinding: {e:#}"))?;
         let mut times = Vec::with_capacity(args.frames);
+        let mut pic = Some(first);
         for i in 0..args.frames.max(1) {
-            let Some(frame) = source.next_frame().inspect_err(|e| eprintln!("error: decoding: {e:#}"))? else { break };
-            let first = i == 0;
-            if first {
-                log::debug!("got frame 0 (in CUDA memory: {})", frame.yuv.as_ref().is_some_and(|y| y.cuda.is_some()));
-            }
+            let Some(p) = pic.take().map_or_else(|| next_picture(&mut source), |p| Ok(Some(p)))? else { break };
             let t = Instant::now();
-            let stream = sr.stream().clone();
-            let stream = &*stream;
-            feeder.feed(&frame, sr.input(), stream).inspect_err(|e| eprintln!("error: {e:#}"))?;
-            if first {
-                log::debug!("converted");
+            if convert(&mut conv, &p, &stream)? {
+                bail!("the video changed size part-way");
             }
-            sr.run().inspect_err(|e| eprintln!("error: {e:#}"))?;
-            if first {
-                log::debug!("queued VSR");
-            }
-            sr.wait().inspect_err(|e| eprintln!("error: {e:#}"))?;
-            if first {
-                log::debug!("VSR done");
-            }
+            sr.run()?;
+            sr.wait()?;
             if i > 0 {
                 // The first frame warms up.
                 times.push(t.elapsed());
@@ -215,18 +154,13 @@ fn run_inner(args: Bench) -> Result<()> {
                 && let Some(dir) = &args.png
             {
                 if !saved_source {
-                    let mut cpu = Image::rgba_cpu(sdk, w, h)?;
-                    sr.input().transfer_to(&mut cpu, stream)?;
-                    sr.wait()?;
-                    save_png(&dir.join("source.png"), w, h, cpu.bytes())?;
+                    save(&dir.join("source.png"), sdk, &stream, conv.rgba.as_ref().expect("converted"))?;
                     saved_source = true;
                 }
-                let mut cpu = Image::rgba_cpu(sdk, ow, oh)?;
-                sr.output().transfer_to(&mut cpu, stream)?;
-                sr.wait()?;
-                save_png(&dir.join(format!("{}.png", mode_name(mode))), ow, oh, cpu.bytes())?;
+                save(&dir.join(format!("{}.png", mode_name(mode))), sdk, &stream, &output)?;
             }
         }
+        drop(sr);
         let (mean, p95) = stats(&mut times);
         println!(
             "{:<20} {ow}x{oh}  {:6.2} ms/frame (95% under {:6.2}), loading {:.0} ms",
@@ -238,9 +172,40 @@ fn run_inner(args: Bench) -> Result<()> {
     }
     println!(
         "frames came {}",
-        if feeder.on_gpu == Some(true) { "straight from NVDEC on the GPU" } else { "through the CPU" }
+        match source.path() {
+            DecodePath::Gpu => "straight from NVDEC on the GPU".to_string(),
+            DecodePath::Cpu { reason } => format!("through the CPU ({reason})"),
+        }
     );
     Ok(())
+}
+
+fn next_picture(source: &mut FfmpegSource) -> Result<Option<Picture>> {
+    loop {
+        match source.next()? {
+            Next::Picture(p) => return Ok(Some(p)),
+            Next::Wait => continue,
+            Next::End => return Ok(None),
+        }
+    }
+}
+
+/// Converts `pic` into the converter's RGBA plane, finished before returning. True if the
+/// plane was made anew.
+fn convert(conv: &mut Converter, pic: &Picture, stream: &Stream) -> Result<bool> {
+    let (ptrs, pitches, _) = conv.upload(pic, stream)?;
+    let fresh = conv.convert(pic, &ptrs, &pitches, stream)?;
+    stream.sync()?;
+    Ok(fresh)
+}
+
+fn save(path: &Path, sdk: &'static Sdk, stream: &Stream, plane: &Plane) -> Result<()> {
+    let rgba = read_back(sdk.cuda, stream, plane, None)?;
+    stream.sync()?;
+    let row = rgba.width as usize * 4;
+    let px: Vec<u8> =
+        rgba.pixels.bytes().chunks(rgba.pitch).take(rgba.height as usize).flat_map(|r| &r[..row]).copied().collect();
+    save_png(path, rgba.width, rgba.height, &px)
 }
 
 fn stats(times: &mut [Duration]) -> (Duration, Duration) {

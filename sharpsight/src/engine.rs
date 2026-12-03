@@ -374,7 +374,7 @@ impl Engine {
 }
 
 /// An RGBA picture in GPU memory.
-struct Plane {
+pub struct Plane {
     buf: DeviceBuffer,
     pitch: usize,
     width: u32,
@@ -382,12 +382,12 @@ struct Plane {
 }
 
 impl Plane {
-    fn new(cuda: &'static Cuda, width: u32, height: u32) -> Result<Self> {
+    pub fn new(cuda: &'static Cuda, width: u32, height: u32) -> Result<Self> {
         let (buf, pitch) = DeviceBuffer::rows(cuda, width as usize * 4, height as usize)?;
         Ok(Self { buf, pitch, width, height })
     }
 
-    fn view(&self, sdk: &'static Sdk) -> Result<Image> {
+    pub fn view(&self, sdk: &'static Sdk) -> Result<Image> {
         // SAFETY: our buffer, `height` rows of `pitch` bytes; the effects using the view are
         // dropped before it (they're rebuilt together).
         unsafe { Image::rgba_view(sdk, self.buf.ptr(), self.width, self.height, self.pitch as u32) }
@@ -415,24 +415,102 @@ struct Gpu {
     failed: Option<String>,
 }
 
+/// Turns decoded pictures into RGBA in CUDA memory: uploading those decoded on the CPU,
+/// then converting from YUV.
+pub struct Converter {
+    cuda: &'static Cuda,
+    kernels: &'static Kernels,
+    /// Host pictures' planes, uploaded.
+    uploads: Vec<(DeviceBuffer, usize)>,
+    pub rgba: Option<Plane>,
+    frame: u32,
+}
+
+impl Converter {
+    pub fn new(cuda: &'static Cuda) -> Result<Self> {
+        Ok(Self { cuda, kernels: Kernels::get(cuda)?, uploads: Vec::new(), rgba: None, frame: 0 })
+    }
+
+    /// Queues the copy of a CPU-decoded picture's planes to the GPU, returning where its
+    /// planes are on the GPU and whether it had to be copied. They (and the picture's own)
+    /// must stay put until the stream's synced.
+    pub fn upload(&mut self, pic: &Picture, stream: &Stream) -> Result<(Vec<u64>, Vec<usize>, bool)> {
+        Ok(match &pic.planes {
+            Planes::Cuda { ptrs, pitches } => (ptrs.clone(), pitches.clone(), false),
+            Planes::Host { ptrs, pitches } => {
+                let sizes = pic.layout.plane_sizes();
+                if self.uploads.len() != sizes.len()
+                    || self.uploads.iter().zip(&sizes).any(|((b, p), (rb, rows))| b.len() < p * rows || *p < *rb)
+                {
+                    self.uploads = sizes
+                        .iter()
+                        .map(|&(rb, rows)| DeviceBuffer::rows(self.cuda, rb, rows))
+                        .collect::<Result<_>>()?;
+                }
+                for (i, (&(rb, rows), (buf, pitch))) in sizes.iter().zip(&self.uploads).enumerate() {
+                    let copy = Copy2d {
+                        src: Mem::Host { ptr: ptrs[i].cast(), pitch: pitches[i] },
+                        dst: buf.mem(*pitch),
+                        row_bytes: rb,
+                        rows,
+                    };
+                    // SAFETY: the picture's plane (kept until the stream's synced) into our buffer.
+                    unsafe { copy.enqueue(stream)? };
+                }
+                (
+                    self.uploads.iter().map(|(b, _)| b.ptr()).collect(),
+                    self.uploads.iter().map(|(_, p)| *p).collect(),
+                    true,
+                )
+            }
+        })
+    }
+
+    /// Queues the conversion of `pic`'s planes (at `ptrs`, from `upload`) into `self.rgba`.
+    /// Returns true if that had to be made anew (a new size).
+    pub fn convert(&mut self, pic: &Picture, ptrs: &[u64], pitches: &[usize], stream: &Stream) -> Result<bool> {
+        let l = pic.layout;
+        let (w, h) = (l.width, l.height);
+        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height) != (w, h));
+        if fresh {
+            self.rgba = Some(Plane::new(self.cuda, w, h)?);
+        }
+        let rgba = self.rgba.as_ref().expect("just made");
+        let yuv = YuvPicture {
+            planes: [ptrs[0], ptrs[1], ptrs.get(2).copied().unwrap_or(0)],
+            pitches: [pitches[0], pitches[1], pitches.get(2).copied().unwrap_or(0)],
+            width: w,
+            height: h,
+            bytes: l.bytes,
+            bits: l.bits,
+            msb_aligned: l.msb_aligned,
+            chroma_shift: l.chroma_shift,
+            interleaved: l.interleaved,
+            matrix: l.matrix,
+            full_range: l.full_range,
+            chroma_location: l.chroma_location,
+        };
+        self.frame = self.frame.wrapping_add(1);
+        // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours, w x h.
+        unsafe { self.kernels.yuv_to_rgba8(stream, &yuv, rgba.buf.ptr(), rgba.pitch, self.frame)? };
+        Ok(fresh)
+    }
+}
+
 struct GpuState {
     cuda: &'static Cuda,
     sdk: Result<&'static Sdk, String>,
-    kernels: &'static Kernels,
     stream: Arc<Stream>,
     events: [Event; 7],
-    /// Host pictures' planes, uploaded.
-    uploads: Vec<(DeviceBuffer, usize)>,
-    rgba: Option<Plane>,
+    conv: Converter,
     chain: Option<Chain>,
     chain_error: Option<String>,
-    frame: u32,
 }
 
 impl GpuState {
     fn new() -> Result<Self> {
         let cuda = Cuda::get()?;
-        let kernels = Kernels::get(cuda)?;
+        let conv = Converter::new(cuda)?;
         let stream = Arc::new(Stream::new(cuda)?);
         let events = [(); 7].map(|_| Event::new(cuda));
         let events = match events {
@@ -440,18 +518,7 @@ impl GpuState {
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
-        Ok(Self {
-            cuda,
-            sdk,
-            kernels,
-            stream,
-            events,
-            uploads: Vec::new(),
-            rgba: None,
-            chain: None,
-            chain_error: None,
-            frame: 0,
-        })
+        Ok(Self { cuda, sdk, stream, events, conv, chain: None, chain_error: None })
     }
 }
 
@@ -495,57 +562,13 @@ impl Gpu {
         let ev = &g.events;
         ev[0].record(&stream)?;
 
-        // Upload, for pictures decoded on the CPU.
-        let mut uploaded = false;
-        let (ptrs, pitches): (Vec<u64>, Vec<usize>) = match &pic.planes {
-            Planes::Cuda { ptrs, pitches } => (ptrs.clone(), pitches.clone()),
-            Planes::Host { ptrs, pitches } => {
-                uploaded = true;
-                let sizes = l.plane_sizes();
-                if g.uploads.len() != sizes.len()
-                    || g.uploads.iter().zip(&sizes).any(|((b, p), (rb, rows))| b.len() < p * rows || *p < *rb)
-                {
-                    g.uploads =
-                        sizes.iter().map(|&(rb, rows)| DeviceBuffer::rows(g.cuda, rb, rows)).collect::<Result<_>>()?;
-                }
-                for (i, (&(rb, rows), (buf, pitch))) in sizes.iter().zip(&g.uploads).enumerate() {
-                    let copy = Copy2d {
-                        src: Mem::Host { ptr: ptrs[i].cast(), pitch: pitches[i] },
-                        dst: buf.mem(*pitch),
-                        row_bytes: rb,
-                        rows,
-                    };
-                    // SAFETY: the picture's plane (kept until the stream's synced below) into our buffer.
-                    unsafe { copy.enqueue(&stream)? };
-                }
-                (g.uploads.iter().map(|(b, _)| b.ptr()).collect(), g.uploads.iter().map(|(_, p)| *p).collect())
-            }
-        };
+        // Upload, for pictures decoded on the CPU, then convert to RGBA.
+        let (ptrs, pitches, uploaded) = g.conv.upload(pic, &stream)?;
         ev[1].record(&stream)?;
-
-        // Convert to RGBA.
-        if g.rgba.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
+        if g.conv.convert(pic, &ptrs, &pitches, &stream)? {
             g.chain = None;
-            g.rgba = Some(Plane::new(g.cuda, w, h)?);
         }
-        let rgba = g.rgba.as_ref().expect("just made");
-        let yuv = YuvPicture {
-            planes: [ptrs[0], ptrs[1], ptrs.get(2).copied().unwrap_or(0)],
-            pitches: [pitches[0], pitches[1], pitches.get(2).copied().unwrap_or(0)],
-            width: w,
-            height: h,
-            bytes: l.bytes,
-            bits: l.bits,
-            msb_aligned: l.msb_aligned,
-            chroma_shift: l.chroma_shift,
-            interleaved: l.interleaved,
-            matrix: l.matrix,
-            full_range: l.full_range,
-            chroma_location: l.chroma_location,
-        };
-        g.frame = g.frame.wrapping_add(1);
-        // SAFETY: the picture's planes stay valid until the sync below; `rgba` is ours, w x h.
-        unsafe { g.kernels.yuv_to_rgba8(&stream, &yuv, rgba.buf.ptr(), rgba.pitch, g.frame)? };
+        let rgba = g.conv.rgba.as_ref().expect("converted");
         ev[2].record(&stream)?;
 
         // The enhancement chain, rebuilt when sizes or the kind of pass change.
@@ -710,7 +733,7 @@ pub fn mode_label(m: Mode) -> String {
 }
 
 /// Queues a copy of `plane` into page-locked memory (reusing `reuse` if it fits).
-fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Option<Rgba>) -> Result<Rgba> {
+pub fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Option<Rgba>) -> Result<Rgba> {
     let pitch = plane.width as usize * 4;
     let len = pitch * plane.height as usize;
     let mut out = match reuse {
