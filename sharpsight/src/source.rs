@@ -139,6 +139,9 @@ pub mod ffmpeg {
         serial: u64,
         /// After a seek, frames before this (file time) are dropped.
         drop_before: Option<f64>,
+        /// The latest frame dropped for `drop_before`: shown if the file ends first (a seek
+        /// past the last frame), rather than nothing.
+        dropped: Option<VideoFrame>,
         /// After our own seek, how far before its target the next try would read from, if
         /// the first picture's later than it (the file's seeking landed short): (target,
         /// seconds back).
@@ -271,6 +274,7 @@ pub mod ffmpeg {
                 start,
                 serial: 0,
                 drop_before: None,
+                dropped: None,
                 overshoot: None,
                 eof_sent: false,
                 last_pts: None,
@@ -407,9 +411,11 @@ pub mod ffmpeg {
                     if let (Some(t), Some(pts)) = (self.drop_before, f.pts)
                         && pts < t - frame_time * 0.5
                     {
+                        self.dropped = Some(f);
                         continue;
                     }
                     self.drop_before = None;
+                    self.dropped = None;
                     if let (Some((target, back)), Some(pts)) = (self.overshoot.take(), f.pts)
                         && pts > target + frame_time * 0.5
                         && target > self.start
@@ -425,6 +431,7 @@ pub mod ffmpeg {
                         );
                         self.serial = self.demuxer.seek_before(from, target);
                         self.decoder.flush();
+                        self.dropped = None;
                         self.eof_sent = false;
                         self.drop_before = Some(target);
                         // From the start there's no further back.
@@ -436,6 +443,12 @@ pub mod ffmpeg {
                     return Ok(Next::Picture(self.picture(f)?));
                 }
                 if self.decoder.finished() {
+                    if let Some(f) = self.dropped.take() {
+                        // Sought past the last frame: that's the one to show.
+                        self.drop_before = None;
+                        self.overshoot = None;
+                        return Ok(Next::Picture(self.picture(f)?));
+                    }
                     return Ok(Next::End);
                 }
                 if self.eof_sent {
@@ -451,6 +464,7 @@ pub mod ffmpeg {
                 if serial != self.serial {
                     // A seek elsewhere (another stream's).
                     self.decoder.flush();
+                    self.dropped = None;
                     self.serial = serial;
                     self.eof_sent = false;
                     self.drop_before = Some(self.reader.serial().1);
@@ -470,6 +484,7 @@ pub mod ffmpeg {
             let target = secs + self.start;
             self.serial = self.demuxer.seek(target);
             self.decoder.flush();
+            self.dropped = None;
             self.eof_sent = false;
             self.last_pts = None;
             self.drop_before = Some(target);

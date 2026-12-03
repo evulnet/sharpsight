@@ -133,9 +133,10 @@ impl Player {
         self.queue.len()
     }
 
-    /// Whether playback reached the end: nothing more coming and the last frame shown.
+    /// Whether playback reached the end: nothing more coming and the last frame shown (or,
+    /// after a seek that found none, none coming).
     pub fn finished(&self) -> bool {
-        self.ended && self.queue.is_empty() && !self.awaiting
+        self.ended && self.queue.is_empty()
     }
 
     /// Picks what to show now.
@@ -212,5 +213,24 @@ impl Player {
     /// The position shown: the current frame's time.
     pub fn position(&self) -> f64 {
         self.current.as_ref().map_or(self.clock.now(), |f| f.pts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seek past the last frame: the engine finds none and ends. That's the end, not a
+    /// wait for a frame that never comes.
+    #[test]
+    fn ends_after_a_seek_that_found_nothing() {
+        let mut p = Player::new(30.0);
+        p.playing = true;
+        let (serial, _) = p.restart();
+        assert!(!p.finished());
+        p.end(serial - 1);
+        assert!(!p.finished(), "an end from before the seek isn't this one's");
+        p.end(serial);
+        assert!(p.finished());
     }
 }
