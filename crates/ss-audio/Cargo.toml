@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Audio output and master clock: queued samples, time-stretch, volume, night mode"
 
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
-sharpsight-core.workspace = true
 cpal = "0.18"
+rtrb = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# The same version cpal uses, only to read the device's speaker layout.
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_System_Com"] }
+
+[build-dependencies]
+cc = "1"

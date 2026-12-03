@@ -1,367 +1,355 @@
-//! A video's soundtrack: decoded by the `ffmpeg` CLI (like the video) and played on the
-//! default output device. Its playback position is the clock the video follows.
+//! Sound output and the player's master clock.
+//!
+//! The player decodes audio itself (to interleaved f32 at [`Output::rate`] and
+//! [`Output::channels`]) and [`push`](Output::push)es it here with its timestamps. This plays
+//! it on the default output device, at any speed from 0.25x to 4x with the pitch kept, and
+//! [`position`](Output::position) says which media time is coming out of the speakers now,
+//! smoothly enough for the video to follow every frame.
+//!
+//! Threads: the decoder pushes (blocking while about [`Options::queue`] of sound is queued),
+//! the device's callback renders, and a small supervisor thread reopens the device when it
+//! goes away (and keeps the clock running meanwhile). Everything else may be called from
+//! any thread: `Output` is `Send + Sync`, so share it in an `Arc`.
 
-use std::collections::VecDeque;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+mod clock;
+mod device;
+mod dsp;
+mod engine;
+mod feed;
+mod stretch;
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SizedSample};
+use anyhow::Result;
 
-/// How far ahead of playback to decode.
-const AHEAD: Duration = Duration::from_millis(500);
+use feed::{Feeder, Place};
 
-/// Plays a file's first audio stream. Dropping it stops playback.
-pub struct Audio {
-    shared: Arc<Shared>,
+/// How the output starts. Everything but `queue` can be changed later.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// 0 to 2; see [`Output::set_volume`].
+    pub volume: f32,
+    pub muted: bool,
+    /// 0.25 to 4.
+    pub speed: f64,
+    /// Seconds; see [`Output::set_delay`].
+    pub delay: f64,
+    pub night: bool,
+    /// How much sound (at 1x; more when faster) `push` lets queue up before it blocks.
+    pub queue: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { volume: 1.0, muted: false, speed: 1.0, delay: 0.0, night: false, queue: Duration::from_millis(750) }
+    }
+}
+
+/// Which speakers the channels feed, as a `WAVEFORMATEXTENSIBLE` channel mask. Its bits
+/// are the same as FFmpeg's `AV_CH_*` (front left 0x1, front right 0x2, centre 0x4, LFE
+/// 0x8, back left/right 0x10/0x20, side left/right 0x200/0x400...), so it can go straight to
+/// `av_channel_layout_from_mask`. Channels are interleaved in mask-bit order, as FFmpeg
+/// produces them; on Linux they're reordered for ALSA here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub mask: u64,
+    /// The system said so (Windows' mix format). Otherwise it's the usual layout for the
+    /// channel count.
+    pub from_device: bool,
+}
+
+/// What became of a [`push`](Output::push).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pushed {
+    /// All of it is queued (less any overlap with what came before).
+    Queued,
+    /// [`flush`](Output::flush) was called meanwhile; the rest was dropped.
+    Flushed,
+}
+
+/// Numbers for the player's stats readout.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    /// Times the sound ran out while playing and then resumed.
+    pub underruns: u64,
+    /// Seconds of media queued and not yet heard (excluding the device's own buffer).
+    pub queued: f64,
+    /// The device's output latency, in seconds.
+    pub latency: f64,
+    /// Times the device was reopened (unplugged, default changed...).
+    pub reopens: u64,
+}
+
+/// State shared by the player's calls, the decoder, the audio callback and the supervisor.
+pub(crate) struct Shared {
+    epoch: Instant,
     rate: u32,
     channels: u16,
-    _stream: StreamHolder,
-    decoder: Option<std::thread::JoinHandle<()>>,
-}
-
-struct Shared {
-    path: PathBuf,
-    ffmpeg: PathBuf,
-    queue: Mutex<Queue>,
-    /// Wakes the decoder: there's room in the queue, or it must seek or stop.
-    wake: Condvar,
+    /// Bumped by each `flush`.
+    generation: AtomicU64,
     playing: AtomicBool,
-    /// Volume 0..1 as f32 bits.
+    speed: AtomicU64,
     volume: AtomicU32,
     muted: AtomicBool,
-    stop: AtomicBool,
-    /// Output latency estimate in microseconds.
-    latency_us: AtomicU64,
+    night: AtomicBool,
+    delay: AtomicU64,
+    underruns: AtomicU64,
+    reopens: AtomicU64,
+    latency_ns: AtomicI64,
+    /// Frames the engine holds beyond what's playing.
+    ahead: AtomicU64,
+    clock: clock::Cell,
 }
 
-struct Queue {
-    samples: VecDeque<f32>,
-    /// Bumped by every seek; data decoded for an older one is dropped.
-    generation: u64,
-    /// Media time, in seconds, of the start of this generation.
-    base: f64,
-    /// Frames (samples per channel) played since `base`.
-    played: u64,
-    /// When the last callback took data, and how many frames had been played before it.
-    last: Option<(Instant, u64)>,
-    /// The decoder reached the end of the sound for this generation.
-    ended: bool,
-    /// Decoding failed; playback continues without sound.
-    failed: bool,
-}
-
-impl Audio {
-    /// Starts at `start` seconds, paused. `Ok(None)` if the file has no sound or there's
-    /// no output device; the video then plays silently by the wall clock.
-    pub fn open(
-        path: &Path,
-        ffmpeg_dir: Option<&Path>,
-        start: f64,
-        volume: f32,
-        muted: bool,
-    ) -> anyhow::Result<Option<Self>> {
-        let tool = |name: &str| ffmpeg_dir.map_or_else(|| PathBuf::from(name), |d| d.join(name));
-        if !has_audio(&tool("ffprobe"), path)? {
-            log::info!("{} has no sound", path.display());
-            return Ok(None);
-        }
-        let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            log::warn!("no audio output device; playing without sound");
-            return Ok(None);
-        };
-        let supported = device.default_output_config().context("querying the audio output device")?;
-        let config = supported.config();
-        let (rate, channels) = (config.sample_rate, config.channels);
-        let shared = Arc::new(Shared {
-            path: path.to_path_buf(),
-            ffmpeg: tool("ffmpeg"),
-            queue: Mutex::new(Queue {
-                samples: VecDeque::new(),
-                generation: 0,
-                base: start.max(0.0),
-                played: 0,
-                last: None,
-                ended: false,
-                failed: false,
-            }),
-            wake: Condvar::new(),
+impl Shared {
+    fn new(rate: u32, channels: u16, o: &Options) -> Self {
+        Self {
+            epoch: Instant::now(),
+            rate,
+            channels,
+            generation: AtomicU64::new(0),
             playing: AtomicBool::new(false),
-            volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
-            muted: AtomicBool::new(muted),
-            stop: AtomicBool::new(false),
-            latency_us: AtomicU64::new(0),
-        });
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, config, shared.clone()),
-            cpal::SampleFormat::I16 => build::<i16>(&device, config, shared.clone()),
-            cpal::SampleFormat::U16 => build::<u16>(&device, config, shared.clone()),
-            cpal::SampleFormat::I32 => build::<i32>(&device, config, shared.clone()),
-            other => bail!("unsupported audio sample format {other:?}"),
-        }?;
-        stream.play().context("starting audio output")?;
-        log::info!("playing sound at {rate} Hz, {channels} channels");
-        let decoder = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("audio-decode".into())
-                .spawn(move || decode_loop(&shared, rate, channels))?
-        };
-        Ok(Some(Self { shared, rate, channels, _stream: StreamHolder(stream), decoder: Some(decoder) }))
+            speed: AtomicU64::new(clamp_speed(o.speed).to_bits()),
+            volume: AtomicU32::new(clamp_volume(o.volume).to_bits()),
+            muted: AtomicBool::new(o.muted),
+            night: AtomicBool::new(o.night),
+            delay: AtomicU64::new(finite(o.delay).to_bits()),
+            underruns: AtomicU64::new(0),
+            reopens: AtomicU64::new(0),
+            latency_ns: AtomicI64::new(0),
+            ahead: AtomicU64::new(0),
+            clock: clock::Cell::default(),
+        }
     }
 
-    /// Continue from `secs` seconds into the file.
-    pub fn seek(&self, secs: f64) {
-        let mut q = self.shared.queue.lock().unwrap();
-        q.generation += 1;
-        q.base = secs.max(0.0);
-        q.played = 0;
-        q.last = None;
-        q.samples.clear();
-        q.ended = false;
-        drop(q);
-        self.shared.wake.notify_all();
+    /// Nanoseconds since `epoch`: the timebase of the clock snapshots.
+    fn now(&self) -> i64 {
+        self.epoch.elapsed().as_nanos() as i64
+    }
+
+    fn speed(&self) -> f64 {
+        f64::from_bits(self.speed.load(Ordering::Relaxed))
+    }
+
+    /// The amplitude to apply now.
+    fn gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            dsp::volume_gain(f32::from_bits(self.volume.load(Ordering::Relaxed)))
+        }
+    }
+}
+
+fn clamp_speed(s: f64) -> f64 {
+    if s.is_finite() { s.clamp(0.25, 4.0) } else { 1.0 }
+}
+
+fn clamp_volume(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 }
+}
+
+fn finite(x: f64) -> f64 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// The parts that don't need a device: everything the player and decoder call.
+pub(crate) struct Core {
+    shared: Arc<Shared>,
+    feeder: Mutex<Feeder>,
+    smoother: Mutex<clock::Smoother>,
+    /// `Options::queue`, in frames at 1x.
+    queue: usize,
+}
+
+/// How long a blocked `push` sleeps before looking for room again.
+const PUSH_POLL: Duration = Duration::from_millis(3);
+
+impl Core {
+    /// The shared state and push side, and the engine that renders what's pushed.
+    fn new(rate: u32, channels: u16, o: &Options, map: Option<Vec<usize>>) -> Result<(Self, engine::Engine)> {
+        let shared = Arc::new(Shared::new(rate, channels, o));
+        let queue = (o.queue.as_secs_f64().clamp(0.1, 10.0) * rate as f64) as usize;
+        // Room for the queue at 4x, and a bit.
+        let (feeder, samples, markers) = Feeder::new(channels as usize, rate, queue * 4 + rate as usize / 2);
+        let engine = engine::Engine::new(shared.clone(), samples, markers, map)?;
+        let core = Self { shared, feeder: Mutex::new(feeder), smoother: Mutex::new(clock::Smoother::default()), queue };
+        Ok((core, engine))
+    }
+
+    fn push(&self, pts: f64, samples: &[f32]) -> Pushed {
+        let ch = self.shared.channels as usize;
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return Pushed::Queued;
+        }
+        let mut f = self.feeder.lock().unwrap();
+        let generation = f.generation;
+        let (mut anchor, mut silence, mut data) = match feed::place(f.next(), pts, frames, self.shared.rate as f64) {
+            Place::Anchor => (true, 0, &samples[..frames * ch]),
+            Place::Continue { silence, skip } => (false, silence, &samples[skip * ch..frames * ch]),
+        };
+        loop {
+            if f.generation != generation {
+                return Pushed::Flushed;
+            }
+            if anchor && f.anchor(pts) {
+                anchor = false;
+            }
+            if !anchor {
+                // Faster playback drains the queue faster, so let more queue up.
+                let limit = (self.queue as f64 * self.shared.speed().max(1.0)) as usize;
+                let (quiet, taken) = f.write(limit, silence, data);
+                silence -= quiet;
+                data = &data[taken * ch..];
+                if silence == 0 && data.is_empty() {
+                    return Pushed::Queued;
+                }
+            }
+            // Full: wait without holding the lock, so `flush` can get in.
+            drop(f);
+            std::thread::sleep(PUSH_POLL);
+            f = self.feeder.lock().unwrap();
+        }
+    }
+
+    fn flush(&self) {
+        let mut f = self.feeder.lock().unwrap();
+        let generation = f.generation + 1;
+        f.restart(generation);
+        self.shared.generation.store(generation, Ordering::Release);
+        self.smoother.lock().unwrap().reset();
+    }
+
+    fn position_at(&self, now: i64) -> Option<f64> {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        let snap = self.shared.clock.load();
+        let p = self.smoother.lock().unwrap().position(snap, generation, now)?;
+        Some(p + f64::from_bits(self.shared.delay.load(Ordering::Relaxed)))
+    }
+
+    fn stats(&self) -> Stats {
+        let queued = self.feeder.lock().unwrap().queued() as u64 + self.shared.ahead.load(Ordering::Relaxed);
+        Stats {
+            underruns: self.shared.underruns.load(Ordering::Relaxed),
+            queued: queued as f64 / self.shared.rate as f64,
+            latency: self.shared.latency_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+            reopens: self.shared.reopens.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Sound playing on the default output device. Dropping it stops the sound.
+pub struct Output {
+    core: Core,
+    layout: Layout,
+    device: Arc<Mutex<String>>,
+    supervisor: Option<(Sender<device::Event>, JoinHandle<()>)>,
+}
+
+impl Output {
+    /// Opens the default output device, paused. `Ok(None)` if there's no output device:
+    /// the player should then run on the wall clock.
+    pub fn open(opts: Options) -> Result<Option<Output>> {
+        let Some(device::Opened { core, layout, name, supervisor }) = device::open_default(&opts)? else {
+            return Ok(None);
+        };
+        Ok(Some(Output { core, layout, device: name, supervisor: Some(supervisor) }))
+    }
+
+    /// The sample rate to decode to: the device's own (its shared-mode mix rate on Windows),
+    /// so nothing resamples twice.
+    pub fn rate(&self) -> u32 {
+        self.core.shared.rate
+    }
+
+    /// The channel count to decode to.
+    pub fn channels(&self) -> u16 {
+        self.core.shared.channels
+    }
+
+    /// Which speakers those channels are; see [`Layout`].
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// The output device's name, for display. It changes if the device is replaced.
+    pub fn device_name(&self) -> String {
+        self.device.lock().unwrap().clone()
+    }
+
+    /// Queues interleaved samples (at `rate()` and `channels()`) whose first frame has media
+    /// time `pts` seconds. Blocks while the queue is full, which paces the decoder; returns
+    /// [`Pushed::Flushed`] early if [`flush`](Self::flush) is called meanwhile (which is also
+    /// how to release a decoder blocked here while paused). Call from one thread at a time.
+    ///
+    /// Timestamps needn't be perfect: within 30 ms of where the last push ended counts as
+    /// contiguous; a gap of up to 10 s is filled with silence, an overlap of up to 1 s is
+    /// trimmed off this push, and bigger jumps restart the timeline at `pts` (the clock
+    /// jumps with it when that sound plays).
+    pub fn push(&self, pts: f64, samples: &[f32]) -> Pushed {
+        self.core.push(pts, samples)
+    }
+
+    /// Drops everything queued, for a seek. [`position`](Self::position) is `None` until
+    /// sound pushed after this is heard. Stop the decoder pushing pre-seek sound first:
+    /// anything pushed after this call counts as post-seek.
+    pub fn flush(&self) {
+        self.core.flush()
     }
 
     pub fn set_playing(&self, playing: bool) {
-        if self.shared.playing.swap(playing, Ordering::Relaxed) != playing {
-            // Restart the interpolation from the next callback.
-            self.shared.queue.lock().unwrap().last = None;
-        }
+        self.core.shared.playing.store(playing, Ordering::Relaxed);
     }
 
+    /// 0 to 2. The amplitude is the square (so equal steps sound even): 1 is unity, 2 is
+    /// +12 dB, with a limiter so the boost doesn't clip harshly.
     pub fn set_volume(&self, volume: f32) {
-        self.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.core.shared.volume.store(clamp_volume(volume).to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::Relaxed);
+        self.core.shared.muted.store(muted, Ordering::Relaxed);
     }
 
-    /// Where playback is, in seconds into the file: what's coming out of the speakers
-    /// now. `None` once the sound can't serve as the clock: it has ended or failed.
+    /// Audio delay correction, in media seconds: positive makes the sound late relative to
+    /// the picture (the clock reads `secs` ahead of what's heard, so the video runs that much
+    /// ahead), negative makes it early.
+    pub fn set_delay(&self, secs: f64) {
+        self.core.shared.delay.store(finite(secs).to_bits(), Ordering::Relaxed);
+    }
+
+    /// 0.25 to 4, keeping the pitch. Takes effect within about 100 ms, smoothly.
+    pub fn set_speed(&self, speed: f64) {
+        self.core.shared.speed.store(clamp_speed(speed).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Night mode: compresses the dynamic range (quiet dialogue up, explosions down).
+    pub fn set_night(&self, night: bool) {
+        self.core.shared.night.store(night, Ordering::Relaxed);
+    }
+
+    /// The media time, in seconds, of the sound coming out of the speakers now (plus the
+    /// delay correction). Smooth and never going back while playing; holds still when
+    /// paused or starved; `None` after a flush until new sound is heard.
     pub fn position(&self) -> Option<f64> {
-        let q = self.shared.queue.lock().unwrap();
-        if q.failed || (q.ended && q.samples.is_empty()) {
-            return None;
-        }
-        let rate = self.rate as f64;
-        let latency = self.shared.latency_us.load(Ordering::Relaxed) as f64 / 1e6;
-        let played = q.played as f64 / rate;
-        let now = match q.last {
-            // Between callbacks, move on with the wall clock, up to what's been handed over.
-            Some((at, before)) if self.shared.playing.load(Ordering::Relaxed) => {
-                (before as f64 / rate + at.elapsed().as_secs_f64()).min(played)
-            }
-            _ => played,
-        };
-        Some(q.base + (now - latency).max(0.0))
+        self.core.position_at(self.core.shared.now())
     }
 
-    /// Whether there's sound decoded to play from the current position (or there won't be).
-    pub fn primed(&self) -> bool {
-        let q = self.shared.queue.lock().unwrap();
-        q.failed || q.ended || q.samples.len() >= (self.rate as usize * self.channels as usize) / 10
+    pub fn stats(&self) -> Stats {
+        self.core.stats()
     }
 }
 
-impl Drop for Audio {
+impl Drop for Output {
     fn drop(&mut self) {
-        self.shared.playing.store(false, Ordering::Relaxed);
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_all();
-        if let Some(d) = self.decoder.take() {
-            let _ = d.join();
+        if let Some((tx, thread)) = self.supervisor.take() {
+            let _ = tx.send(device::Event::Stop);
+            let _ = thread.join();
         }
-    }
-}
-
-/// Keeps the output stream alive. It's created on the player thread and only dropped,
-/// never used, after that.
-struct StreamHolder(#[allow(dead_code)] cpal::Stream);
-// SAFETY: the stream is only ever dropped after creation, on the same thread that made
-// it (the player thread owns `Audio` throughout).
-unsafe impl Send for StreamHolder {}
-
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, shared: Arc<Shared>) -> anyhow::Result<cpal::Stream>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let channels = config.channels as usize;
-    let stream = device.build_output_stream::<T, _, _>(
-        config,
-        move |out, info| {
-            let ts = info.timestamp();
-            let latency = ts.playback.duration_since(ts.callback);
-            shared.latency_us.store(latency.as_micros() as u64, Ordering::Relaxed);
-            if !shared.playing.load(Ordering::Relaxed) {
-                return; // the buffer comes filled with silence
-            }
-            let gain = if shared.muted.load(Ordering::Relaxed) {
-                0.0
-            } else {
-                // Squared, so the volume steps sound even.
-                let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-                v * v
-            };
-            let mut q = shared.queue.lock().unwrap();
-            let frames = (out.len() / channels).min(q.samples.len() / channels);
-            let before = q.played;
-            for (o, s) in out[..frames * channels].iter_mut().zip(q.samples.drain(..frames * channels)) {
-                *o = T::from_sample(s * gain);
-            }
-            q.played += frames as u64;
-            if frames > 0 {
-                q.last = Some((Instant::now(), before));
-            }
-            drop(q);
-            shared.wake.notify_all();
-        },
-        |e| log::warn!("audio output: {e}"),
-        None,
-    )?;
-    Ok(stream)
-}
-
-fn has_audio(ffprobe: &Path, path: &Path) -> anyhow::Result<bool> {
-    let mut cmd = Command::new(ffprobe);
-    cmd.args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0"]).arg(path);
-    sharpsight_core::no_console(&mut cmd);
-    let out = cmd.output().context("running ffprobe")?;
-    Ok(out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
-}
-
-/// Decodes from the current position into the queue, keeping `AHEAD` of playback, and
-/// starts over whenever there's a seek.
-fn decode_loop(shared: &Shared, rate: u32, channels: u16) {
-    let frame_bytes = 4 * channels as usize;
-    let ahead = (AHEAD.as_secs_f64() * rate as f64) as usize * channels as usize;
-    let mut buf = vec![0u8; 4096 * frame_bytes];
-    let stopped = || shared.stop.load(Ordering::Relaxed);
-    while !stopped() {
-        let (generation, base) = {
-            let q = shared.queue.lock().unwrap();
-            (q.generation, q.base)
-        };
-        let mut child = match spawn(shared, base, rate, channels) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("can't decode the sound: {e:#}");
-                shared.queue.lock().unwrap().failed = true;
-                return;
-            }
-        };
-        let mut out = child.stdout.take().unwrap();
-        let mut carry = Vec::new();
-        loop {
-            // Wait for room, a seek, or the end.
-            {
-                let q = shared.queue.lock().unwrap();
-                let q = shared
-                    .wake
-                    .wait_while(q, |q| q.generation == generation && q.samples.len() >= ahead && !stopped())
-                    .unwrap();
-                if q.generation != generation || stopped() {
-                    break;
-                }
-            }
-            let n = match out.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let mut q = shared.queue.lock().unwrap();
-                    if q.generation == generation {
-                        q.ended = true;
-                    }
-                    // Nothing more to do until a seek (or stop).
-                    let _q = shared.wake.wait_while(q, |q| q.generation == generation && !stopped()).unwrap();
-                    break;
-                }
-                Ok(n) => n,
-            };
-            carry.extend_from_slice(&buf[..n]);
-            let whole = carry.len() / frame_bytes * frame_bytes;
-            let mut q = shared.queue.lock().unwrap();
-            if q.generation != generation {
-                break;
-            }
-            q.samples.extend(carry[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
-            drop(q);
-            carry.drain(..whole);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-fn spawn(shared: &Shared, start: f64, rate: u32, channels: u16) -> anyhow::Result<Child> {
-    let mut cmd = Command::new(&shared.ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if start > 0.0 {
-        cmd.args(["-ss", &format!("{start:.6}")]);
-    }
-    cmd.arg("-i").arg(&shared.path);
-    cmd.args([
-        "-vn",
-        "-sn",
-        "-map",
-        "0:a:0",
-        "-f",
-        "f32le",
-        "-ac",
-        &channels.to_string(),
-        "-ar",
-        &rate.to_string(),
-        "-",
-    ]);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    sharpsight_core::no_console(&mut cmd);
-    let mut child = cmd.spawn().context("running ffmpeg for the sound")?;
-    // It's stopped part way on every seek, which it complains about: only for --debug.
-    sharpsight_core::Stderr::capture(&mut child, "ffmpeg (sound)");
-    Ok(child)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tone(dir: &Path) -> PathBuf {
-        let path = dir.join("tone.mkv");
-        let ok = Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
-            .args(["-f", "lavfi", "-i", "color=c=red:s=32x32:d=2", "-shortest"])
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(ok, "making the test video failed");
-        path
-    }
-
-    #[test]
-    fn detects_sound() {
-        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
-            eprintln!("skipping: no ffmpeg");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("sharpsight-audio-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let with = tone(&dir);
-        assert!(has_audio(Path::new("ffprobe"), &with).unwrap());
-        let without = dir.join("silent.mkv");
-        assert!(
-            Command::new("ffmpeg")
-                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=32x32:d=1"])
-                .arg(&without)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(!has_audio(Path::new("ffprobe"), &without).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
