@@ -345,10 +345,10 @@ pub mod ffmpeg {
             loop {
                 if let Some(f) = self.decoder.receive()? {
                     let frame_time = 1.0 / self.info.fps.max(1.0);
-                    if let (Some(t), Some(pts)) = (self.drop_before, f.pts) {
-                        if pts < t - frame_time * 0.5 {
-                            continue;
-                        }
+                    if let (Some(t), Some(pts)) = (self.drop_before, f.pts)
+                        && pts < t - frame_time * 0.5
+                    {
+                        continue;
                     }
                     self.drop_before = None;
                     return Ok(Next::Picture(self.picture(f)?));

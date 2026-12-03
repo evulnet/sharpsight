@@ -87,6 +87,11 @@ pub struct FrameInfo {
     /// NVIDIA's SDK: run setup").
     pub chain: String,
     pub vsr_error: Option<String>,
+    /// The enhancement chain was (re)built for this frame, which holds things up for a
+    /// moment (loading VSR's models), so it's late through no fault of playback.
+    pub rebuilt: bool,
+    /// VSR changed the picture (so there's something to compare).
+    pub enhanced: bool,
 }
 
 pub struct Output {
@@ -99,7 +104,7 @@ pub struct Output {
 }
 
 pub enum Event_ {
-    Frame(Output),
+    Frame(Box<Output>),
     End { serial: u64 },
     Error(String),
 }
@@ -333,7 +338,7 @@ impl Engine {
             self.slots_out += 1;
             let out = Output { pts: picture.pts, serial: self.serial, refresh: is_refresh, slot, info };
             self.last = Some(picture);
-            self.send(EngineEvent::Frame(out))?;
+            self.send(EngineEvent::Frame(Box::new(out)))?;
             if let Flow::Quit = self.drain(None)? {
                 return Ok(());
             }
@@ -545,6 +550,7 @@ impl Gpu {
 
         // The enhancement chain, rebuilt when sizes or the kind of pass change.
         let mut chain_desc = String::from("off");
+        let mut rebuilt = false;
         let mut ran_restore = false;
         let mut ran_upscale = false;
         // The SDK does some of its work on streams of its own, which events on ours don't
@@ -566,7 +572,11 @@ impl Gpu {
                     };
                     if g.chain.as_ref().is_none_or(|c| c.key != key) {
                         g.chain = None;
-                        match build_chain(sdk, &stream, rgba, key, enhance) {
+                        rebuilt = true;
+                        let t = Instant::now();
+                        let built = build_chain(sdk, &stream, rgba, key, enhance);
+                        log::debug!("built the chain for {key:?} in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+                        match built {
                             Ok(c) => {
                                 g.chain = Some(c);
                                 g.chain_error = None;
@@ -654,6 +664,8 @@ impl Gpu {
             format,
             chain: chain_desc,
             vsr_error: g.chain_error.clone(),
+            rebuilt,
+            enhanced: !shown_is_source,
         };
         Ok((slot, info))
     }

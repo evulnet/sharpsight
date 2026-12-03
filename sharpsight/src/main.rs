@@ -36,6 +36,9 @@ enum Command {
     /// Play a file without a window, printing the performance readouts.
     #[command(hide = true)]
     EngineTest(enginetest::EngineTest),
+    /// Draw the window offscreen and save it as a PNG.
+    #[command(hide = true)]
+    Screenshot(app::Screenshot),
 }
 
 fn main() -> Result<()> {
@@ -55,5 +58,6 @@ fn main() -> Result<()> {
         }
         Some(Command::Bench(b)) => bench::run(b),
         Some(Command::EngineTest(t)) => enginetest::run(t),
+        Some(Command::Screenshot(s)) => app::screenshot(s),
     }
 }

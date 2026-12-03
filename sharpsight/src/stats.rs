@@ -48,6 +48,8 @@ pub struct Stats {
     display: VecDeque<(Instant, f32)>,
     pub dropped: u64,
     pub late: u64,
+    /// The last timings while frames were coming, shown once they stop (paused).
+    last: Summary,
 }
 
 fn trim<T>(q: &mut VecDeque<(Instant, T)>, now: Instant) {
@@ -102,7 +104,14 @@ impl Stats {
             }
             _ => 0.0,
         };
-        Summary {
+        if self.frames.is_empty() {
+            return Summary {
+                fps,
+                display: Timing::of(self.display.iter().map(|(_, m)| *m).collect()),
+                ..self.last.clone()
+            };
+        }
+        self.last = Summary {
             fps,
             decode: of(&|s| Some(s.decode)),
             upload: of(&|s| s.upload),
@@ -112,7 +121,8 @@ impl Stats {
             readback: of(&|s| Some(s.readback)),
             display: Timing::of(self.display.iter().map(|(_, m)| *m).collect()),
             gpu: of(&|s| Some(s.gpu_total())),
-        }
+        };
+        self.last.clone()
     }
 }
 

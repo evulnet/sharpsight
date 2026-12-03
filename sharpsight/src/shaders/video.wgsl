@@ -65,8 +65,13 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     }
     let uv = local / view.rect.zw;
     if (view.wipe.x >= 0.0) {
-        if (abs(px.x - view.wipe.x) < view.wipe.y * 0.5) {
+        // White with a dark edge, so it shows on bright pictures and dark ones.
+        let d = abs(px.x - view.wipe.x);
+        if (d < view.wipe.y * 0.5) {
             return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        }
+        if (d < view.wipe.y * 0.5 + 1.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         if (px.x < view.wipe.x) {
             return vec4<f32>(bicubic(source, uv).rgb, 1.0);

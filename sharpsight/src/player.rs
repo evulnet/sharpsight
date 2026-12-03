@@ -137,9 +137,16 @@ impl Player {
             return t;
         }
         let now = self.clock.now();
+        // A frame held up by the chain being built (opening, resizing, changing settings):
+        // playback carries on from it, rather than dropping its way back to the clock.
+        if let Some(f) = self.queue.pop_front_if(|f| f.info.rebuilt && f.pts <= now + 0.002) {
+            self.clock.set(f.pts);
+            self.replace(f, &mut t);
+            return t;
+        }
         // The latest frame that's due; any due before it are dropped.
         let mut pick = None;
-        while self.queue.front().is_some_and(|f| f.pts <= now + 0.002) {
+        while self.queue.front().is_some_and(|f| f.pts <= now + 0.002 && !(f.info.rebuilt && pick.is_some())) {
             if let Some(old) = pick.replace(self.queue.pop_front().expect("checked")) {
                 t.dropped += 1;
                 t.done.push(old);

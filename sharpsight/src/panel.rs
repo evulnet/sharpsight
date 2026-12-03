@@ -57,15 +57,30 @@ pub fn time(secs: f64) -> String {
     }
 }
 
+/// Play or pause, drawn (the fonts have no such symbols).
+fn play_button(ui: &mut Ui, enabled: bool, playing: bool) -> egui::Response {
+    let r = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::vec2(30.0, 24.0)));
+    let colour = ui.style().interact(&r).fg_stroke.color;
+    let c = r.rect.center();
+    let p = ui.painter();
+    if playing {
+        for dx in [-3.5f32, 3.5] {
+            p.rect_filled(egui::Rect::from_center_size(c + egui::vec2(dx, 0.0), egui::vec2(3.5, 12.0)), 1.0, colour);
+        }
+    } else {
+        p.add(egui::Shape::convex_polygon(
+            vec![c + egui::vec2(-4.5, -6.5), c + egui::vec2(6.5, 0.0), c + egui::vec2(-4.5, 6.5)],
+            colour,
+            egui::Stroke::NONE,
+        ));
+    }
+    r
+}
+
 /// The bar along the bottom.
 pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        let play = if v.playing { "⏸" } else { "▶" };
-        if ui
-            .add_enabled(v.video.is_some(), egui::Button::new(RichText::new(play).size(18.0)))
-            .on_hover_text("Play / pause (Space)")
-            .clicked()
-        {
+        if play_button(ui, v.video.is_some(), v.playing).on_hover_text("Play / pause (Space)").clicked() {
             actions.push(Action::TogglePlay);
         }
         let duration = v.video.and_then(|i| i.duration).unwrap_or(0.0);
@@ -209,9 +224,13 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
     ui.heading("Performance");
     let sm = v.summary;
     let fps = v.video.map_or(0.0, |i| i.fps) as f32;
-    let colour = if !v.playing || fps <= 0.0 || sm.fps >= fps * 0.97 { GREEN } else { AMBER };
-    ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, fps)).color(colour).size(16.0))
-        .on_hover_text("New frames shown a second, over the last second, against the video's frame rate.");
+    if v.playing {
+        let colour = if fps <= 0.0 || sm.fps >= fps * 0.97 { GREEN } else { AMBER };
+        ui.label(RichText::new(format!("{:.1} of {:.3} fps", sm.fps, fps)).color(colour).size(16.0))
+            .on_hover_text("New frames shown a second, over the last second, against the video's frame rate.");
+    } else {
+        ui.label(RichText::new("Paused").size(16.0)).on_hover_text("Timings are from the last second played.");
+    }
 
     egui::Grid::new("stages").num_columns(3).striped(true).show(ui, |ui| {
         ui.label(RichText::new("Stage").strong());
@@ -250,7 +269,7 @@ fn performance(ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
             } else {
                 RED
             };
-            ui.add(egui::ProgressBar::new(share.min(1.0)).fill(colour).text(format!(
+            ui.add(egui::ProgressBar::new(share.min(1.0)).fill(colour).corner_radius(2.0).text(format!(
                 "GPU {:.1} ms of the {:.1} ms a frame has ({:.0}%)",
                 gpu.mean,
                 budget,

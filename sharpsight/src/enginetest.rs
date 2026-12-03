@@ -72,11 +72,13 @@ pub fn run(a: EngineTest) -> Result<()> {
                 EngineEvent::Frame(out) => {
                     stats.processed(out.info.stages);
                     last_info = Some(out.info.clone());
-                    if out.refresh && paused_at.is_some() {
+                    if out.refresh
+                        && let Some(p) = paused_at
+                    {
                         refreshes += 1;
-                        println!("refreshed paused frame at {:.3} (paused on {:.3})", out.pts, paused_at.unwrap());
+                        println!("refreshed paused frame at {:.3} (paused on {p:.3})", out.pts);
                     }
-                    if let Some(stale) = player.push(out) {
+                    if let Some(stale) = player.push(*out) {
                         let _ = engine.free.send(stale.slot);
                     }
                 }
@@ -174,11 +176,16 @@ pub fn run(a: EngineTest) -> Result<()> {
         anyhow::ensure!(refreshes >= 1, "the paused frame wasn't redone");
     }
     if let (Some(p), Some((w, h, px))) = (&a.png, last_rgba) {
-        let file = std::fs::File::create(p)?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.write_header()?.write_image_data(&px)?;
+        save_png(p, w, h, &px)?;
         println!("wrote {}x{} to {}", w, h, p.display());
     }
+    Ok(())
+}
+
+pub fn save_png(p: &std::path::Path, w: u32, h: u32, px: &[u8]) -> Result<()> {
+    let file = std::fs::File::create(p)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.write_header()?.write_image_data(px)?;
     Ok(())
 }

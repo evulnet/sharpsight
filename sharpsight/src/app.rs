@@ -27,6 +27,9 @@ pub enum Wake {
     Setup,
 }
 
+/// How long the video's size has to stay put before VSR's rebuilt for it.
+const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
 pub fn run(file: Option<PathBuf>) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -49,11 +52,77 @@ struct Media {
     frame: Option<FrameInfo>,
 }
 
-struct Ui {
-    window: Arc<Window>,
+/// Where the UI runs: a window, or (for checks without a screen) an offscreen picture.
+pub enum Host {
+    Window { window: Arc<Window>, egui_winit: Box<egui_winit::State>, proxy: EventLoopProxy<Wake> },
+    Headless { size: (u32, u32), events: Vec<egui::Event>, started: Instant, fullscreen: bool },
+}
+
+impl Host {
+    fn request_redraw(&self) {
+        if let Host::Window { window, .. } = self {
+            window.request_redraw();
+        }
+    }
+
+    fn wake(&self) -> Arc<dyn Fn(Wake) + Send + Sync> {
+        match self {
+            Host::Window { proxy, .. } => {
+                let proxy = proxy.clone();
+                Arc::new(move |w| {
+                    let _ = proxy.send_event(w);
+                })
+            }
+            Host::Headless { .. } => Arc::new(|_| {}),
+        }
+    }
+
+    fn set_title(&self, t: &str) {
+        if let Host::Window { window, .. } = self {
+            window.set_title(t);
+        }
+    }
+
+    fn fullscreen(&self) -> bool {
+        match self {
+            Host::Window { window, .. } => window.fullscreen().is_some(),
+            Host::Headless { fullscreen, .. } => *fullscreen,
+        }
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        match self {
+            Host::Window { window, .. } => window.set_fullscreen(on.then_some(Fullscreen::Borderless(None))),
+            Host::Headless { fullscreen, .. } => *fullscreen = on,
+        }
+    }
+
+    fn take_input(&mut self) -> egui::RawInput {
+        match self {
+            Host::Window { window, egui_winit, .. } => egui_winit.take_egui_input(window),
+            Host::Headless { size, events, started, .. } => egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size.0 as f32, size.1 as f32),
+                )),
+                time: Some(started.elapsed().as_secs_f64()),
+                events: std::mem::take(events),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn platform_output(&mut self, out: egui::PlatformOutput) {
+        if let Host::Window { window, egui_winit, .. } = self {
+            egui_winit.handle_platform_output(window, out);
+        }
+    }
+}
+
+pub struct Ui {
+    host: Host,
     display: Display,
     egui: egui::Context,
-    egui_winit: egui_winit::State,
     settings: Settings,
     panel: PanelState,
     media: Option<Media>,
@@ -68,8 +137,9 @@ struct Ui {
     sent_compare: bool,
     /// The wipe line, as a fraction across the video.
     wipe: f32,
-    proxy: EventLoopProxy<Wake>,
     last_save: Instant,
+    /// A new video size waiting to settle before it's sent.
+    pending_target: Option<((u32, u32), Instant)>,
 }
 
 impl ApplicationHandler<Wake> for App {
@@ -99,15 +169,18 @@ impl ApplicationHandler<Wake> for App {
                 m.engine.send(Command::RetrySdk);
                 ui.refresh();
             }
-            ui.window.request_redraw();
+            ui.host.request_redraw();
         }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(ui) = &mut self.ui else { return };
-        let response = ui.egui_winit.on_window_event(&ui.window, &event);
+        let response = {
+            let Host::Window { window, egui_winit, .. } = &mut ui.host else { return };
+            egui_winit.on_window_event(window, &event)
+        };
         if response.repaint {
-            ui.window.request_redraw();
+            ui.host.request_redraw();
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -118,7 +191,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Resized(size) => {
                 ui.display.resize(size.width, size.height);
-                ui.window.request_redraw();
+                ui.host.request_redraw();
             }
             WindowEvent::DroppedFile(path) => {
                 ui.open(&path);
@@ -140,7 +213,7 @@ impl ApplicationHandler<Wake> for App {
         let Some(ui) = &mut self.ui else { return };
         // Playing: draw every refresh (presenting waits for vsync).
         if ui.media.as_ref().is_some_and(|m| m.player.playing) {
-            ui.window.request_redraw();
+            ui.host.request_redraw();
         }
         el.set_control_flow(ControlFlow::Wait);
     }
@@ -156,9 +229,8 @@ impl Ui {
                     .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 300.0)),
             )?,
         );
-        let display = Display::new(window.clone())?;
+        let display = Display::new(Some(window.clone()), (0, 0))?;
         let egui = egui::Context::default();
-        egui.set_visuals(egui::Visuals::dark());
         let egui_winit = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,
@@ -167,12 +239,23 @@ impl Ui {
             None,
             Some(display.max_texture_side()),
         );
-        let settings = Settings::load();
-        Ok(Self {
-            window,
+        let host = Host::Window { window, egui_winit: Box::new(egui_winit), proxy };
+        Ok(Self::with(host, display, egui, Settings::load()))
+    }
+
+    /// A UI drawn offscreen at `size`, for checks without a screen.
+    pub fn headless(size: (u32, u32), settings: Settings) -> Result<Self> {
+        let display = Display::new(None, size)?;
+        let host = Host::Headless { size, events: Vec::new(), started: Instant::now(), fullscreen: false };
+        Ok(Self::with(host, display, egui::Context::default(), settings))
+    }
+
+    fn with(host: Host, display: Display, egui: egui::Context, settings: Settings) -> Self {
+        egui.set_visuals(egui::Visuals::dark());
+        Self {
+            host,
             display,
             egui,
-            egui_winit,
             settings,
             panel: PanelState::default(),
             media: None,
@@ -184,12 +267,12 @@ impl Ui {
             sent_target: (0, 0),
             sent_compare: false,
             wipe: 0.5,
-            proxy,
             last_save: Instant::now(),
-        })
+            pending_target: None,
+        }
     }
 
-    fn open(&mut self, path: &Path) {
+    pub fn open(&mut self, path: &Path) {
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
         self.display.clear_video();
@@ -198,16 +281,14 @@ impl Ui {
             Ok((s, _demuxer)) => Box::new(s),
             Err(e) => {
                 self.error = Some(format!("Couldn't open {}: {e:#}", path.display()));
-                self.window.request_redraw();
+                self.host.request_redraw();
                 return;
             }
         };
         let info = source.info();
-        let proxy = self.proxy.clone();
+        let wake = self.host.wake();
         let target = self.target_size(&info);
-        let engine = engine::start(source, self.settings.enhance.clone(), target, move || {
-            let _ = proxy.send_event(Wake::Engine);
-        });
+        let engine = engine::start(source, self.settings.enhance.clone(), target, move || wake(Wake::Engine));
         engine.send(Command::Compare(self.settings.compare));
         // Serial 0, waiting for the engine's first frame.
         let mut player = Player::new(info.fps);
@@ -219,9 +300,9 @@ impl Ui {
         self.sent_compare = self.settings.compare;
         self.stats = Stats::default();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.window.set_title(&format!("{name} - Sharpsight"));
+        self.host.set_title(&format!("{name} - Sharpsight"));
         self.media = Some(Media { engine, player, info, frame: None });
-        self.window.request_redraw();
+        self.host.request_redraw();
     }
 
     /// The size frames should be made at for the current rectangle.
@@ -249,7 +330,7 @@ impl Ui {
         }
         m.player.clock.set(secs);
         m.engine.send(Command::Seek { secs, serial });
-        self.window.request_redraw();
+        self.host.request_redraw();
     }
 
     /// While paused, shows the current picture again with the latest settings.
@@ -267,8 +348,8 @@ impl Ui {
     }
 
     fn toggle_fullscreen(&mut self) {
-        let full = self.window.fullscreen().is_some();
-        self.window.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+        let full = self.host.fullscreen();
+        self.host.set_fullscreen(!full);
     }
 
     fn open_dialog(&mut self) {
@@ -290,19 +371,19 @@ impl Ui {
 
     fn setup_vsr(&mut self) {
         let status = self.setup.clone();
-        let proxy = self.proxy.clone();
+        let wake = self.host.wake();
         *status.lock().unwrap() = Some("Starting the download…".into());
         std::thread::spawn(move || {
             let say = |s: &str| {
                 *status.lock().unwrap() = Some(s.to_string());
-                let _ = proxy.send_event(Wake::Engine);
+                wake(Wake::Engine);
             };
             let result = sharpsight_vfx::setup::install(&say);
             *status.lock().unwrap() = match result {
                 Ok(_) => None,
                 Err(e) => Some(format!("Setup failed: {e:#}")),
             };
-            let _ = proxy.send_event(Wake::Setup);
+            wake(Wake::Setup);
         });
     }
 
@@ -322,7 +403,7 @@ impl Ui {
                 self.seek(p + if ctrl { 30.0 } else { 5.0 });
             }
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
-            Key::Named(NamedKey::Escape) if self.window.fullscreen().is_some() => self.toggle_fullscreen(),
+            Key::Named(NamedKey::Escape) if self.host.fullscreen() => self.toggle_fullscreen(),
             Key::Named(NamedKey::Tab) => self.settings.show_panel = !self.settings.show_panel,
             Key::Character(c) => match c.to_lowercase().as_str() {
                 "f" => self.toggle_fullscreen(),
@@ -333,7 +414,7 @@ impl Ui {
             },
             _ => {}
         }
-        self.window.request_redraw();
+        self.host.request_redraw();
     }
 
     fn position(&self) -> f64 {
@@ -348,7 +429,7 @@ impl Ui {
                 EngineEvent::Frame(out) => {
                     self.stats.processed(out.info.stages);
                     m.frame = Some(out.info.clone());
-                    if let Some(stale) = m.player.push(out) {
+                    if let Some(stale) = m.player.push(*out) {
                         let _ = m.engine.free.send(stale.slot);
                     }
                 }
@@ -381,15 +462,15 @@ impl Ui {
         }
     }
 
-    fn redraw(&mut self) -> Result<()> {
+    pub fn redraw(&mut self) -> Result<()> {
         let started = Instant::now();
         self.take_frames();
 
-        let raw = self.egui_winit.take_egui_input(&self.window);
+        let raw = self.host.take_input();
         let mut actions = Vec::new();
         let summary = self.stats.summary();
         let setup = self.setup.lock().unwrap().clone();
-        let fullscreen = self.window.fullscreen().is_some();
+        let fullscreen = self.host.fullscreen();
         let mut central = egui::Rect::NOTHING;
         let mut wipe_drag: Option<f32> = None;
         let mut double_clicked = false;
@@ -411,6 +492,7 @@ impl Ui {
             let state = &mut self.panel;
             let wipe = self.wipe;
             let compare = settings.compare;
+            let enhanced = view.frame.is_some_and(|f| f.enhanced);
             self.egui.run_ui(raw, |ui| {
                 egui::Panel::bottom("controls").show(ui, |ui| {
                     panel::controls(ui, &view, settings, state, &mut actions);
@@ -439,24 +521,35 @@ impl Ui {
                         {
                             wipe_drag = Some(((p.x - fit.left()) / fit.width()).clamp(0.0, 1.0));
                         }
-                        // Labels either side of the line.
+                        // A handle mid-way down, and labels either side, on dark pills so
+                        // they show on any picture.
                         let painter = ui.painter();
+                        let mid = egui::pos2(x, fit.center().y);
+                        painter.circle(mid, 13.0, egui::Color32::from_black_alpha(170), (2.0, egui::Color32::WHITE));
+                        for dx in [-4.0f32, 4.0] {
+                            let tip = if dx < 0.0 { -4.0 } else { 4.0 };
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![
+                                    egui::pos2(mid.x + dx + tip, mid.y),
+                                    egui::pos2(mid.x + dx, mid.y - 4.0),
+                                    egui::pos2(mid.x + dx, mid.y + 4.0),
+                                ],
+                                egui::Color32::WHITE,
+                                egui::Stroke::NONE,
+                            ));
+                        }
                         let font = egui::FontId::proportional(14.0);
-                        let y = fit.top() + 8.0;
-                        painter.text(
-                            egui::pos2(x - 8.0, y),
-                            egui::Align2::RIGHT_TOP,
-                            "Original",
-                            font.clone(),
-                            egui::Color32::WHITE,
-                        );
-                        painter.text(
-                            egui::pos2(x + 8.0, y),
-                            egui::Align2::LEFT_TOP,
-                            "Enhanced",
-                            font,
-                            egui::Color32::WHITE,
-                        );
+                        let y = fit.top() + 10.0;
+                        let right = if enhanced { "Enhanced" } else { "Enhanced (VSR isn't changing this video)" };
+                        for (text, pos, align) in [
+                            ("Original", egui::pos2(x - 10.0, y), egui::Align2::RIGHT_TOP),
+                            (right, egui::pos2(x + 10.0, y), egui::Align2::LEFT_TOP),
+                        ] {
+                            let galley = painter.layout_no_wrap(text.into(), font.clone(), egui::Color32::WHITE);
+                            let r = align.anchor_size(pos, galley.size()).expand2(egui::vec2(6.0, 3.0));
+                            painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(170));
+                            painter.galley(r.min + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
+                        }
                     }
                     if view.video.is_none() {
                         ui.painter().text(
@@ -470,7 +563,7 @@ impl Ui {
                 });
             })
         };
-        self.egui_winit.handle_platform_output(&self.window, output.platform_output);
+        self.host.platform_output(output.platform_output);
         if let Some(w) = wipe_drag {
             self.wipe = w;
         }
@@ -519,11 +612,12 @@ impl Ui {
         let delay = output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
         if delay.is_some_and(|d| d.is_zero())
             || setup.is_some()
+            || self.pending_target.is_some()
             || self.media.as_ref().is_some_and(|m| m.player.playing)
         {
-            self.window.request_redraw();
+            self.host.request_redraw();
         }
-        if self.last_save.elapsed().as_secs() >= 5 {
+        if matches!(self.host, Host::Window { .. }) && self.last_save.elapsed().as_secs() >= 5 {
             self.settings.save();
             self.last_save = Instant::now();
         }
@@ -539,11 +633,22 @@ impl Ui {
             self.sent_enhance = Some(self.settings.enhance.clone());
             changed = true;
         }
+        // A new size is sent once it's settled (a window being dragged bigger goes through
+        // dozens, and each rebuilds VSR); till then the last output's scaled to fit.
         let target = (self.rect.w as u32, self.rect.h as u32);
         if target.0 > 0 && target != self.sent_target {
-            m.engine.send(Command::Target(target.0, target.1));
-            self.sent_target = target;
-            changed = true;
+            match self.pending_target {
+                Some((t, since)) if t == target && since.elapsed() >= TARGET_SETTLE => {
+                    m.engine.send(Command::Target(target.0, target.1));
+                    self.sent_target = target;
+                    self.pending_target = None;
+                    changed = true;
+                }
+                Some((t, _)) if t == target => {}
+                _ => self.pending_target = Some((target, Instant::now())),
+            }
+        } else {
+            self.pending_target = None;
         }
         if self.settings.compare != self.sent_compare {
             m.engine.send(Command::Compare(self.settings.compare));
@@ -563,4 +668,62 @@ fn egui_fit(area: egui::Rect, aspect: f32) -> egui::Rect {
         (area.width(), area.width() / aspect)
     };
     egui::Rect::from_center_size(area.center(), egui::vec2(w, h))
+}
+
+/// Draws the whole window offscreen and saves it as a PNG: the UI as it'd look, for checks
+/// without a screen.
+#[derive(clap::Args)]
+pub struct Screenshot {
+    file: PathBuf,
+    /// Where to save it.
+    #[arg(long)]
+    png: PathBuf,
+    /// Window size, WxH.
+    #[arg(long, default_value = "1600x900")]
+    size: String,
+    /// Seconds of playback before the picture's taken.
+    #[arg(long, default_value_t = 2.0)]
+    after: f64,
+    /// Pause first (the play button and paused readouts).
+    #[arg(long)]
+    paused: bool,
+    /// Show the before/after wipe, at this fraction across.
+    #[arg(long)]
+    wipe: Option<f32>,
+    /// VSR off.
+    #[arg(long)]
+    off: bool,
+}
+
+pub fn screenshot(a: Screenshot) -> Result<()> {
+    let (w, h) = anyhow::Context::context(a.size.split_once('x'), "--size is WxH")?;
+    let size = (w.parse()?, h.parse()?);
+    let mut settings = Settings { compare: a.wipe.is_some(), ..Settings::default() };
+    settings.enhance.enabled = !a.off;
+    let mut ui = Ui::headless(size, settings)?;
+    if let Some(f) = a.wipe {
+        ui.wipe = f;
+    }
+    ui.open(&a.file);
+    let started = Instant::now();
+    let mut paused = false;
+    while started.elapsed().as_secs_f64() < a.after {
+        ui.redraw()?;
+        if a.paused && !paused && started.elapsed().as_secs_f64() > a.after * 0.5 {
+            ui.toggle_play();
+            paused = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    // A couple more so the panel's readouts settle on the last state.
+    for _ in 0..3 {
+        ui.redraw()?;
+    }
+    if let Some(e) = &ui.error {
+        eprintln!("error: {e}");
+    }
+    let (w, h, px) = ui.display.capture()?;
+    crate::enginetest::save_png(&a.png, w, h, &px)?;
+    println!("saved {w}x{h}");
+    Ok(())
 }
