@@ -245,11 +245,13 @@ pub struct Upscale {
     pub level: Level,
     /// How strongly VSR's enhancement is applied, 0 to 1.
     pub strength: f32,
+    /// How much of the detail VSR smoothed away is put back, 0 (none) to 1 (all of it).
+    pub recover: f32,
 }
 
 impl Default for Upscale {
     fn default() -> Self {
-        Self { family: Family::Auto, level: Level::High, strength: 1.0 }
+        Self { family: Family::Auto, level: Level::High, strength: 1.0, recover: 0.0 }
     }
 }
 

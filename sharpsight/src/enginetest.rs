@@ -55,6 +55,9 @@ pub struct EngineTest {
     /// Frame generation, at this quality: low, medium or high.
     #[arg(long)]
     frame_gen: Option<String>,
+    /// Recover detail, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    recover: f32,
     /// The display's refresh rate, Hz (for frame generation).
     #[arg(long, default_value_t = 120.0)]
     hz: f64,
@@ -89,6 +92,7 @@ pub fn run(a: EngineTest) -> Result<()> {
         }
     }
     enhance.auto = a.auto;
+    enhance.upscale.recover = a.recover;
     if a.denoise {
         enhance.restore.kind = RestoreKind::Denoise;
     }

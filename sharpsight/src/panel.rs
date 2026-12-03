@@ -1467,6 +1467,11 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
                 .on_hover_text("How much of VSR's enhancement is applied.");
+            ui.add(egui::Slider::new(&mut e.upscale.recover, 0.0..=1.0).text("Recover detail")).on_hover_text(
+                "Puts back fine detail and texture VSR smoothed away, taken from the video itself. \
+                 Noise comes back with it, so a little (0.2 to 0.4) is usually best. Where VSR kept the \
+                 detail there's nothing to put back, so edges aren't sharpened twice.",
+            );
         }
         ui.add(egui::Slider::new(&mut e.sharpen, 0.0..=1.0).text("Sharpening")).on_hover_text(
             "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \

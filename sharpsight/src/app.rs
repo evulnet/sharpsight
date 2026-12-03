@@ -2318,6 +2318,9 @@ pub struct Screenshot {
     /// Film grain, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     grain: f32,
+    /// Recover detail, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    recover: f32,
     /// Colour upsampled smoothly, not along luma's edges.
     #[arg(long)]
     no_cfl: bool,
@@ -2416,6 +2419,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.sharpen = a.sharpen;
     settings.enhance.deband = a.deband;
     settings.enhance.grain = a.grain;
+    settings.enhance.upscale.recover = a.recover;
     settings.enhance.chroma_from_luma = !a.no_cfl;
     settings.enhance.auto = a.auto;
     settings.variable_refresh = a.vrr;

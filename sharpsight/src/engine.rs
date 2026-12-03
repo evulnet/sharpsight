@@ -867,6 +867,17 @@ impl Plane {
         Ok(Self { buf, pitch, width, height, pixel })
     }
 
+    /// As the detail recovery kernels take it (8- or 10-bit packing).
+    pub fn packed(&self) -> sharpsight_cuda::kernels::Packed {
+        sharpsight_cuda::kernels::Packed {
+            ptr: self.buf.ptr(),
+            pitch: self.pitch,
+            width: self.width,
+            height: self.height,
+            ten_bit: self.pixel == Pixel::Rgb10a2,
+        }
+    }
+
     pub fn view(&self, sdk: &'static Sdk) -> Result<Image> {
         // SAFETY: our buffer, `height` rows of `pitch` bytes; the effects using the view are
         // dropped before it (they're rebuilt together).
@@ -901,6 +912,8 @@ struct Chain {
     key: ChainKey,
     restore: Option<(SuperRes, Plane)>,
     upscale: Option<(SuperRes, Plane)>,
+    /// Scratch for recovering detail after upscaling: the video's size, half-float RGBA.
+    residual: Option<(DeviceBuffer, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1505,6 +1518,25 @@ impl Gpu {
                             }
                             let t = Instant::now();
                             sr.run()?;
+                            let recover = enhance.upscale.recover.clamp(0.0, 1.0);
+                            let recovered = match (&c.residual, &c.upscale) {
+                                (Some((res, pitch)), Some((_, out))) if recover > 0.0 => {
+                                    // SAFETY: the chain's planes and scratch, the sizes given,
+                                    // kept until it's rebuilt (after the stream's done).
+                                    unsafe {
+                                        g.conv.kernels.recover_detail(
+                                            &stream,
+                                            &rgba.packed(),
+                                            &out.packed(),
+                                            res.ptr(),
+                                            *pitch,
+                                            recover,
+                                        )?
+                                    };
+                                    true
+                                }
+                                _ => false,
+                            };
                             if timed {
                                 stream.sync()?;
                                 g.pass_ms[1] = t.elapsed().as_secs_f32() * 1000.0;
@@ -1516,6 +1548,9 @@ impl Gpu {
                             } else {
                                 mode_label(mode)
                             });
+                            if recovered {
+                                parts.push(format!("detail recovered ({:.0}%)", recover * 100.0));
+                            }
                         }
                         chain_desc = parts.join(", then ");
                     }
@@ -1847,7 +1882,13 @@ fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: Chain
         }
         None => None,
     };
-    Ok(Chain { key, restore, upscale })
+    let residual = match (&upscale, rgba.pixel) {
+        (Some(_), Pixel::Rgba8 | Pixel::Rgb10a2) => {
+            Some(DeviceBuffer::rows(cuda, sharpsight_cuda::kernels::Kernels::residual_row_bytes(w), h as usize)?)
+        }
+        _ => None,
+    };
+    Ok(Chain { key, restore, upscale, residual })
 }
 
 /// "BT.2020 PQ (peak 1000 nits), shown as BT.709 SDR, tone mapped from 1000 to 203 nits".

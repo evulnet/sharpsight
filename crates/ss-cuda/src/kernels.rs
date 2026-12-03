@@ -632,7 +632,21 @@ pub struct Kernels {
     yuv_to_rgba8_thumb: Function,
     measure_pq: Function,
     luma_proxy: Function,
+    detail_residual: Function,
+    detail_add: Function,
     _convert: Module,
+    _detail: Module,
+}
+
+/// A packed RGB picture on the GPU, as [`Kernels::recover_detail`] takes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Packed {
+    pub ptr: DevicePtr,
+    pub pitch: usize,
+    pub width: u32,
+    pub height: u32,
+    /// 10 bits a colour (R in the low bits, then G, B and 2 of alpha), not 8 (RGBA).
+    pub ten_bit: bool,
 }
 
 impl Kernels {
@@ -644,6 +658,7 @@ impl Kernels {
     fn load(cuda: &'static Cuda) -> Result<Self> {
         let convert = Module::load(cuda, include_str!("../kernels/convert.ptx"), "the colour conversion kernels")
             .context("Sharpsight's GPU code wouldn't load (is the driver too old?)")?;
+        let detail = Module::load(cuda, include_str!("../kernels/detail.ptx"), "the detail recovery kernels")?;
         Ok(Self {
             yuv_to_rgba8: convert.function("yuv_to_rgba8")?,
             yuv_to_rgbaf16: convert.function("yuv_to_rgbaf16")?,
@@ -651,7 +666,10 @@ impl Kernels {
             yuv_to_rgba8_thumb: convert.function("yuv_to_rgba8_thumb")?,
             measure_pq: convert.function("measure_pq")?,
             luma_proxy: convert.function("luma_proxy")?,
+            detail_residual: detail.function("detail_residual")?,
+            detail_add: detail.function("detail_add")?,
             _convert: convert,
+            _detail: detail,
         })
     }
 
@@ -730,6 +748,67 @@ impl Kernels {
         (src.width.div_ceil(1 << sx) * src.height.div_ceil(1 << sy)) as usize * 4
     }
 
+    /// Bytes a residual for [`recover_detail`](Self::recover_detail) takes a row, for a
+    /// `width`-pixel video (half-float RGBA).
+    pub fn residual_row_bytes(width: u32) -> usize {
+        width as usize * 8
+    }
+
+    /// Adds back to `big` (VSR's picture, in place) `amount` (0 to 1) of what VSR took from
+    /// `src` (the picture VSR was given, in the same packing): `src` less `big` averaged down
+    /// to `src`'s size, upscaled. `residual` is scratch, `src`'s size, rows
+    /// [`residual_row_bytes`](Self::residual_row_bytes) or more apart (`residual_pitch`).
+    ///
+    /// # Safety
+    /// The pictures and `residual` must be the sizes given and stay valid until the stream
+    /// gets past this.
+    pub unsafe fn recover_detail(
+        &self,
+        stream: &Stream,
+        src: &Packed,
+        big: &Packed,
+        residual: DevicePtr,
+        residual_pitch: usize,
+        amount: f32,
+    ) -> Result<()> {
+        if src.ten_bit != big.ten_bit {
+            anyhow::bail!("recovering detail between pictures packed differently");
+        }
+        let mut format = big.ten_bit as i32;
+        let (mut sp, mut sp_pitch, mut sw, mut sh) = (src.ptr, src.pitch as i32, src.width as i32, src.height as i32);
+        let (mut bp, mut bp_pitch, mut bw, mut bh) = (big.ptr, big.pitch as i32, big.width as i32, big.height as i32);
+        let (mut rp, mut rp_pitch, mut amount) = (residual, residual_pitch as i32, amount);
+        let mut a = [
+            arg(&mut sp),
+            arg(&mut sp_pitch),
+            arg(&mut sw),
+            arg(&mut sh),
+            arg(&mut bp),
+            arg(&mut bp_pitch),
+            arg(&mut bw),
+            arg(&mut bh),
+            arg(&mut format),
+            arg(&mut rp),
+            arg(&mut rp_pitch),
+        ];
+        // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
+        unsafe { self.detail_residual.launch_2d(stream, src.width, src.height, &mut a)? };
+        let mut b = [
+            arg(&mut bp),
+            arg(&mut bp_pitch),
+            arg(&mut bw),
+            arg(&mut bh),
+            arg(&mut format),
+            arg(&mut rp),
+            arg(&mut rp_pitch),
+            arg(&mut sw),
+            arg(&mut sh),
+            arg(&mut amount),
+        ];
+        // SAFETY: as above.
+        unsafe { self.detail_add.launch_2d(stream, big.width, big.height, &mut b) }
+    }
+
     /// Works out, into `out`, the luma where each of `src`'s chroma samples sits, for
     /// chroma from luma to read (set [`YuvPicture::proxy`] to it).
     ///
@@ -789,6 +868,77 @@ impl Kernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Detail put back lands where it was: a bright line in the video, VSR's picture flat
+    /// grey, comes back as a line where the video's maps to. (Needs an NVIDIA GPU: passes
+    /// without one.)
+    #[test]
+    fn recovered_detail_lands_in_place() {
+        use crate::{Copy2d, DeviceBuffer, Mem};
+        let Ok(cuda) = Cuda::get() else { return };
+        let k = Kernels::get(cuda).unwrap();
+        let stream = Stream::new(cuda).unwrap();
+        for (sw, sh, bw, bh, lx, ly, want) in
+            [(48u32, 32u32, 84u32, 56u32, 20u32, 10u32, (35u32, 18u32)), (1280, 720, 2212, 1244, 640, 360, (1106, 622))]
+        {
+            for ten_bit in [false, true] {
+                let px = |v: u8| -> [u8; 4] {
+                    if ten_bit {
+                        let c = v as u32 * 1023 / 255;
+                        (c | c << 10 | c << 20 | 3 << 30).to_le_bytes()
+                    } else {
+                        [v, v, v, 255]
+                    }
+                };
+                // A line down column `lx` and across row `ly`.
+                let mut src = vec![0u8; (sw * sh * 4) as usize];
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let v = if x == lx || y == ly { 230 } else { 128 };
+                        src[((y * sw + x) * 4) as usize..][..4].copy_from_slice(&px(v));
+                    }
+                }
+                let big: Vec<u8> = (0..bw * bh).flat_map(|_| px(128)).collect();
+                let up = |host: &[u8], w: u32, h: u32| {
+                    let (b, pitch) = DeviceBuffer::rows(cuda, w as usize * 4, h as usize).unwrap();
+                    let c = Copy2d {
+                        src: Mem::Host { ptr: host.as_ptr().cast(), pitch: w as usize * 4 },
+                        dst: b.mem(pitch),
+                        row_bytes: w as usize * 4,
+                        rows: h as usize,
+                    };
+                    unsafe { c.enqueue(&stream).unwrap() };
+                    (b, pitch)
+                };
+                let (sb, sp) = up(&src, sw, sh);
+                let (bb, bp) = up(&big, bw, bh);
+                let (res, rp) = DeviceBuffer::rows(cuda, Kernels::residual_row_bytes(sw), sh as usize).unwrap();
+                let s = Packed { ptr: sb.ptr(), pitch: sp, width: sw, height: sh, ten_bit };
+                let b = Packed { ptr: bb.ptr(), pitch: bp, width: bw, height: bh, ten_bit };
+                unsafe { k.recover_detail(&stream, &s, &b, res.ptr(), rp, 1.0).unwrap() };
+                let mut out = vec![0u8; (bw * bh * 4) as usize];
+                let c = Copy2d {
+                    src: bb.mem(bp),
+                    dst: Mem::Host { ptr: out.as_mut_ptr().cast(), pitch: bw as usize * 4 },
+                    row_bytes: bw as usize * 4,
+                    rows: bh as usize,
+                };
+                unsafe { c.enqueue(&stream).unwrap() };
+                stream.sync().unwrap();
+                let grey = |x: u32, y: u32| -> u32 {
+                    let p = &out[((y * bw + x) * 4) as usize..][..4];
+                    if ten_bit { u32::from_le_bytes(p.try_into().unwrap()) & 1023 } else { p[0] as u32 }
+                };
+                // Column 20's centre, 20.5 of 48, is 35.875 of 84: pixel 35. Row 10's, 10.5 of 32, is
+                // 18.375 of 56: pixel 18.
+                let col = (0..bw).max_by_key(|&x| grey(x, 40)).unwrap();
+                let row = (0..bh).max_by_key(|&y| grey(70, y)).unwrap();
+                assert_eq!((col, row), want, "{sw}x{sh} ten_bit {ten_bit}");
+                // Away from the lines, the grey's untouched.
+                assert!(grey(5, 40).abs_diff(grey(6, 40)) <= 1);
+            }
+        }
+    }
 
     fn apply(m: &[f32; 9], off: &[f32; 3], code: [f64; 3]) -> [f64; 3] {
         let c = [code[0] - off[0] as f64, code[1] - off[1] as f64, code[2] - off[2] as f64];
