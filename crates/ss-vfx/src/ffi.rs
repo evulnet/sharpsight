@@ -14,6 +14,9 @@ pub const SUCCESS: Status = 0;
 pub mod format {
     pub const RGBA: i32 = 6;
     pub const BGRA: i32 = 7;
+    /// `NVCV_RGB10A2`: 10 bits each of R, G and B and 2 of alpha, packed in 32 (with
+    /// [`component::P32`]). Found by trying: TrueHDR's only output, and VSR's 10-bit images.
+    pub const RGB10A2: i32 = 13;
     pub const YUV420: i32 = 10;
 }
 
@@ -22,8 +25,9 @@ pub mod component {
     pub const U8: i32 = 1;
     pub const U16: i32 = 2;
     pub const F16: i32 = 4;
-    /// With RGBA: 10 bits a colour and 2 of alpha, packed into 32 (RGB10A2).
     pub const U32: i32 = 5;
+    /// `NVCV_P32`: a packed 32-bit pixel, for [`format::RGB10A2`].
+    pub const P32: i32 = 11;
     pub const F32: i32 = 7;
 }
 

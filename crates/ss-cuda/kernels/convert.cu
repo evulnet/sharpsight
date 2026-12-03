@@ -242,6 +242,21 @@ extern "C" __global__ void yuv_to_rgba8(Yuv p, unsigned long long out, int out_p
     *(uchar4*)((unsigned char*)out + (long long)y * out_pitch + x * 4) = o;
 }
 
+// To packed 10-bit RGB (R in the low bits, then G, B, and 2 bits of alpha, opaque), for VSR's
+// 10-bit mode and the display, with triangular dither of `dither` 10-bit steps.
+extern "C" __global__ void yuv_to_rgb10a2(Yuv p, unsigned long long out, int out_pitch, float dither, unsigned frame) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) return;
+    float rgb[3];
+    rgb_at(p, x, y, rgb);
+    unsigned o = 3u << 30;
+    for (int i = 0; i < 3; i++) {
+        float d = dither * (noise(x, y, frame, i) + noise(x, y, frame, i + 3) - 1.0f);
+        o |= (unsigned)fminf(fmaxf(rgb[i] * 1023.0f + d + 0.5f, 0.0f), 1023.0f) << (10 * i);
+    }
+    *(unsigned*)((unsigned char*)out + (long long)y * out_pitch + x * 4) = o;
+}
+
 // To half-float RGBA (alpha 1), for the display: deep sources shown without VSR, and HDR.
 // Values aren't clamped, so scRGB's out-of-gamut and over-white ones survive.
 extern "C" __global__ void yuv_to_rgbaf16(Yuv p, unsigned long long out, int out_pitch) {

@@ -589,8 +589,8 @@ fn decoding(ui: &mut Ui, v: &View) {
             value(ui, &f.colour);
             ui.end_row();
             ui.label("Precision").on_hover_text(
-                "How finely the colours are carried to the screen. VSR works in 8 bits, so deeper video is \
-                 dithered for it; without VSR it stays in 16-bit floats until the display.",
+                "How finely the colours are carried to the screen. Deeper video goes through VSR in 10 bits \
+                 (all it takes beside 8), or without VSR in 16-bit floats, dithered to the display.",
             );
             value(ui, &f.precision);
             ui.end_row();

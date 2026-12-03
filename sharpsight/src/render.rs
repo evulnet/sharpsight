@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use winit::window::Window;
 
-use crate::engine::{Encoding, Rgba};
+use crate::engine::{Encoding, Pixel, Rgba};
 
 pub struct Display {
     /// None when drawing offscreen.
@@ -648,7 +648,11 @@ fn half_to_f32(h: u16) -> f32 {
 /// Copies `pic` into `slot`'s texture (made anew if the size changed); true if it was.
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<wgpu::Texture>, pic: &Rgba) -> bool {
     let mut made = false;
-    let format = if pic.deep { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+    let format = match pic.pixel {
+        Pixel::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+        Pixel::Rgb10a2 => wgpu::TextureFormat::Rgb10a2Unorm,
+        Pixel::RgbaF16 => wgpu::TextureFormat::Rgba16Float,
+    };
     if slot.as_ref().is_none_or(|t| (t.width(), t.height(), t.format()) != (pic.width, pic.height, format)) {
         *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("video"),

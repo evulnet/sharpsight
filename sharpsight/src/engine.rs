@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvPicture};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
-use sharpsight_vfx::{Image, Mode, Sdk, SuperRes};
+use sharpsight_vfx::{Image, Mode, Pixels, Sdk, SuperRes};
 
 use crate::settings::{Enhance, OutputSize};
 use crate::source::{DecodePath, Next, Picture, Planes, Source};
@@ -58,7 +58,7 @@ impl Default for Screen {
 
 impl Screen {
     /// What to convert to, for a picture of `colours`; `vsr` if it's going through VSR
-    /// (8-bit only, so HDR goes as PQ, not scRGB).
+    /// (8- or 10-bit only, so HDR goes as PQ, not scRGB).
     fn target(&self, colours: &Colours, vsr: bool) -> (Target, Encoding) {
         if colours.transfer.is_hdr()
             && let Some((peak, white)) = self.hdr
@@ -124,13 +124,38 @@ pub enum Encoding {
     Pq,
 }
 
+/// How an RGB picture's pixels are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pixel {
+    #[default]
+    Rgba8,
+    /// 10 bits each of R (the low bits), G and B, and 2 of alpha, in 32: what VSR takes
+    /// beside 8-bit.
+    Rgb10a2,
+    /// Half floats: deep video shown without VSR, and scRGB.
+    RgbaF16,
+}
+
+impl Pixel {
+    pub fn bytes(self) -> usize {
+        if self == Pixel::RgbaF16 { 8 } else { 4 }
+    }
+
+    fn vfx(self) -> Pixels {
+        match self {
+            Pixel::Rgba8 => Pixels::Rgba8,
+            Pixel::Rgb10a2 => Pixels::Rgb10A2,
+            Pixel::RgbaF16 => Pixels::RgbaF16,
+        }
+    }
+}
+
 /// An RGBA picture in page-locked memory, ready to upload.
 pub struct Rgba {
     pub width: u32,
     pub height: u32,
     pub pitch: usize,
-    /// Half floats (8 bytes a pixel) rather than 8-bit.
-    pub deep: bool,
+    pub pixel: Pixel,
     pub encoding: Encoding,
     pub pixels: PinnedBuffer,
 }
@@ -479,34 +504,29 @@ impl Engine {
     }
 }
 
-/// An RGBA picture in GPU memory: 8-bit, or half floats.
+/// An RGB picture in GPU memory.
 pub struct Plane {
     buf: DeviceBuffer,
     pitch: usize,
     width: u32,
     height: u32,
-    deep: bool,
+    pixel: Pixel,
 }
 
 impl Plane {
     pub fn new(cuda: &'static Cuda, width: u32, height: u32) -> Result<Self> {
-        Self::with_depth(cuda, width, height, false)
+        Self::with_pixel(cuda, width, height, Pixel::Rgba8)
     }
 
-    pub fn with_depth(cuda: &'static Cuda, width: u32, height: u32, deep: bool) -> Result<Self> {
-        let bpp = if deep { 8 } else { 4 };
-        let (buf, pitch) = DeviceBuffer::rows(cuda, width as usize * bpp, height as usize)?;
-        Ok(Self { buf, pitch, width, height, deep })
-    }
-
-    fn bytes_per_pixel(&self) -> usize {
-        if self.deep { 8 } else { 4 }
+    pub fn with_pixel(cuda: &'static Cuda, width: u32, height: u32, pixel: Pixel) -> Result<Self> {
+        let (buf, pitch) = DeviceBuffer::rows(cuda, width as usize * pixel.bytes(), height as usize)?;
+        Ok(Self { buf, pitch, width, height, pixel })
     }
 
     pub fn view(&self, sdk: &'static Sdk) -> Result<Image> {
         // SAFETY: our buffer, `height` rows of `pitch` bytes; the effects using the view are
         // dropped before it (they're rebuilt together).
-        unsafe { Image::rgba_view(sdk, self.buf.ptr(), self.width, self.height, self.pitch as u32) }
+        unsafe { Image::view(sdk, self.buf.ptr(), self.width, self.height, self.pitch as u32, self.pixel.vfx()) }
     }
 }
 
@@ -585,8 +605,8 @@ impl Converter {
     }
 
     /// Queues the conversion of `pic`'s planes (at `ptrs`, from `upload`) into `self.rgba`,
-    /// for `target`: in half floats if `deep`, else 8-bit. Returns true if that had to be
-    /// made anew (a new size or depth).
+    /// for `target`, as `pixel`. Returns true if that had to be made anew (a new size or
+    /// kind of pixel).
     /// `pic`'s planes, at `ptrs` (from `upload`), as the kernels take them.
     pub fn picture(pic: &Picture, ptrs: &[u64], pitches: &[usize]) -> YuvPicture {
         let l = pic.layout;
@@ -616,14 +636,14 @@ impl Converter {
         pitches: &[usize],
         stream: &Stream,
         target: &Target,
-        deep: bool,
+        pixel: Pixel,
         colours: Colours,
     ) -> Result<bool> {
         let l = pic.layout;
         let (w, h) = (l.width, l.height);
-        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height, p.deep) != (w, h, deep));
+        let fresh = self.rgba.as_ref().is_none_or(|p| (p.width, p.height, p.pixel) != (w, h, pixel));
         if fresh {
-            self.rgba = Some(Plane::with_depth(self.cuda, w, h, deep)?);
+            self.rgba = Some(Plane::with_pixel(self.cuda, w, h, pixel)?);
         }
         let rgba = self.rgba.as_ref().expect("just made");
         let yuv = YuvPicture { colours, ..Self::picture(pic, ptrs, pitches) };
@@ -631,10 +651,11 @@ impl Converter {
         // SAFETY: the picture's planes stay valid until the stream's synced; `rgba` is ours,
         // w x h at its depth.
         unsafe {
-            if deep {
-                self.kernels.yuv_to_rgbaf16(stream, &yuv, target, rgba.buf.ptr(), rgba.pitch)?;
-            } else {
-                self.kernels.yuv_to_rgba8(stream, &yuv, target, rgba.buf.ptr(), rgba.pitch, self.frame)?;
+            let (out, pitch, k) = (rgba.buf.ptr(), rgba.pitch, self.kernels);
+            match pixel {
+                Pixel::RgbaF16 => k.yuv_to_rgbaf16(stream, &yuv, target, out, pitch)?,
+                Pixel::Rgb10a2 => k.yuv_to_rgb10a2(stream, &yuv, target, out, pitch, self.frame)?,
+                Pixel::Rgba8 => k.yuv_to_rgba8(stream, &yuv, target, out, pitch, self.frame)?,
             }
         }
         Ok(fresh)
@@ -719,9 +740,8 @@ impl Gpu {
         let ev = &g.events;
         ev[0].record(&stream)?;
 
-        // VSR takes 8-bit RGBA only, so when it runs, that's what's made (dithered from deeper
-        // sources); otherwise deep sources, and colours that are worked on, go to the
-        // display in half floats.
+        // Deep sources, and colours that are worked on, go to VSR in 10 bits (all it takes
+        // beside 8), or without it to the display in half floats.
         let key = ChainKey {
             source: (w, h),
             restore: enhance.restore.mode().is_some(),
@@ -755,10 +775,15 @@ impl Gpu {
         }
         let (colour_target, encoding) = self.screen.target(&colours, vsr);
         let stage = ColourStage::plan(&colours, &colour_target);
-        let deep = !vsr && (l.bits > 8 || stage.is_some());
+        let deep = l.bits > 8 || stage.is_some();
+        let pixel = match (deep, vsr) {
+            (false, _) => Pixel::Rgba8,
+            (true, true) => Pixel::Rgb10a2,
+            (true, false) => Pixel::RgbaF16,
+        };
 
         // Convert to RGBA.
-        if g.conv.convert(pic, &ptrs, &pitches, &stream, &colour_target, deep, colours)? {
+        if g.conv.convert(pic, &ptrs, &pitches, &stream, &colour_target, pixel, colours)? {
             g.chain = None;
         }
         let rgba = g.conv.rgba.as_ref().expect("converted");
@@ -875,12 +900,11 @@ impl Gpu {
             l.matrix.name(),
             if l.full_range { "full range" } else { "limited range" }
         );
-        let precision = if last.deep {
-            "16-bit float".to_string()
-        } else if l.bits > 8 || stage.is_some() {
-            format!("8-bit, dithered{}", if vsr { " (VSR takes 8-bit only)" } else { "" })
-        } else {
-            "8-bit".to_string()
+        let precision = match last.pixel {
+            Pixel::RgbaF16 => "16-bit float".to_string(),
+            Pixel::Rgb10a2 if l.bits > 10 || stage.is_some() => "10-bit, dithered".to_string(),
+            Pixel::Rgb10a2 => "10-bit".to_string(),
+            Pixel::Rgba8 => "8-bit".to_string(),
         };
         let info = FrameInfo {
             stages,
@@ -907,7 +931,7 @@ fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: Chain
     let (w, h) = key.source;
     let restore = match e.restore.mode() {
         Some(mode) => {
-            let out = Plane::new(cuda, w, h)?;
+            let out = Plane::with_pixel(cuda, w, h, rgba.pixel)?;
             let sr = SuperRes::new(sdk, rgba.view(sdk)?, out.view(sdk)?, mode, e.restore.strength, stream.clone())
                 .with_context(|| format!("starting {}", mode_label(mode)))?;
             Some((sr, out))
@@ -917,7 +941,7 @@ fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: Chain
     let upscale = match key.upscale {
         Some((ow, oh)) => {
             let input = restore.as_ref().map_or(rgba, |(_, p)| p);
-            let out = Plane::new(cuda, ow, oh)?;
+            let out = Plane::with_pixel(cuda, ow, oh, input.pixel)?;
             let mode = e.upscale.mode();
             let sr = SuperRes::new(sdk, input.view(sdk)?, out.view(sdk)?, mode, e.upscale.strength, stream.clone())
                 .with_context(|| format!("starting {} at {ow}x{oh}", mode_label(mode)))?;
@@ -975,7 +999,7 @@ pub fn mode_label(m: Mode) -> String {
 
 /// Queues a copy of `plane` into page-locked memory (reusing `reuse` if it fits).
 pub fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Option<Rgba>) -> Result<Rgba> {
-    let pitch = plane.width as usize * plane.bytes_per_pixel();
+    let pitch = plane.width as usize * plane.pixel.bytes();
     let len = pitch * plane.height as usize;
     let mut out = match reuse {
         Some(r) if r.pixels.len() >= len => r,
@@ -983,12 +1007,12 @@ pub fn read_back(cuda: &'static Cuda, stream: &Stream, plane: &Plane, reuse: Opt
             width: 0,
             height: 0,
             pitch,
-            deep: false,
+            pixel: Pixel::Rgba8,
             encoding: Encoding::Gamma,
             pixels: PinnedBuffer::new(cuda, len)?,
         },
     };
-    (out.width, out.height, out.pitch, out.deep) = (plane.width, plane.height, pitch, plane.deep);
+    (out.width, out.height, out.pitch, out.pixel) = (plane.width, plane.height, pitch, plane.pixel);
     let copy = Copy2d {
         src: plane.buf.mem(plane.pitch),
         dst: out.pixels.mem(pitch),

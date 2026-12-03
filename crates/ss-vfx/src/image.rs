@@ -93,6 +93,23 @@ impl Image {
     /// # Safety
     /// `pointer` must stay valid, and hold `height` rows of `pitch` bytes, while the view is used.
     pub unsafe fn rgba_view(sdk: &'static Sdk, pointer: u64, width: u32, height: u32, pitch: u32) -> Result<Self> {
+        // SAFETY: as the caller vouches.
+        unsafe { Self::view(sdk, pointer, width, height, pitch, Pixels::Rgba8) }
+    }
+
+    /// A view of `pixels` in CUDA memory at `pointer`, rows `pitch` bytes apart.
+    ///
+    /// # Safety
+    /// As for [`rgba_view`](Self::rgba_view), at `pixels`' size.
+    pub unsafe fn view(
+        sdk: &'static Sdk,
+        pointer: u64,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        pixels: Pixels,
+    ) -> Result<Self> {
+        let (fmt, comp) = pixels.raw();
         let mut raw = NvCvImage::empty();
         // SAFETY: describes memory the caller vouches for; nothing is allocated.
         let status = unsafe {
@@ -102,14 +119,19 @@ impl Image {
                 height,
                 pitch as i32,
                 pointer as *mut c_void,
-                format::RGBA,
-                component::U8,
+                fmt,
+                comp,
                 layout::CHUNKY,
                 memory::GPU,
             )
         };
         check(&sdk.fns, status, "describing a frame buffer")?;
         Ok(Self { raw: Box::new(raw), sdk })
+    }
+
+    /// Packed 10-bit RGB ([`Pixels::Rgb10A2`]).
+    pub fn is_rgb10a2(&self) -> bool {
+        self.raw.pixel_format == format::RGB10A2
     }
 
     pub fn width(&self) -> u32 {
@@ -179,7 +201,7 @@ impl Pixels {
         match self {
             Pixels::Rgba8 => (format::RGBA, component::U8),
             Pixels::Bgra8 => (format::BGRA, component::U8),
-            Pixels::Rgb10A2 => (format::RGBA, component::U32),
+            Pixels::Rgb10A2 => (format::RGB10A2, component::P32),
             Pixels::Rgba16 => (format::RGBA, component::U16),
             Pixels::RgbaF16 => (format::RGBA, component::F16),
             Pixels::RgbaF32 => (format::RGBA, component::F32),

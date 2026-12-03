@@ -85,9 +85,10 @@ The groundwork for HDR.
   NvCVImage knows.
 - A 10-bit swapchain where the display takes one. Otherwise, the output is dithered to 8
   bits, not banded.
-- **Found:** VSR (and its restore modes) accepts only RGBA8 or BGRA8, for both input and
-  output; the probe (`sharpsight vsr-probe`) checked 10-bit, 16-bit and float layouts. So
-  with VSR on, deep video is dithered to 8 bits before it. With VSR off (or when it has
+- **Found:** VSR (and its restore modes) takes RGBA8 or BGRA8, or with
+  `ImageEncodingMode` 1, packed 10-bit RGB10A2 (`NVCV_RGB10A2` = 13, `NVCV_P32` = 11, codes
+  not in the headers we have; found by `sharpsight vsr-probe`). So with VSR on, deep video
+  goes through it in 10 bits (dithered from deeper ones). With VSR off (or when it has
   nothing to do), the picture stays in half floats all the way to the display, which
   dithers it to the window's 8 or 10 bits.
 - **Done:** the conversion kernel decodes the transfer function, converts the gamut in
@@ -103,7 +104,14 @@ The groundwork for HDR.
   panel.
 - **Linux:** tone mapping to begin with. HDR output follows once the Wayland
   colour-management protocol is widely supported.
-- **SDR to HDR:** RTX TrueHDR's controls are already in the SDK.
+- **SDR to HDR:** RTX TrueHDR's controls are already in the SDK. It takes RGBA8 and gives
+  RGB10A2 HDR10 (PQ, BT.2020) only.
+- **Done:** on a display with Windows' HDR on, HDR video goes out as scRGB half floats, or
+  through VSR as 10-bit PQ, tone mapped to the display's peak when it's brighter; the
+  window switches to an extended-sRGB-linear swapchain for it, with the controls and
+  subtitles composited at SDR white. Each scene's brightness is measured on the GPU
+  (block maxima, smoothed: fast up, slow down, at once on a cut) and tone mapped for.
+  The panel's HDR section shows what the display reports and has the controls.
 
 ## 8. Deinterlacing, aiming to beat MPC
 

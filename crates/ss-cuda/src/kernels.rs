@@ -595,6 +595,7 @@ pub fn nits_pq(nits: f32) -> f32 {
 pub struct Kernels {
     yuv_to_rgba8: Function,
     yuv_to_rgbaf16: Function,
+    yuv_to_rgb10a2: Function,
     yuv_to_rgba8_thumb: Function,
     measure_pq: Function,
     _convert: Module,
@@ -612,6 +613,7 @@ impl Kernels {
         Ok(Self {
             yuv_to_rgba8: convert.function("yuv_to_rgba8")?,
             yuv_to_rgbaf16: convert.function("yuv_to_rgbaf16")?,
+            yuv_to_rgb10a2: convert.function("yuv_to_rgb10a2")?,
             yuv_to_rgba8_thumb: convert.function("yuv_to_rgba8_thumb")?,
             measure_pq: convert.function("measure_pq")?,
             _convert: convert,
@@ -641,6 +643,29 @@ impl Kernels {
         let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch), arg(&mut dither), arg(&mut frame)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
         unsafe { self.yuv_to_rgba8.launch_2d(stream, src.width, src.height, &mut args) }
+    }
+
+    /// Converts `src` to packed 10-bit RGB (R in the low bits) for `target` at `out`,
+    /// dithering deeper sources and colours worked on.
+    ///
+    /// # Safety
+    /// As for [`yuv_to_rgba8`](Self::yuv_to_rgba8).
+    pub unsafe fn yuv_to_rgb10a2(
+        &self,
+        stream: &Stream,
+        src: &YuvPicture,
+        target: &Target,
+        out: DevicePtr,
+        out_pitch: usize,
+        frame: u32,
+    ) -> Result<()> {
+        let mut a = src.args(target);
+        let (mut out, mut pitch) = (out, out_pitch as i32);
+        let mut dither: f32 = if src.bits > 10 || a.manage != 0 { 1.0 } else { 0.0 };
+        let mut frame = frame;
+        let mut args = [arg(&mut a), arg(&mut out), arg(&mut pitch), arg(&mut dither), arg(&mut frame)];
+        // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
+        unsafe { self.yuv_to_rgb10a2.launch_2d(stream, src.width, src.height, &mut args) }
     }
 
     /// Converts `src` to half-float RGBA for `target` at `out`.

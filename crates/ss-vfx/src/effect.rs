@@ -193,6 +193,13 @@ impl SuperRes {
         }
         keep_ngx_running(sdk);
         let mut sr = Self { effect: Effect::new(sdk, "VideoSuperRes", stream)?, input, output, mode, strength };
+        if sr.input.is_rgb10a2() != sr.output.is_rgb10a2() {
+            bail!("VSR's input and output are both 8-bit or both 10-bit");
+        }
+        // 0: RGBA8 in and out; 1: RGB10A2 in and out.
+        if sr.input.is_rgb10a2() {
+            sr.effect.set_u32("ImageEncodingMode", 1)?;
+        }
         sr.effect.set_image("SrcImage0", &mut sr.input)?;
         sr.effect.set_image("DstImage0", &mut sr.output)?;
         sr.effect.set_u32("QualityLevel", mode.quality_level())?;
@@ -300,7 +307,8 @@ impl Default for TrueHdrTuning {
     }
 }
 
-/// RTX HDR: SDR RGBA in, HDR10 (PQ, BT.2020) RGB10A2 out, at the same size.
+/// RTX HDR: SDR RGBA8 in, HDR10 (PQ, BT.2020) [`Pixels::Rgb10A2`](crate::Pixels::Rgb10A2) out,
+/// at the same size.
 pub struct TrueHdr {
     effect: Effect,
     input: Image,
