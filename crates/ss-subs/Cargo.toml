@@ -1,0 +1,11 @@
+[package]
+name = "sharpsight-subs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Subtitles drawn with libass (text) or from bitmaps (PGS, VobSub), at the display's resolution"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true

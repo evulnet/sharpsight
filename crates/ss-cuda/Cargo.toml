@@ -1,0 +1,11 @@
+[package]
+name = "sharpsight-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The driver's CUDA, loaded at run time: memory, streams, events, and Sharpsight's kernels"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true

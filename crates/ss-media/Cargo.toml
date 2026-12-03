@@ -1,0 +1,11 @@
+[package]
+name = "sharpsight-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FFmpeg in-process: demuxing, decoding (on NVDEC through CUDA where it can), audio and subtitles"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true

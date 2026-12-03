@@ -13,6 +13,9 @@ sharpsight-core = { path = "crates/ss-core" }
 sharpsight-decode = { path = "crates/ss-decode" }
 sharpsight-audio = { path = "crates/ss-audio" }
 sharpsight-vfx = { path = "crates/ss-vfx" }
+sharpsight-media = { path = "crates/ss-media" }
+sharpsight-subs = { path = "crates/ss-subs" }
+sharpsight-cuda = { path = "crates/ss-cuda" }
 
 anyhow = "1"
 thiserror = "2"

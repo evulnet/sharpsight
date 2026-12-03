@@ -896,11 +896,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharpsight-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+]
+
+[[package]]
 name = "sharpsight-decode"
 version = "0.1.0"
 dependencies = [
  "log",
  "sharpsight-core",
+]
+
+[[package]]
+name = "sharpsight-media"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+]
+
+[[package]]
+name = "sharpsight-subs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
 ]
 
 [[package]]
