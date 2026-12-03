@@ -26,6 +26,8 @@ pub struct Enhance {
     pub chroma_from_luma: bool,
     /// Smoothing of banding in gradients, 0 (off) to 1.
     pub deband: f32,
+    /// Film grain added as it's drawn, after upscaling, 0 (none) to 1.
+    pub grain: f32,
     /// Frames made in between the video's, up to the display's refresh rate.
     pub frame_gen: FrameGen,
     /// The best VSR level (and frame generation quality) the GPU keeps up with, chosen as
@@ -71,6 +73,7 @@ impl Default for Enhance {
             sharpen: 0.0,
             chroma_from_luma: true,
             deband: 0.0,
+            grain: 0.0,
             frame_gen: FrameGen::default(),
             auto: false,
         }

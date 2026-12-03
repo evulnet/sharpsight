@@ -240,6 +240,8 @@ pub struct Ui {
     screen_checked: Option<(Instant, f64)>,
     /// The time of a new picture going on screen this draw (to see how late it's presented).
     shown_pts: Option<f64>,
+    /// The grain's number for the video frame on screen.
+    grain_seed: u32,
     /// How long drawing takes (smoothed), so pacing by frames wakes that much early.
     draw_ms: f32,
     /// A message over the video, and when it was put up.
@@ -564,6 +566,7 @@ impl Ui {
             sent_screen: None,
             screen_checked: None,
             shown_pts: None,
+            grain_seed: 0,
             draw_ms: 0.0,
             osd: None,
             keys: Default::default(),
@@ -1608,12 +1611,18 @@ impl Ui {
         } else {
             (self.settings.compare && self.rect.w > 0.0).then(|| (self.rect.x + self.rect.w * self.wipe).round())
         };
+        if let Some(pts) = self.shown_pts {
+            self.grain_seed = (pts * 1000.0).round() as i64 as u32;
+        }
+        let enhance = &self.settings.enhance;
         self.display.draw(&Frame {
             rect: self.rect,
             crop: self.crop,
             turns: self.media.as_ref().map_or(0, |m| m.info.turns),
             wipe,
-            sharpen: if self.settings.enhance.enabled { self.settings.enhance.sharpen } else { 0.0 },
+            sharpen: if enhance.enabled { enhance.sharpen } else { 0.0 },
+            grain: if enhance.enabled { enhance.grain } else { 0.0 },
+            grain_seed: self.grain_seed,
             egui: &primitives,
             egui_textures: &output.textures_delta,
             pixels_per_point: ppp,
@@ -1883,6 +1892,9 @@ pub struct Screenshot {
     /// Debanding, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     deband: f32,
+    /// Film grain, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    grain: f32,
     /// Colour upsampled smoothly, not along luma's edges.
     #[arg(long)]
     no_cfl: bool,
@@ -1974,6 +1986,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.hdr.enabled = a.rtx_hdr;
     settings.enhance.sharpen = a.sharpen;
     settings.enhance.deband = a.deband;
+    settings.enhance.grain = a.grain;
     settings.enhance.chroma_from_luma = !a.no_cfl;
     settings.enhance.auto = a.auto;
     settings.variable_refresh = a.vrr;

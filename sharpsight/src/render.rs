@@ -104,6 +104,10 @@ pub struct Frame<'a> {
     pub wipe: Option<f32>,
     /// Sharpening for the enhanced picture, 0 (none) to 1.
     pub sharpen: f32,
+    /// Film grain on the enhanced picture, 0 (none) to 1, and a number for the video frame
+    /// shown (the grain changes when it does).
+    pub grain: f32,
+    pub grain_seed: u32,
     pub egui: &'a [egui::ClippedPrimitive],
     pub egui_textures: &'a egui::TexturesDelta,
     pub pixels_per_point: f32,
@@ -412,7 +416,7 @@ impl Display {
             decode: decode(self.hdr, v.encoding),
             source_decode: decode(self.hdr, v.source_encoding),
             crop: frame.crop,
-            turn: [frame.turns % 4, 0, 0, 0],
+            turn: [frame.turns % 4, frame.grain_seed, frame.grain.clamp(0.0, 1.0).to_bits(), 0],
         };
         self.queue.write_buffer(&v.uniform, 0, bytemuck::bytes_of(&uniform));
         if v.bind.is_none() && v.enhanced.is_some() {

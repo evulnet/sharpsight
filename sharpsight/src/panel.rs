@@ -1346,6 +1346,11 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
              values smooth stronger steps, and at the top, faint texture too. 0 is off.",
         );
+        ui.add(egui::Slider::new(&mut e.grain, 0.0..=1.0).text("Film grain")).on_hover_text(
+            "Fine grain added after upscaling, at the screen's resolution, new every frame. It gives \
+             back texture to skin, fabric and foliage that compression or VSR left waxy, and hides \
+             what's left of banding. 0 is none. Not in screenshots.",
+        );
         ui.checkbox(&mut e.chroma_from_luma, "Sharper colour edges").on_hover_text(
             "Most video keeps colour at half the size of brightness. On, colour is brought back to \
              full size following the edges in the brightness, where the two line up, so red text or a \

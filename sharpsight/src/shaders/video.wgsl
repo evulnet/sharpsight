@@ -20,7 +20,9 @@ struct View {
     // The part of the picture in the rectangle (cropped): left, top, width, height, as
     // fractions of it.
     crop: vec4<f32>,
-    // x: quarter turns clockwise to show it upright (the crop is the picture's way up).
+    // x: quarter turns clockwise to show it upright (the crop is the picture's way up);
+    // y: a number for each of the video's frames, for the grain; z: the grain's strength,
+    // 0 to 1 (a float's bits).
     turn: vec4<u32>,
 }
 
@@ -225,6 +227,47 @@ fn noise(p: vec2<u32>, frame: u32, channel: u32) -> f32 {
     return f32(h & 0xffffffu) / 16777216.0;
 }
 
+// Smooth noise on a grid `cell` pixels apart, -1 to 1.
+fn value_noise(px: vec2<f32>, cell: f32, seed: u32, channel: u32) -> f32 {
+    let q = px / cell;
+    let i = floor(q);
+    let f = q - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let c = vec2<u32>(vec2<i32>(i) + vec2<i32>(4096));
+    let a = noise(c, seed, channel);
+    let b = noise(c + vec2<u32>(1u, 0u), seed, channel);
+    let d = noise(c + vec2<u32>(0u, 1u), seed, channel);
+    let e = noise(c + vec2<u32>(1u, 1u), seed, channel);
+    return mix(mix(a, b, u.x), mix(d, e, u.x), u.y) * 2.0 - 1.0;
+}
+
+// Film grain, added to the enhanced picture as it's shown (`c`, encoded; or linear, with
+// `linear`). It hides what over-smooth video lacks (skin, fabric, foliage that VSR or the
+// encoder made waxy) the way film does. Grain about one and a half screen pixels across,
+// the same in all three channels, new every video frame (frames generated in between get
+// theirs too), strongest in the mid-tones, as film's is.
+fn grain(c: vec3<f32>, px: vec2<f32>, linear: bool) -> vec3<f32> {
+    let amount = bitcast<f32>(view.turn.z);
+    if (amount <= 0.0) {
+        return c;
+    }
+    let seed = view.turn.y;
+    let g = 0.55 * (noise(vec2<u32>(px), seed, 9u) * 2.0 - 1.0)
+          + 0.45 * value_noise(px, 2.0, seed, 10u)
+          + 0.35 * value_noise(px, 3.0, seed, 11u);
+    var e = c;
+    if (linear) {
+        e = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
+    }
+    let l = dot(min(e, vec3<f32>(1.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+    let shape = 0.3 + 2.8 * l * (1.0 - l);
+    e = max(e + vec3<f32>(g * shape * amount * 0.07), vec3<f32>(0.0));
+    if (linear) {
+        return pow(e, vec3<f32>(2.4));
+    }
+    return e;
+}
+
 // Triangular dither of one step, so gradients finer than the surface's steps don't band.
 fn dither(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     let steps = view.wipe.z;
@@ -275,5 +318,8 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         }
     }
     let p = pi + vec2<i32>(view.flags.zw);
-    return vec4<f32>(dither(shown(enhanced_at(uv, p, view.flags.x != 0u), view.decode.xy), px), 1.0);
+    // scRGB pictures are linear already; the rest are encoded.
+    let linear = view.decode.x == 0.0 && view.decode.z != 0.0;
+    let c = grain(enhanced_at(uv, p, view.flags.x != 0u), px, linear);
+    return vec4<f32>(dither(shown(c, view.decode.xy), px), 1.0);
 }
