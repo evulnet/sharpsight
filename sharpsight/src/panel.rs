@@ -117,6 +117,9 @@ pub struct View<'a> {
     /// A crop of the user's: being chosen, or chosen.
     pub crop: CropView,
     pub video: Option<&'a VideoInfo>,
+    /// The size the video's made for (as the file's picture is, not turned), once it's
+    /// placed.
+    pub target: Option<(u32, u32)>,
     pub frame: Option<&'a FrameInfo>,
     pub summary: &'a Summary,
     pub dropped: u64,
@@ -1730,6 +1733,48 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
     });
 }
 
+/// What VSR makes with the output size chosen, for the video open as it's shown: so a
+/// choice that changes nothing here (Supersample at a whole multiple) or costs a lot (past
+/// 4K) says so.
+fn output_note(ui: &mut Ui, v: &View, e: &Enhance) {
+    let (Some(video), Some(target)) = (v.video, v.target.filter(|t| t.0 > 0 && t.1 > 0)) else { return };
+    let source = v.frame.map_or((video.width, video.height), |f| f.source_size);
+    let size = |(w, h): (u32, u32)| format!("{w} × {h}");
+    let made = crate::engine::upscale_size(e, source, target);
+    let fit = crate::engine::upscale_size(&Enhance { output: OutputSize::Fit, ..e.clone() }, source, target);
+    let mut text = match made {
+        None => format!("VSR's off at this size: the display scales the video to {}", size(target)),
+        Some(m) if m == source && m.0 >= target.0 && m.1 >= target.1 => {
+            format!("VSR cleans up at the video's own size ({}), then it's scaled to {}", size(m), size(target))
+        }
+        Some(m) if m.0 > target.0 + 2 || m.1 > target.1 + 2 => {
+            format!("VSR makes {}, then it's scaled down to {}", size(m), size(target))
+        }
+        Some(m) => format!("VSR makes {}, the size it's shown at", size(m)),
+    };
+    if e.output != OutputSize::Fit && made == fit {
+        let r = (target.0 as f64 / source.0.max(1) as f64).max(target.1 as f64 / source.1.max(1) as f64);
+        let why = if e.output != OutputSize::Supersample {
+            ""
+        } else if r <= 1.0 {
+            " (it's shown no bigger than the video)"
+        } else if (r - r.round()).abs() < 0.05 {
+            " (it's shown at a whole multiple already)"
+        } else {
+            " (the next multiple would pass 4K)"
+        };
+        text += &format!(": the same as Fit here{why}");
+    }
+    ui.label(RichText::new(text).weak());
+    if let Some((w, h)) = made
+        && u64::from(w) * u64::from(h) > 3840 * 2160 * 21 / 20
+    {
+        ui.label(
+            RichText::new("Past 4K: much more GPU time, for little that shows once it's scaled down").color(AMBER),
+        );
+    }
+}
+
 fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
     profiles(ui, s, st, actions);
     ui.add_space(6.0);
@@ -1867,6 +1912,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         if let OutputSize::Scale(k) = &mut e.output {
             ui.add(egui::Slider::new(k, 1.0..=4.0).step_by(0.25).text("× the video's size"));
         }
+        output_note(ui, v, e);
 
         ui.add_space(6.0);
         ui.label(RichText::new("Clean-up before upscaling").strong());

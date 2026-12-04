@@ -1809,6 +1809,7 @@ impl Ui {
                     (None, None) => panel::CropView::None,
                 },
                 video: self.media.as_ref().map(|m| &m.info),
+                target: self.media.as_ref().map(|_| self.target),
                 frame: self.media.as_ref().and_then(|m| m.frame.as_ref()),
                 summary: &summary,
                 dropped: self.stats.dropped,

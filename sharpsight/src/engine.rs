@@ -1314,7 +1314,7 @@ impl GpuState {
 
 /// The size VSR makes frames, if it upscales at all: the shown size (or a multiple of the
 /// video's), when that's bigger than the video (VSR can't shrink).
-fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
+pub fn upscale_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
     let (w, h) = match e.output {
         OutputSize::Fit => target,
         OutputSize::Scale(s) => ((source.0 as f32 * s).round() as u32, (source.1 as f32 * s).round() as u32),
