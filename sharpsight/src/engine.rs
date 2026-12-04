@@ -253,6 +253,9 @@ impl Stages {
 #[derive(Debug, Clone)]
 pub struct FrameInfo {
     pub stages: Stages,
+    /// Frames passed over before this one, unenhanced, because they were already too late
+    /// to show (the engine behind playback).
+    pub skipped: u32,
     /// The picture's size, or its region's when only that's worked on.
     pub source_size: (u32, u32),
     /// The region worked on (as in [`Command::Region`], snapped to whole samples).
@@ -318,10 +321,31 @@ pub enum Event_ {
 
 pub use Event_ as EngineEvent;
 
+/// Where playback is, from the window, so the engine can pass over frames already too late
+/// to show rather than fall further behind (enhancing that takes longer than a frame lasts).
+/// Unset (as for exporting), nothing's passed over.
+#[derive(Default)]
+pub struct Playhead(std::sync::Mutex<Option<(u64, f64, Instant)>>);
+
+impl Playhead {
+    /// Playing frames of `serial`, the clock at `pts`; or None, not playing.
+    pub fn set(&self, at: Option<(u64, f64)>) {
+        *self.0.lock().unwrap() = at.map(|(serial, pts)| (serial, pts, Instant::now()));
+    }
+
+    /// The clock now, if it's playing frames of `serial` and was heard of lately.
+    fn now(&self, serial: u64, speed: f64) -> Option<f64> {
+        let (s, pts, at) = (*self.0.lock().unwrap())?;
+        let since = at.elapsed().as_secs_f64();
+        (s == serial && since < 0.25).then_some(pts + since * speed)
+    }
+}
+
 pub struct Handle {
     pub commands: std::sync::mpsc::Sender<Command>,
     pub events: Receiver<EngineEvent>,
     pub free: std::sync::mpsc::Sender<Slot>,
+    pub playhead: Arc<Playhead>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -352,11 +376,14 @@ pub fn start(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (ev_tx, ev_rx) = std::sync::mpsc::sync_channel(2);
     let (free_tx, free_rx) = std::sync::mpsc::channel();
+    let playhead = Arc::new(Playhead::default());
+    let heard = playhead.clone();
     let thread = std::thread::Builder::new()
         .name("video".into())
         .spawn(move || {
             let mut engine = Engine::new(source, enhance, target, cmd_rx, ev_tx.clone(), free_rx, Box::new(wake));
             engine.gpu.share = share;
+            engine.playhead = heard;
             if let Err(e) = engine.run() {
                 log::error!("video: {e:#}");
                 let _ = ev_tx.send(EngineEvent::Error(format!("{e:#}")));
@@ -364,7 +391,7 @@ pub fn start(
             }
         })
         .expect("starting the video thread");
-    Handle { commands: cmd_tx, events: ev_rx, free: free_tx, thread: Some(thread) }
+    Handle { commands: cmd_tx, events: ev_rx, free: free_tx, playhead, thread: Some(thread) }
 }
 
 /// The most slots out at once: two queued, one shown, one being filled.
@@ -419,6 +446,13 @@ struct Engine {
     bars: Option<crate::crop::Finder>,
     measured: Option<Instant>,
     ended: bool,
+    /// Where playback is, to pass over frames too late to show.
+    playhead: Arc<Playhead>,
+    /// Frames passed over since the last one sent.
+    skipped: u32,
+    /// Nothing's passed over till then: after the chain's built, playback carries on from
+    /// the frame held up by it (see `Player::tick`), not from the clock.
+    no_skip_till: Option<Instant>,
 }
 
 enum Flow {
@@ -467,6 +501,9 @@ impl Engine {
             skip_through: None,
             bars: None,
             measured: None,
+            playhead: Arc::default(),
+            skipped: 0,
+            no_skip_till: None,
         }
     }
 
@@ -777,6 +814,20 @@ impl Engine {
                     (frame, decode_ms) = h;
                 }
             }
+            let frame_time = frame.rate.map_or(1.0 / self.fps.max(1.0), |r| 1.0 / r.max(1.0));
+            if self.playing && !is_refresh && self.no_skip_till.is_none_or(|t| Instant::now() >= t) {
+                // More than a frame behind before it's even begun: by the time it's made,
+                // a later one's due. Passed over unenhanced (decoding's cheap), so playback
+                // drops a frame now and then instead of drifting from the sound.
+                if let Some(now) = self.playhead.now(self.serial, self.gpu.screen.speed)
+                    && now - frame.pts > frame_time
+                {
+                    log::trace!("engine: passing over {:.3}, {:.0} ms late", frame.pts, (now - frame.pts) * 1000.0);
+                    self.skipped += 1;
+                    self.last = Some(Frame { deint_ms: None, ..frame });
+                    continue;
+                }
+            }
             log::trace!(
                 "engine: frame {:.3} refresh {is_refresh} serial {} out {}",
                 frame.pts,
@@ -787,17 +838,15 @@ impl Engine {
             let slot = self.spare.pop().unwrap_or_default();
             let path = self.source.path();
             self.find_bars(&frame);
-            let run = Run {
-                compare: self.compare,
-                decode_ms,
-                path,
-                playing: self.playing && !is_refresh,
-                frame_time: frame.rate.map_or(1.0 / self.fps.max(1.0), |r| 1.0 / r.max(1.0)),
-            };
+            let run = Run { compare: self.compare, decode_ms, path, playing: self.playing && !is_refresh, frame_time };
             crate::watch::engine(crate::watch::Step::Enhancing);
             let (slot, mut info, between, hidden) =
                 self.gpu.process(&frame, slot, &self.enhance, target, &run, &mut self.spare)?;
             info.bars = self.bars.as_ref().map(|b| b.bars);
+            info.skipped = std::mem::take(&mut self.skipped);
+            if info.rebuilt {
+                self.no_skip_till = Some(Instant::now() + Duration::from_millis(500));
+            }
             if let Some(p) = std::env::var_os("SHARPSIGHT_DUMP_LUMA") {
                 crate::deint::dump_luma(&frame, std::path::Path::new(&p))?;
             }
@@ -1784,6 +1833,7 @@ impl Gpu {
         };
         let info = FrameInfo {
             stages,
+            skipped: 0,
             source_size: (w, h),
             region: region.map(|(x, y, rw, rh)| {
                 let (fw, fh) = (full.0 as f32, full.1 as f32);

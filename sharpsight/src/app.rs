@@ -1504,6 +1504,9 @@ impl Ui {
                     // An in-between's timings are the real frame's after it.
                     if !out.generated {
                         self.stats.processed(out.info.stages);
+                        // Passed over, too late to show: dropped, as far as anyone watching
+                        // can tell.
+                        self.stats.dropped += u64::from(out.info.skipped);
                     }
                     // What's done about fields changed (film found, say): said over the video.
                     let was = m.frame.as_ref().map(|f| f.fields.clone());
@@ -1557,6 +1560,9 @@ impl Ui {
         // Frames the GPU's done copying go back to the engine.
         self.display.poll();
         let tick = m.player.tick();
+        // Where playback is, so the engine passes over frames already too late to show.
+        let playing = m.player.playing && !m.player.awaiting() && m.player.clock.running;
+        m.engine.playhead.set(playing.then(|| (m.player.serial, m.player.clock.now())));
         if let Some(a) = &mut m.audio {
             a.prefer(self.settings.passthrough, self.settings.speed, m.player.position());
             if let Some(o) = a.output() {

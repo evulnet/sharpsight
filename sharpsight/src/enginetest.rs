@@ -64,6 +64,9 @@ pub struct EngineTest {
     /// Let Auto choose the level and frame generation quality.
     #[arg(long)]
     auto: bool,
+    /// Don't tell the engine where playback is (so it never passes over late frames).
+    #[arg(long)]
+    no_catch_up: bool,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
@@ -137,6 +140,7 @@ pub fn run(a: EngineTest) -> Result<()> {
                 EngineEvent::Frame(out) => {
                     if !out.generated {
                         stats.processed(out.info.stages);
+                        stats.dropped += u64::from(out.info.skipped);
                     }
                     made += 1;
                     if let Some(p) = last_pts.replace(out.pts)
@@ -166,6 +170,10 @@ pub fn run(a: EngineTest) -> Result<()> {
             }
         }
         let tick = player.tick();
+        if !a.no_catch_up {
+            let playing = player.playing && !player.awaiting() && player.clock.running;
+            engine.playhead.set(playing.then(|| (player.serial, player.clock.now())));
+        }
         stats.dropped += tick.dropped;
         stats.late += tick.late;
         for o in tick.done {
@@ -229,8 +237,9 @@ pub fn run(a: EngineTest) -> Result<()> {
             let f =
                 |t: Option<crate::stats::Timing>| t.map_or("-".to_string(), |t| format!("{:.2}/{:.2}", t.mean, t.p95));
             println!(
-                "pos {:7.3} fps {:5.1} | decode {} upload {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
+                "pos {:7.3} behind {:5.0} ms fps {:5.1} | decode {} upload {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
                 player.position(),
+                (player.clock.now() - player.position()) * 1000.0,
                 s.fps,
                 f(s.decode),
                 f(s.upload),
