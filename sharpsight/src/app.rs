@@ -877,7 +877,7 @@ impl Ui {
         // At the end (or as good as: everything's decoded and the last frame's showing),
         // play starts again from the beginning, whatever the button showed.
         let last = m.info.duration.map(|d| d - 2.0 / m.info.fps.max(1.0));
-        if m.player.finished() || m.player.ended && last.is_some_and(|l| m.player.position() >= l) {
+        if m.player.over(m.info.duration) || m.player.ended && last.is_some_and(|l| m.player.position() >= l) {
             self.seek(0.0);
             let Some(m) = &mut self.media else { return };
             m.player.playing = false;
@@ -1512,7 +1512,14 @@ impl Ui {
                 self.shown_pts = Some(cur.pts);
             }
         }
-        if m.player.playing && m.player.finished() {
+        if m.player.playing && m.player.over(m.info.duration) {
+            if !m.player.finished() {
+                log::warn!(
+                    "playback stopped {:.2} s past the end, at {:.2}",
+                    m.player.clock.now() - m.info.duration.unwrap_or(0.0),
+                    m.player.clock.now()
+                );
+            }
             if self.list.is_some() {
                 // The playlist goes on (or, looping, round again) from redraw.
                 self.list_ended = true;

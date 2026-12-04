@@ -51,6 +51,10 @@ impl Clock {
     }
 }
 
+/// How far (seconds of video) the clock can run past the end, and past the last frame
+/// shown, before playback counts as over without the end having been reached.
+const PAST_END: f64 = 0.5;
+
 pub struct Player {
     pub clock: Clock,
     pub playing: bool,
@@ -137,6 +141,19 @@ impl Player {
     /// after a seek that found none, none coming).
     pub fn finished(&self) -> bool {
         self.ended && self.queue.is_empty()
+    }
+
+    /// Whether playback's over: finished, or the clock's well past the end with nothing
+    /// more to show (a frame stamped long after the rest, or an end that never came), so
+    /// it doesn't sit at the end playing.
+    pub fn over(&self, duration: Option<f64>) -> bool {
+        if self.finished() {
+            return true;
+        }
+        let Some(d) = duration.filter(|d| d.is_finite() && *d > 0.0) else { return false };
+        let shown = self.current.as_ref().map_or(0.0, |f| f.pts);
+        let nothing_more = self.ended || self.queue.is_empty();
+        self.playing && !self.awaiting && nothing_more && self.clock.now() > d.max(shown) + PAST_END
     }
 
     /// Picks what to show now.
@@ -232,5 +249,21 @@ mod tests {
         assert!(!p.finished(), "an end from before the seek isn't this one's");
         p.end(serial);
         assert!(p.finished());
+    }
+
+    /// Nothing comes after the last frame (an end never reported, or a last frame stamped
+    /// far later than the rest): once the clock's well past the end, it's over.
+    #[test]
+    fn over_once_well_past_the_end() {
+        let mut p = Player::new(30.0);
+        p.playing = true;
+        p.awaiting = false;
+        p.clock.set(10.2);
+        assert!(!p.over(Some(10.0)), "just past the end: the last frames may yet come");
+        assert!(!p.over(None), "without a duration there's no telling");
+        p.clock.set(10.6);
+        assert!(p.over(Some(10.0)));
+        p.playing = false;
+        assert!(!p.over(Some(10.0)), "paused isn't over");
     }
 }
