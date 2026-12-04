@@ -1048,21 +1048,47 @@ impl Ui {
     }
 
     fn open_dialog(&mut self) {
-        let picked = rfd::FileDialog::new()
-            .set_title("Open a video")
-            .add_filter(
-                "Videos",
-                &[
-                    "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg", "vob",
-                    "ogv", "3gp",
-                ],
-            )
-            .add_filter("Playlists", &["m3u8", "m3u"])
-            .add_filter("All files", &["*"])
-            .pick_file();
-        if let Some(p) = picked {
-            self.open_any(&p);
+        let (picked, was) = self.paused_for(|| {
+            rfd::FileDialog::new()
+                .set_title("Open a video")
+                .add_filter(
+                    "Videos",
+                    &[
+                        "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg",
+                        "vob", "ogv", "3gp",
+                    ],
+                )
+                .add_filter("Playlists", &["m3u8", "m3u"])
+                .add_filter("All files", &["*"])
+                .pick_file()
+        });
+        match picked {
+            Some(p) => self.open_any(&p),
+            None => self.resume(was),
         }
+    }
+
+    /// Runs a file dialog paused. It blocks the window's thread while it's up, and playing
+    /// on, the sound would run ahead of a picture that's stuck: when it's gone the frames
+    /// between would all be passed over, and taken for the GPU not keeping up.
+    fn paused_for<T>(&mut self, dialog: impl FnOnce() -> T) -> (T, bool) {
+        let was = self.media.as_ref().is_some_and(|m| m.player.playing);
+        self.pause();
+        (dialog(), was)
+    }
+
+    /// Plays on after a dialog, if it was playing before.
+    fn resume(&mut self, was: bool) {
+        if was && self.media.as_ref().is_some_and(|m| !m.player.playing) {
+            self.toggle_play();
+        }
+    }
+
+    /// A dialog, paused, playing on after.
+    fn dialog<T>(&mut self, dialog: impl FnOnce() -> T) -> T {
+        let (out, was) = self.paused_for(dialog);
+        self.resume(was);
+        out
     }
 
     fn setup_vsr(&mut self) {
@@ -2106,17 +2132,21 @@ impl Ui {
                 Action::AddToList => {
                     let mut exts: Vec<&str> = crate::playlist::VIDEOS.to_vec();
                     exts.extend(["m3u8", "m3u"]);
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Add to the playlist")
-                        .add_filter("Videos and playlists", &exts)
-                        .add_filter("All files", &["*"])
-                        .pick_files();
+                    let picked = self.dialog(|| {
+                        rfd::FileDialog::new()
+                            .set_title("Add to the playlist")
+                            .add_filter("Videos and playlists", &exts)
+                            .add_filter("All files", &["*"])
+                            .pick_files()
+                    });
                     if let Some(files) = picked {
                         self.add_to_list(&files);
                     }
                 }
                 Action::AddFolderToList => {
-                    if let Some(dir) = rfd::FileDialog::new().set_title("Add a folder's videos").pick_folder() {
+                    if let Some(dir) =
+                        self.dialog(|| rfd::FileDialog::new().set_title("Add a folder's videos").pick_folder())
+                    {
                         self.add_to_list(&[dir]);
                     }
                 }
@@ -2126,20 +2156,24 @@ impl Ui {
                     }
                 }
                 Action::OpenList => {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Open a playlist")
-                        .add_filter("Playlists", &["m3u8", "m3u"])
-                        .pick_file();
+                    let picked = self.dialog(|| {
+                        rfd::FileDialog::new()
+                            .set_title("Open a playlist")
+                            .add_filter("Playlists", &["m3u8", "m3u"])
+                            .pick_file()
+                    });
                     if let Some(p) = picked {
                         self.load_list(&p, self.media.is_none());
                     }
                 }
                 Action::SaveList => {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Save the playlist")
-                        .set_file_name("Playlist.m3u8")
-                        .add_filter("Playlist", &["m3u8", "m3u"])
-                        .save_file();
+                    let picked = self.dialog(|| {
+                        rfd::FileDialog::new()
+                            .set_title("Save the playlist")
+                            .set_file_name("Playlist.m3u8")
+                            .add_filter("Playlist", &["m3u8", "m3u"])
+                            .save_file()
+                    });
                     if let Some(p) = picked {
                         let entries: Vec<PathBuf> = self.settings.playlist.iter().map(PathBuf::from).collect();
                         match crate::playlist::write(&p, &entries) {
@@ -2225,15 +2259,17 @@ impl Ui {
                 Action::ClearExports => self.exports.clear_finished(),
                 Action::ChooseExportFolder => {
                     let start = self.settings.export.folder();
-                    if let Some(d) = rfd::FileDialog::new().set_title("Export to").set_directory(start).pick_folder() {
+                    if let Some(d) =
+                        self.dialog(|| rfd::FileDialog::new().set_title("Export to").set_directory(start).pick_folder())
+                    {
                         self.settings.export.folder = Some(d);
                     }
                 }
                 Action::ChooseShotFolder => {
                     let start = self.settings.shot_folder.clone().unwrap_or_else(crate::shot::default_folder);
-                    if let Some(d) =
+                    if let Some(d) = self.dialog(|| {
                         rfd::FileDialog::new().set_title("Save screenshots to").set_directory(start).pick_folder()
-                    {
+                    }) {
                         self.settings.shot_folder = Some(d);
                     }
                 }
