@@ -26,6 +26,7 @@
 
 mod audio;
 mod bitstream;
+mod encode;
 mod ffi;
 mod format;
 mod info;
@@ -42,6 +43,7 @@ use anyhow::{Result, bail};
 
 pub use audio::{AudioChunk, AudioDecoder, AudioOutput};
 pub use bitstream::{Bitstream, BitstreamCodec, Spdif};
+pub use encode::{Encoder, EncoderOptions, Muxer, RgbFormat, has_encoder};
 pub use format::{Memory, Plane, PlaneFormat};
 pub use info::{
     Attachment, AudioInfo, Chapter, ChromaLocation, Colour, ColourRange, ContentLightLevel, Disposition, DolbyVision,

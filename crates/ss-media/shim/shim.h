@@ -50,6 +50,8 @@ typedef struct ssm_frame ssm_frame;
 typedef struct ssm_adec ssm_adec;
 typedef struct ssm_sdec ssm_sdec;
 typedef struct ssm_spdif ssm_spdif;
+typedef struct ssm_venc ssm_venc;
+typedef struct ssm_mux ssm_mux;
 
 /* Gets every line FFmpeg logs at or below the level set (AV_LOG_* numbers). */
 typedef void (*ssm_log_fn)(int level, const char *line);
@@ -172,6 +174,21 @@ typedef struct ssm_sub_rect {
     const char *text;
 } ssm_sub_rect;
 
+/* A video encoder's settings (for export). */
+typedef struct ssm_venc_opts {
+    const char *codec; /* "hevc_nvenc" */
+    int width, height;
+    int rate_num, rate_den; /* the frame rate */
+    int tb_num, tb_den;     /* the pictures' timestamps' time base */
+    int ten_bit;            /* P010, else NV12 */
+    int hdr;                /* PQ and BT.2020, else BT.709 */
+    int cq;                 /* constant quality (lower is better), or 0 for bitrate */
+    int64_t bitrate;        /* bits a second, without cq */
+    const char *preset;     /* "p1" (fastest) to "p7" (best) */
+    int gop;                /* frames between keyframes, or 0 */
+    int global_header;      /* the container wants the codec's headers apart */
+} ssm_venc_opts;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -180,7 +197,7 @@ void ssm_init(ssm_log_fn sink, int level);
 void ssm_set_log_level(int level);
 const char *ssm_version(void);
 void ssm_strerror(int err, char *buf, size_t len);
-/* sizeof the structs above, in declaration order from ssm_colour (0) to ssm_sub_rect (12),
+/* sizeof the structs above, in declaration order from ssm_colour (0) to ssm_venc_opts (13),
  * so Rust's tests can check its declarations match. */
 size_t ssm_sizeof(int which);
 const char *ssm_codec_name(int codec_id);
@@ -239,6 +256,32 @@ const char *ssm_sdec_header(ssm_sdec *d, int *len);
 int ssm_sdec_decode(ssm_sdec *d, const ssm_packet *p, ssm_sub_info *out);
 void ssm_sdec_rect(ssm_sdec *d, int index, ssm_sub_rect *out);
 void ssm_sdec_flush(ssm_sdec *d);
+
+int ssm_has_encoder(const char *name);
+int ssm_venc_open(const ssm_venc_opts *o, ssm_venc **out, char *err, size_t err_len);
+void ssm_venc_close(ssm_venc *e);
+/* A picture, `format` 0: RGBA, 8 bits; 1: 10-bit RGB, R in the low bits (x2bgr10le); 2:
+ * RGBA, 16 bits (rgba64le); converted to the encoder's YUV here. data null: the end. */
+int ssm_venc_send(ssm_venc *e, const uint8_t *data, int pitch, int format, int64_t pts);
+/* A picture already in the encoder's YUV (NV12, or P010 for 10 bits), its two planes. */
+int ssm_venc_send_yuv(ssm_venc *e, const uint8_t *y, int y_pitch, const uint8_t *uv, int uv_pitch, int64_t pts);
+int ssm_venc_receive(ssm_venc *e, ssm_packet **out);
+
+int ssm_mux_open(const char *path, const char *format, ssm_mux **out, char *err, size_t err_len);
+int ssm_mux_global_header(ssm_mux *m);
+/* Returns the stream's index. `turns`: quarter turns clockwise to show it upright. */
+int ssm_mux_add_video(ssm_mux *m, ssm_venc *e, int turns);
+/* A stream copied from `src`: SSM_OK with its index, or SSM_AGAIN where the container
+ * can't hold it. */
+int ssm_mux_add_copy(ssm_mux *m, ssm_media *src, int stream, int *index);
+/* src's chapters between `from` and `to` (seconds), moved to start at `from`. */
+void ssm_mux_copy_chapters(ssm_mux *m, ssm_media *src, double from, double to);
+int ssm_mux_start(ssm_mux *m, char *err, size_t err_len);
+/* `offset`, in AV_TIME_BASE units, is taken off its timestamps. */
+int ssm_mux_write(ssm_mux *m, int index, const ssm_packet *p, int64_t offset);
+int ssm_mux_finish(ssm_mux *m);
+int64_t ssm_mux_bytes(ssm_mux *m);
+void ssm_mux_close(ssm_mux *m);
 
 #ifdef __cplusplus
 }

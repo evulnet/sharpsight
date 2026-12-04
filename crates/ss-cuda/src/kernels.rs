@@ -634,8 +634,33 @@ pub struct Kernels {
     luma_proxy: Function,
     detail_residual: Function,
     detail_add: Function,
+    rgb_to_yuv420: Function,
     _convert: Module,
     _detail: Module,
+    _encode: Module,
+}
+
+/// What the display adds to a picture, for [`Kernels::rgb_to_yuv420`] to add too.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Look {
+    /// Contrast-adaptive sharpening, 0 to 1.
+    pub sharpen: f32,
+    /// Film grain, 0 to 1.
+    pub grain: f32,
+    /// A number for the video frame (the grain changes with it).
+    pub seed: u32,
+}
+
+/// Where [`Kernels::rgb_to_yuv420`] writes: NV12 (or P010) planes.
+#[derive(Debug, Clone, Copy)]
+pub struct Yuv420 {
+    pub y: DevicePtr,
+    pub y_pitch: usize,
+    pub uv: DevicePtr,
+    pub uv_pitch: usize,
+    /// P010 (16-bit samples), else NV12.
+    pub ten_bit: bool,
 }
 
 /// A packed RGB picture on the GPU, as [`Kernels::recover_detail`] takes it.
@@ -659,6 +684,7 @@ impl Kernels {
         let convert = Module::load(cuda, include_str!("../kernels/convert.ptx"), "the colour conversion kernels")
             .context("Sharpsight's GPU code wouldn't load (is the driver too old?)")?;
         let detail = Module::load(cuda, include_str!("../kernels/detail.ptx"), "the detail recovery kernels")?;
+        let encode = Module::load(cuda, include_str!("../kernels/encode.ptx"), "the export kernels")?;
         Ok(Self {
             yuv_to_rgba8: convert.function("yuv_to_rgba8")?,
             yuv_to_rgbaf16: convert.function("yuv_to_rgbaf16")?,
@@ -668,8 +694,10 @@ impl Kernels {
             luma_proxy: convert.function("luma_proxy")?,
             detail_residual: detail.function("detail_residual")?,
             detail_add: detail.function("detail_add")?,
+            rgb_to_yuv420: encode.function("rgb_to_yuv420")?,
             _convert: convert,
             _detail: detail,
+            _encode: encode,
         })
     }
 
@@ -807,6 +835,51 @@ impl Kernels {
         ];
         // SAFETY: as above.
         unsafe { self.detail_add.launch_2d(stream, big.width, big.height, &mut b) }
+    }
+
+    /// Makes a packed RGB picture (`format` 0: RGBA, 1: 10-bit, R in the low bits; 2: half
+    /// floats) `width` x `height` ready for the encoder: `look` added, then YUV 4:2:0,
+    /// limited range, BT.709 (BT.2020 with `hdr`), into `out`. `dither`: 8-bit output
+    /// dithered (for deeper pictures, or a look).
+    ///
+    /// # Safety
+    /// `src` and `out`'s planes must be those sizes, and stay valid until the stream gets
+    /// past this.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rgb_to_yuv420(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        src_pitch: usize,
+        width: u32,
+        height: u32,
+        format: i32,
+        look: Look,
+        hdr: bool,
+        dither: bool,
+        out: &Yuv420,
+    ) -> Result<()> {
+        let (mut sp, mut spitch, mut w, mut h, mut f, mut look) =
+            (src, src_pitch as i32, width as i32, height as i32, format, look);
+        let (mut hdr, mut ten, mut dither) = (hdr as i32, out.ten_bit as i32, dither as i32);
+        let (mut y, mut yp, mut uv, mut uvp) = (out.y, out.y_pitch as i32, out.uv, out.uv_pitch as i32);
+        let mut a = [
+            arg(&mut sp),
+            arg(&mut spitch),
+            arg(&mut w),
+            arg(&mut h),
+            arg(&mut f),
+            arg(&mut look),
+            arg(&mut hdr),
+            arg(&mut ten),
+            arg(&mut dither),
+            arg(&mut y),
+            arg(&mut yp),
+            arg(&mut uv),
+            arg(&mut uvp),
+        ];
+        // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
+        unsafe { self.rgb_to_yuv420.launch_2d(stream, width.div_ceil(2), height.div_ceil(2), &mut a) }
     }
 
     /// Works out, into `out`, the luma where each of `src`'s chroma samples sits, for

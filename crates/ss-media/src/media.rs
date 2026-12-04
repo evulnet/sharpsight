@@ -265,7 +265,7 @@ impl Drop for Media {
 /// What FFmpeg is given for a path. FFmpeg takes UTF-8 (on Windows too, where it converts
 /// to UTF-16 itself), and reads "name:" as a protocol, so a path with a colon that isn't a
 /// drive letter gets an explicit "file:".
-fn url_for(path: &Path) -> Result<String> {
+pub(crate) fn url_for(path: &Path) -> Result<String> {
     #[cfg(unix)]
     let s = {
         use std::os::unix::ffi::OsStrExt;
@@ -298,7 +298,7 @@ pub struct Packet {
 unsafe impl Send for Packet {}
 
 impl Packet {
-    fn wrap(raw: *mut ffi::ssm_packet) -> Self {
+    pub(crate) fn wrap(raw: *mut ffi::ssm_packet) -> Self {
         let mut p = ffi::ssm_packet_info::default();
         // SAFETY: a packet the shim just made.
         unsafe { ffi::ssm_packet_get_info(raw, &mut p) };

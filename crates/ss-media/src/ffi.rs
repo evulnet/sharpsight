@@ -72,6 +72,32 @@ pub struct ssm_sdec {
 pub struct ssm_spdif {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct ssm_venc {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct ssm_mux {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct ssm_venc_opts {
+    pub codec: *const c_char,
+    pub width: c_int,
+    pub height: c_int,
+    pub rate_num: c_int,
+    pub rate_den: c_int,
+    pub tb_num: c_int,
+    pub tb_den: c_int,
+    pub ten_bit: c_int,
+    pub hdr: c_int,
+    pub cq: c_int,
+    pub bitrate: i64,
+    pub preset: *const c_char,
+    pub gop: c_int,
+    pub global_header: c_int,
+}
 
 pub type ssm_log_fn = unsafe extern "C" fn(level: c_int, line: *const c_char);
 
@@ -379,6 +405,37 @@ unsafe extern "C" {
     pub fn ssm_sdec_decode(d: *mut ssm_sdec, p: *const ssm_packet, out: *mut ssm_sub_info) -> c_int;
     pub fn ssm_sdec_rect(d: *mut ssm_sdec, index: c_int, out: *mut ssm_sub_rect);
     pub fn ssm_sdec_flush(d: *mut ssm_sdec);
+
+    pub fn ssm_has_encoder(name: *const c_char) -> c_int;
+    pub fn ssm_venc_open(o: *const ssm_venc_opts, out: *mut *mut ssm_venc, err: *mut c_char, err_len: usize) -> c_int;
+    pub fn ssm_venc_close(e: *mut ssm_venc);
+    pub fn ssm_venc_send(e: *mut ssm_venc, data: *const u8, pitch: c_int, format: c_int, pts: i64) -> c_int;
+    pub fn ssm_venc_send_yuv(
+        e: *mut ssm_venc,
+        y: *const u8,
+        y_pitch: c_int,
+        uv: *const u8,
+        uv_pitch: c_int,
+        pts: i64,
+    ) -> c_int;
+    pub fn ssm_venc_receive(e: *mut ssm_venc, out: *mut *mut ssm_packet) -> c_int;
+
+    pub fn ssm_mux_open(
+        path: *const c_char,
+        format: *const c_char,
+        out: *mut *mut ssm_mux,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn ssm_mux_global_header(m: *mut ssm_mux) -> c_int;
+    pub fn ssm_mux_add_video(m: *mut ssm_mux, e: *mut ssm_venc, turns: c_int) -> c_int;
+    pub fn ssm_mux_add_copy(m: *mut ssm_mux, src: *mut ssm_media, stream: c_int, index: *mut c_int) -> c_int;
+    pub fn ssm_mux_copy_chapters(m: *mut ssm_mux, src: *mut ssm_media, from: f64, to: f64);
+    pub fn ssm_mux_start(m: *mut ssm_mux, err: *mut c_char, err_len: usize) -> c_int;
+    pub fn ssm_mux_write(m: *mut ssm_mux, index: c_int, p: *const ssm_packet, offset: i64) -> c_int;
+    pub fn ssm_mux_finish(m: *mut ssm_mux) -> c_int;
+    pub fn ssm_mux_bytes(m: *mut ssm_mux) -> i64;
+    pub fn ssm_mux_close(m: *mut ssm_mux);
 }
 
 #[cfg(test)]
@@ -402,6 +459,7 @@ mod tests {
             size_of::<ssm_audio_chunk>(),
             size_of::<ssm_sub_info>(),
             size_of::<ssm_sub_rect>(),
+            size_of::<ssm_venc_opts>(),
         ];
         for (i, size) in rust.into_iter().enumerate() {
             // SAFETY: a plain query.

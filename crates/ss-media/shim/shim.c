@@ -27,6 +27,7 @@ typedef struct CUstream_st *CUstream;
 #include <libavutil/display.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mathematics.h>
@@ -240,6 +241,7 @@ size_t ssm_sizeof(int which) {
     case 10: return sizeof(ssm_audio_chunk);
     case 11: return sizeof(ssm_sub_info);
     case 12: return sizeof(ssm_sub_rect);
+    case 13: return sizeof(ssm_venc_opts);
     default: return 0;
     }
 }
@@ -1371,3 +1373,330 @@ void ssm_sdec_rect(ssm_sdec *d, int index, ssm_sub_rect *out) {
 }
 
 void ssm_sdec_flush(ssm_sdec *d) { avcodec_flush_buffers(d->ctx); }
+
+/* ---- Encoding (for export) ---- */
+
+struct ssm_venc {
+    AVCodecContext *ctx;
+    AVFrame *frame; /* the converted picture handed to the encoder */
+    struct SwsContext *sws;
+    int sws_format, hdr;
+};
+
+static void nop_free(void *opaque, uint8_t *data) {
+    (void)opaque;
+    (void)data;
+}
+
+int ssm_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
+
+int ssm_venc_open(const ssm_venc_opts *o, ssm_venc **out, char *err, size_t err_len) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(o->codec);
+    if (!codec) {
+        snprintf(err, err_len, "this FFmpeg has no %s encoder", o->codec);
+        return AVERROR_ENCODER_NOT_FOUND;
+    }
+    ssm_venc *e = av_mallocz(sizeof *e);
+    if (!e) return AVERROR(ENOMEM);
+    e->ctx = avcodec_alloc_context3(codec);
+    e->frame = av_frame_alloc();
+    if (!e->ctx || !e->frame) {
+        ssm_venc_close(e);
+        return AVERROR(ENOMEM);
+    }
+    AVCodecContext *c = e->ctx;
+    e->hdr = o->hdr;
+    c->width = o->width;
+    c->height = o->height;
+    c->time_base = (AVRational){o->tb_num, o->tb_den};
+    c->framerate = (AVRational){o->rate_num, o->rate_den};
+    c->pix_fmt = o->ten_bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    c->sample_aspect_ratio = (AVRational){1, 1};
+    c->color_range = AVCOL_RANGE_MPEG;
+    c->chroma_sample_location = AVCHROMA_LOC_LEFT;
+    if (o->hdr) {
+        c->color_primaries = AVCOL_PRI_BT2020;
+        c->color_trc = AVCOL_TRC_SMPTE2084;
+        c->colorspace = AVCOL_SPC_BT2020_NCL;
+    } else {
+        c->color_primaries = AVCOL_PRI_BT709;
+        c->color_trc = AVCOL_TRC_BT709;
+        c->colorspace = AVCOL_SPC_BT709;
+    }
+    c->gop_size = o->gop > 0 ? o->gop : 250;
+    if (o->global_header) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    AVDictionary *opts = NULL;
+    if (o->preset && *o->preset) av_dict_set(&opts, "preset", o->preset, 0);
+    av_dict_set(&opts, "tune", "hq", 0);
+    av_dict_set(&opts, "rc", "vbr", 0);
+    av_dict_set(&opts, "spatial-aq", "1", 0);
+    if (o->cq > 0) {
+        av_dict_set_int(&opts, "cq", o->cq, 0);
+        c->bit_rate = 0;
+    } else {
+        c->bit_rate = o->bitrate;
+        c->rc_max_rate = o->bitrate * 3 / 2;
+        c->rc_buffer_size = (int)(o->bitrate * 2 > INT32_MAX ? INT32_MAX : o->bitrate * 2);
+    }
+    if (o->ten_bit && strstr(o->codec, "hevc")) av_dict_set(&opts, "profile", "main10", 0);
+    if (o->ten_bit && strstr(o->codec, "h264")) av_dict_set(&opts, "profile", "high10", 0);
+    int ret = avcodec_open2(c, codec, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        set_err(err, err_len, "the encoder wouldn't start", ret);
+        ssm_venc_close(e);
+        return ret;
+    }
+    e->frame->format = c->pix_fmt;
+    e->frame->width = c->width;
+    e->frame->height = c->height;
+    ret = av_frame_get_buffer(e->frame, 0);
+    if (ret < 0) {
+        set_err(err, err_len, "no memory for the encoder's pictures", ret);
+        ssm_venc_close(e);
+        return ret;
+    }
+    *out = e;
+    return 0;
+}
+
+void ssm_venc_close(ssm_venc *e) {
+    if (!e) return;
+    avcodec_free_context(&e->ctx);
+    av_frame_free(&e->frame);
+    sws_freeContext(e->sws);
+    av_free(e);
+}
+
+/* The picture's RGB as the encoder's YUV, on all the CPU's cores. */
+static int venc_convert(ssm_venc *e, const uint8_t *data, int pitch, int format) {
+    enum AVPixelFormat src = format == 0 ? AV_PIX_FMT_RGBA : format == 1 ? AV_PIX_FMT_X2BGR10LE : AV_PIX_FMT_RGBA64LE;
+    AVCodecContext *c = e->ctx;
+    if (!e->sws || e->sws_format != format) {
+        sws_freeContext(e->sws);
+        e->sws = sws_alloc_context();
+        if (!e->sws) return AVERROR(ENOMEM);
+        av_opt_set_int(e->sws, "srcw", c->width, 0);
+        av_opt_set_int(e->sws, "srch", c->height, 0);
+        av_opt_set_int(e->sws, "src_format", src, 0);
+        av_opt_set_int(e->sws, "dstw", c->width, 0);
+        av_opt_set_int(e->sws, "dsth", c->height, 0);
+        av_opt_set_int(e->sws, "dst_format", c->pix_fmt, 0);
+        av_opt_set_int(e->sws, "sws_flags", SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INP, 0);
+        av_opt_set_int(e->sws, "threads", 0, 0);
+        int ret = sws_init_context(e->sws, NULL, NULL);
+        if (ret < 0) {
+            sws_freeContext(e->sws);
+            e->sws = NULL;
+            return ret;
+        }
+        const int *table = sws_getCoefficients(e->hdr ? SWS_CS_BT2020 : SWS_CS_ITU709);
+        sws_setColorspaceDetails(e->sws, table, 1, table, 0, 0, 1 << 16, 1 << 16);
+        e->sws_format = format;
+    }
+    AVFrame *in = av_frame_alloc();
+    if (!in) return AVERROR(ENOMEM);
+    in->format = src;
+    in->width = c->width;
+    in->height = c->height;
+    in->data[0] = (uint8_t *)data;
+    in->linesize[0] = pitch;
+    in->buf[0] = av_buffer_create((uint8_t *)data, (size_t)pitch * c->height, nop_free, NULL, AV_BUFFER_FLAG_READONLY);
+    if (!in->buf[0]) {
+        av_frame_free(&in);
+        return AVERROR(ENOMEM);
+    }
+    int ret = av_frame_make_writable(e->frame);
+    if (ret >= 0) ret = sws_scale_frame(e->sws, e->frame, in);
+    av_frame_free(&in);
+    return ret < 0 ? ret : 0;
+}
+
+int ssm_venc_send(ssm_venc *e, const uint8_t *data, int pitch, int format, int64_t pts) {
+    if (!data) return code(avcodec_send_frame(e->ctx, NULL));
+    int ret = venc_convert(e, data, pitch, format);
+    if (ret < 0) return ret;
+    e->frame->pts = pts;
+    e->frame->color_range = e->ctx->color_range;
+    e->frame->color_primaries = e->ctx->color_primaries;
+    e->frame->color_trc = e->ctx->color_trc;
+    e->frame->colorspace = e->ctx->colorspace;
+    return code(avcodec_send_frame(e->ctx, e->frame));
+}
+
+int ssm_venc_send_yuv(ssm_venc *e, const uint8_t *y, int y_pitch, const uint8_t *uv, int uv_pitch, int64_t pts) {
+    int ret = av_frame_make_writable(e->frame);
+    if (ret < 0) return ret;
+    int px = e->ctx->pix_fmt == AV_PIX_FMT_P010LE ? 2 : 1;
+    av_image_copy_plane(e->frame->data[0], e->frame->linesize[0], y, y_pitch, e->ctx->width * px, e->ctx->height);
+    av_image_copy_plane(e->frame->data[1], e->frame->linesize[1], uv, uv_pitch, e->ctx->width * px,
+                        (e->ctx->height + 1) / 2);
+    e->frame->pts = pts;
+    e->frame->color_range = e->ctx->color_range;
+    e->frame->color_primaries = e->ctx->color_primaries;
+    e->frame->color_trc = e->ctx->color_trc;
+    e->frame->colorspace = e->ctx->colorspace;
+    return code(avcodec_send_frame(e->ctx, e->frame));
+}
+
+int ssm_venc_receive(ssm_venc *e, ssm_packet **out) {
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) return AVERROR(ENOMEM);
+    int ret = avcodec_receive_packet(e->ctx, pkt);
+    if (ret < 0) {
+        av_packet_free(&pkt);
+        return code(ret);
+    }
+    ssm_packet *p = av_mallocz(sizeof *p);
+    if (!p) {
+        av_packet_free(&pkt);
+        return AVERROR(ENOMEM);
+    }
+    p->pkt = pkt;
+    p->tb = e->ctx->time_base;
+    *out = p;
+    return 0;
+}
+
+struct ssm_mux {
+    AVFormatContext *oc;
+    int started;
+};
+
+int ssm_mux_open(const char *path, const char *format, ssm_mux **out, char *err, size_t err_len) {
+    ssm_mux *m = av_mallocz(sizeof *m);
+    if (!m) return AVERROR(ENOMEM);
+    int ret = avformat_alloc_output_context2(&m->oc, NULL, format && *format ? format : NULL, path);
+    if (ret < 0 || !m->oc) {
+        set_err(err, err_len, "no muxer for that", ret);
+        ssm_mux_close(m);
+        return ret < 0 ? ret : AVERROR_MUXER_NOT_FOUND;
+    }
+    ret = avio_open2(&m->oc->pb, path, AVIO_FLAG_WRITE, NULL, NULL);
+    if (ret < 0) {
+        set_err(err, err_len, "couldn't create the file", ret);
+        ssm_mux_close(m);
+        return ret;
+    }
+    *out = m;
+    return 0;
+}
+
+int ssm_mux_global_header(ssm_mux *m) { return (m->oc->oformat->flags & AVFMT_GLOBALHEADER) != 0; }
+
+static int mux_new_stream(ssm_mux *m, AVStream **st) {
+    *st = avformat_new_stream(m->oc, NULL);
+    return *st ? 0 : AVERROR(ENOMEM);
+}
+
+int ssm_mux_add_video(ssm_mux *m, ssm_venc *e, int turns) {
+    AVStream *st;
+    int ret = mux_new_stream(m, &st);
+    if (ret < 0) return ret;
+    ret = avcodec_parameters_from_context(st->codecpar, e->ctx);
+    if (ret < 0) return ret;
+    st->time_base = e->ctx->time_base;
+    st->avg_frame_rate = e->ctx->framerate;
+    if (turns & 3) {
+        AVPacketSideData *sd = av_packet_side_data_new(&st->codecpar->coded_side_data, &st->codecpar->nb_coded_side_data,
+                                                       AV_PKT_DATA_DISPLAYMATRIX, sizeof(int32_t) * 9, 0);
+        /* The matrix turns anticlockwise for positive angles. */
+        if (sd) av_display_rotation_set((int32_t *)sd->data, -90.0 * (turns & 3));
+    }
+    return st->index;
+}
+
+int ssm_mux_add_copy(ssm_mux *m, ssm_media *src, int stream, int *index) {
+    const AVStream *in = src->fmt->streams[stream];
+    const AVCodecParameters *par = in->codecpar;
+    int attachment = par->codec_type == AVMEDIA_TYPE_ATTACHMENT;
+    if (attachment ? strcmp(m->oc->oformat->name, "matroska") != 0
+                   : avformat_query_codec(m->oc->oformat, par->codec_id, FF_COMPLIANCE_NORMAL) != 1)
+        return SSM_AGAIN;
+    /* MP4 players read only its own text subtitles (others it takes, but as data). */
+    int mp4 = !strcmp(m->oc->oformat->name, "mp4") || !strcmp(m->oc->oformat->name, "mov");
+    if (mp4 && par->codec_type == AVMEDIA_TYPE_SUBTITLE && par->codec_id != AV_CODEC_ID_MOV_TEXT) return SSM_AGAIN;
+    AVStream *st;
+    int ret = mux_new_stream(m, &st);
+    if (ret < 0) return ret;
+    ret = avcodec_parameters_copy(st->codecpar, par);
+    if (ret < 0) return ret;
+    st->codecpar->codec_tag = 0;
+    st->time_base = in->time_base;
+    st->disposition = in->disposition;
+    av_dict_copy(&st->metadata, in->metadata, 0);
+    *index = st->index;
+    return SSM_OK;
+}
+
+void ssm_mux_copy_chapters(ssm_mux *m, ssm_media *src, double from, double to) {
+    for (unsigned i = 0; i < src->fmt->nb_chapters; i++) {
+        const AVChapter *c = src->fmt->chapters[i];
+        double s = c->start * av_q2d(c->time_base), e = c->end * av_q2d(c->time_base);
+        if (e <= from || s >= to) continue;
+        s = s < from ? 0 : s - from;
+        e = (e > to ? to : e) - from;
+        AVChapter **list = av_realloc_array(m->oc->chapters, m->oc->nb_chapters + 1, sizeof *list);
+        if (!list) return;
+        m->oc->chapters = list;
+        AVChapter *o = av_mallocz(sizeof *o);
+        if (!o) return;
+        o->id = c->id;
+        o->time_base = (AVRational){1, 1000};
+        o->start = (int64_t)(s * 1000);
+        o->end = (int64_t)(e * 1000);
+        av_dict_copy(&o->metadata, c->metadata, 0);
+        m->oc->chapters[m->oc->nb_chapters++] = o;
+    }
+}
+
+int ssm_mux_start(ssm_mux *m, char *err, size_t err_len) {
+    AVDictionary *opts = NULL;
+    if (!strcmp(m->oc->oformat->name, "mp4") || !strcmp(m->oc->oformat->name, "mov"))
+        av_dict_set(&opts, "movflags", "+faststart", 0);
+    int ret = avformat_write_header(m->oc, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        set_err(err, err_len, "couldn't start the file", ret);
+        return ret;
+    }
+    m->started = 1;
+    return 0;
+}
+
+int ssm_mux_write(ssm_mux *m, int index, const ssm_packet *p, int64_t offset) {
+    AVPacket *pkt = av_packet_clone(p->pkt);
+    if (!pkt) return AVERROR(ENOMEM);
+    AVRational tb = p->tb;
+    if (offset) {
+        int64_t o = av_rescale_q(offset, AV_TIME_BASE_Q, tb);
+        if (pkt->pts != AV_NOPTS_VALUE) pkt->pts -= o;
+        if (pkt->dts != AV_NOPTS_VALUE) pkt->dts -= o;
+    }
+    pkt->stream_index = index;
+    pkt->pos = -1;
+    /* Subtitles that last "until the next" say so with all ones, which muxers refuse. */
+    if (pkt->duration < 0 || pkt->duration >= 0xFFFFFFFFLL) pkt->duration = 0;
+    av_packet_rescale_ts(pkt, tb, m->oc->streams[index]->time_base);
+    int ret = av_interleaved_write_frame(m->oc, pkt);
+    av_packet_free(&pkt);
+    return ret < 0 ? ret : 0;
+}
+
+int ssm_mux_finish(ssm_mux *m) {
+    if (!m->started) return 0;
+    m->started = 0;
+    int ret = av_write_trailer(m->oc);
+    return ret < 0 ? ret : 0;
+}
+
+int64_t ssm_mux_bytes(ssm_mux *m) { return m->oc && m->oc->pb ? avio_tell(m->oc->pb) : 0; }
+
+void ssm_mux_close(ssm_mux *m) {
+    if (!m) return;
+    if (m->oc) {
+        if (m->oc->pb) avio_closep(&m->oc->pb);
+        avformat_free_context(m->oc);
+    }
+    av_free(m);
+}
