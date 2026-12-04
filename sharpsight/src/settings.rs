@@ -476,6 +476,9 @@ pub struct Settings {
     pub shortcuts: crate::shortcuts::Shortcuts,
     /// What a screenshot's of.
     pub shot: crate::shot::ShotKind,
+    /// Where screenshots go; None for the pictures folder's "Sharpsight".
+    pub shot_folder: Option<std::path::PathBuf>,
+    pub export: crate::export::ExportSettings,
 }
 
 /// The speeds faster and slower step through.
@@ -912,6 +915,8 @@ impl Default for Settings {
             picture: Picture::default(),
             shortcuts: Default::default(),
             shot: Default::default(),
+            shot_folder: None,
+            export: Default::default(),
         }
     }
 }

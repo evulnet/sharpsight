@@ -65,6 +65,30 @@ pub enum Action {
     RemoveEntry(usize),
     /// Entry moved to before the one at the second index (the length for the end).
     MoveEntry(usize, usize),
+    /// Export the open video (its marked part, if marked), or every video in the playlist.
+    ExportThis,
+    ExportList,
+    /// The marked part's ends (None: the start, or the end).
+    SetMarks(Option<f64>, Option<f64>),
+    CancelExport(usize),
+    RemoveExport(usize),
+    ClearExports,
+    ChooseExportFolder,
+    ChooseShotFolder,
+    /// Show a folder (and, on Windows, the file in it).
+    OpenFolder(std::path::PathBuf, Option<std::path::PathBuf>),
+}
+
+/// The Export section's: the marked part, and the queue.
+#[derive(Default)]
+pub struct ExportView {
+    pub marks: (Option<f64>, Option<f64>),
+    pub rows: Vec<crate::export::Row>,
+    /// The open video's HDR (so keeping HDR means something).
+    pub hdr: bool,
+    pub list_len: usize,
+    /// Encoders the GPU has (H.264, HEVC, AV1).
+    pub codecs: Vec<crate::export::Codec>,
 }
 
 /// A crop of the user's choosing.
@@ -127,6 +151,7 @@ pub struct View<'a> {
     /// The panel's showing (docked, or over the video in full screen).
     pub panel_open: bool,
     pub source: Option<SourceView>,
+    pub export: ExportView,
 }
 
 /// What the window's display is, as last looked at.
@@ -338,6 +363,7 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                     if let Some(t) = v.tracks {
                         chapter_ticks(ui, &r, t, duration);
                     }
+                    marks(ui, &r, v.export.marks, duration);
                     st.hover_at = seek_tip(ui, &r, v, duration);
                 } else {
                     st.hover_at = None;
@@ -483,6 +509,26 @@ fn chapter_ticks(ui: &mut Ui, r: &egui::Response, t: &Tracks, duration: f64) {
     }
 }
 
+/// The part marked for exporting, as a band under the seek bar's rail with its ends.
+fn marks(ui: &mut Ui, r: &egui::Response, marks: (Option<f64>, Option<f64>), duration: f64) {
+    if marks == (None, None) {
+        return;
+    }
+    let rect = r.rect;
+    let inset = rect.height() / 2.5;
+    let (left, width) = (rect.left() + inset, (rect.width() - 2.0 * inset).max(1.0));
+    let x = |t: f64| left + width * (t / duration).clamp(0.0, 1.0) as f32;
+    let (a, b) = (x(marks.0.unwrap_or(0.0)), x(marks.1.unwrap_or(duration)));
+    let y = rect.center().y + 6.0;
+    let colour = Color32::from_rgb(250, 190, 60);
+    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(a, y), egui::pos2(b, y + 3.0)), 1.0, colour);
+    for (t, at) in [(marks.0, a), (marks.1, b)] {
+        if t.is_some() {
+            ui.painter().line_segment([egui::pos2(at, rect.center().y - 7.0), egui::pos2(at, y + 3.0)], (2.0, colour));
+        }
+    }
+}
+
 fn badge(ui: &mut Ui, colour: Color32, text: &str) {
     egui::Frame::new()
         .fill(colour.gamma_multiply(0.25))
@@ -554,6 +600,8 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         ui.separator();
         picture(ui, v, s, actions);
         ui.separator();
+        export(ui, v, s, actions);
+        ui.separator();
         subtitles(ui, v, s, actions);
         ui.separator();
         languages(ui, s, st);
@@ -570,7 +618,18 @@ fn about(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.label(format!("Sharpsight {}", env!("CARGO_PKG_VERSION")));
         ui.hyperlink_to("Releases", crate::update::releases_page());
+        ui.hyperlink_to("Source code", env!("CARGO_PKG_REPOSITORY"));
+        if ui.small_button("Copy version info").on_hover_text("For a bug report: versions, GPU and system").clicked() {
+            ui.ctx().copy_text(version_info());
+        }
     });
+    ui.label(
+        RichText::new(
+            "Free and open source, under the MIT or Apache 2.0 licence (your choice). NVIDIA's VSR and frame \
+             generation come from NVIDIA's own SDK, downloaded from NVIDIA under its licence.",
+        )
+        .weak(),
+    );
     ui.checkbox(&mut s.check_updates, "Check for a new version once a day")
         .on_hover_text("Asks GitHub for the latest release. Nothing's sent but the request itself.");
     if cfg!(windows) {
@@ -590,6 +649,18 @@ fn about(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
             }
         });
     }
+}
+
+/// Versions, the GPU and the system, for a bug report.
+fn version_info() -> String {
+    let gpu = sharpsight_cuda::Cuda::get().map_or_else(|e| format!("no CUDA ({e})"), |c| c.name.clone());
+    format!(
+        "Sharpsight {}\nFFmpeg {}\nGPU: {gpu}\nOS: {} {}\n",
+        env!("CARGO_PKG_VERSION"),
+        sharpsight_media::ffmpeg_version(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 /// Speed, the sound's timing and night mode, stepping, and picking up where left off.
@@ -777,7 +848,7 @@ fn picture(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
             .add_enabled(v.video.is_some(), egui::Button::new("Take"))
             .on_hover_text(format!(
                 "Saved as PNG at the picture's own resolution, to {}{}. HDR is saved as 16-bit PQ.",
-                crate::shot::default_folder().display(),
+                shot_folder(s).display(),
                 s.shortcuts.hint(Act::Screenshot)
             ))
             .clicked()
@@ -785,6 +856,251 @@ fn picture(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
             actions.push(Action::Act(Act::Screenshot));
         }
     });
+    let folder = shot_folder(s);
+    if folder_row(ui, "Screenshots go to", &folder, s.shot_folder.is_some(), actions, Action::ChooseShotFolder, || {
+        Action::OpenFolder(folder.clone(), None)
+    }) {
+        s.shot_folder = None;
+    }
+}
+
+fn shot_folder(s: &Settings) -> std::path::PathBuf {
+    s.shot_folder.clone().unwrap_or_else(crate::shot::default_folder)
+}
+
+/// "Saved to <folder>", with Change…, Open and (when it's been chosen) Default. True when
+/// Default was clicked.
+fn folder_row(
+    ui: &mut Ui,
+    label: &str,
+    folder: &std::path::Path,
+    chosen: bool,
+    actions: &mut Vec<Action>,
+    change: Action,
+    open: impl FnOnce() -> Action,
+) -> bool {
+    let mut default = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        if ui.small_button("Change…").clicked() {
+            actions.push(change);
+        }
+        if ui.small_button("Open").on_hover_text("Show the folder").clicked() {
+            actions.push(open());
+        }
+        if chosen && ui.small_button("Default").on_hover_text("Back to the usual folder").clicked() {
+            default = true;
+        }
+        ui.label(RichText::new(folder.display().to_string()).weak());
+    });
+    default
+}
+
+/// Exporting: the encoder's settings, the part marked, and the queue.
+fn export(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
+    use crate::export::{Codec, Container, ExportRate, ExportSize, State};
+    ui.heading("Export");
+    let x = &mut s.export;
+    let e = &v.export;
+    ui.label(
+        RichText::new(
+            "Saves the video as it's shown (enhanced, with the sharpening, film grain and crop) to a file, \
+             encoded on the GPU. The sound, subtitles and chapters are copied as they are.",
+        )
+        .weak(),
+    );
+    if !e.codecs.is_empty() && !e.codecs.contains(&x.codec) {
+        x.codec = e.codecs[0];
+    }
+    ui.horizontal(|ui| {
+        ui.label("Codec");
+        egui::ComboBox::from_id_salt("export codec").selected_text(x.codec.label()).show_ui(ui, |ui| {
+            for c in Codec::ALL {
+                ui.add_enabled_ui(e.codecs.is_empty() || e.codecs.contains(&c), |ui| {
+                    ui.selectable_value(&mut x.codec, c, c.label());
+                });
+            }
+        });
+        ui.label("in");
+        for c in Container::ALL {
+            ui.radio_value(&mut x.container, c, c.label());
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Size");
+        egui::ComboBox::from_id_salt("export size")
+            .selected_text(x.size.label())
+            .show_ui(ui, |ui| {
+                for z in ExportSize::ALL {
+                    ui.selectable_value(&mut x.size, z, z.label());
+                }
+            })
+            .response
+            .on_hover_text("VSR upscales to it; the picture's shape is kept.");
+        ui.label("Frame rate");
+        egui::ComboBox::from_id_salt("export rate")
+            .selected_text(x.rate.label())
+            .show_ui(ui, |ui| {
+                for r in ExportRate::ALL {
+                    ui.selectable_value(&mut x.rate, r, r.label());
+                }
+            })
+            .response
+            .on_hover_text("Above the video's own, new frames are made between its frames (NVIDIA frame generation).");
+    });
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut x.constant_quality, true, "Quality");
+        ui.radio_value(&mut x.constant_quality, false, "Bitrate");
+        if x.constant_quality {
+            ui.add(egui::Slider::new(&mut x.quality, 1..=51).text("CQ")).on_hover_text(
+                "Lower is better and bigger: 18 to 20 looks as good as the picture, 23 is a good balance, \
+                 28 and up is small.",
+            );
+        } else {
+            ui.add(egui::Slider::new(&mut x.mbps, 1.0..=400.0).logarithmic(true).suffix(" Mb/s"));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Preset");
+        ui.add(egui::Slider::new(&mut x.preset, 1..=7).custom_formatter(|p, _| format!("P{p}")))
+            .on_hover_text("P1 is fastest, P7 compresses best (and is slowest).");
+        ui.checkbox(&mut x.ten_bit, "10-bit")
+            .on_hover_text("Smoother gradients (no banding) for about the same size. 8-bit plays on more old devices.");
+    });
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(e.hdr || v.video.is_none(), |ui| {
+            ui.checkbox(&mut x.keep_hdr, "Keep HDR").on_hover_text(
+                "HDR video is saved as HDR10 (10-bit, PQ). Off: tone mapped to SDR. SDR video is saved as SDR.",
+            );
+        });
+        ui.checkbox(&mut x.audio, "Sound");
+        ui.checkbox(&mut x.subtitles, "Subtitles")
+            .on_hover_text("MP4 holds only text subtitles of its own kind; MKV holds them all (and their fonts).");
+    });
+    let folder = x.folder();
+    if folder_row(ui, "Saved to", &folder, x.folder.is_some(), actions, Action::ChooseExportFolder, || {
+        Action::OpenFolder(folder.clone(), None)
+    }) {
+        x.folder = None;
+    }
+
+    // The part.
+    let at = v.position;
+    let (from, to) = e.marks;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Part");
+        let part = match (from, to) {
+            (None, None) => "all of it".to_string(),
+            (a, b) => format!(
+                "{} to {}",
+                a.map_or("the start".into(), crate::export::clock),
+                b.map_or("the end".into(), crate::export::clock)
+            ),
+        };
+        ui.label(RichText::new(part).strong());
+        ui.add_enabled_ui(v.video.is_some(), |ui| {
+            if ui
+                .small_button("Start here")
+                .on_hover_text(format!("Export from here{}", s.shortcuts.hint(Act::MarkIn)))
+                .clicked()
+            {
+                actions.push(Action::SetMarks(Some(at), to.filter(|&t| t > at)));
+            }
+            if ui
+                .small_button("End here")
+                .on_hover_text(format!("Export to here{}", s.shortcuts.hint(Act::MarkOut)))
+                .clicked()
+            {
+                actions.push(Action::SetMarks(from.filter(|&f| f < at), Some(at)));
+            }
+            if (from, to) != (None, None) && ui.small_button("All of it").clicked() {
+                actions.push(Action::SetMarks(None, None));
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(v.video.is_some(), egui::Button::new("Export"))
+            .on_hover_text(format!("Adds the open video to the queue{}", s.shortcuts.hint(Act::Export)))
+            .clicked()
+        {
+            actions.push(Action::ExportThis);
+        }
+        if ui
+            .add_enabled(e.list_len > 0, egui::Button::new(format!("Export the playlist ({})", e.list_len)))
+            .on_hover_text("Adds every video in the playlist (all of each) to the queue")
+            .clicked()
+        {
+            actions.push(Action::ExportList);
+        }
+    });
+
+    // The queue.
+    if e.rows.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    for (i, r) in e.rows.iter().enumerate() {
+        let p = &r.progress;
+        ui.horizontal(|ui| {
+            let name = match &r.part {
+                Some(part) => format!("{} ({part})", r.name),
+                None => r.name.clone(),
+            };
+            ui.label(RichText::new(name).strong()).on_hover_text(r.output.display().to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if p.state.over() {
+                    if ui.small_button("Remove").on_hover_text("Take it off the list").clicked() {
+                        actions.push(Action::RemoveExport(i));
+                    }
+                    if p.state == State::Done && ui.small_button("Show").clicked() {
+                        let dir = r.output.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                        actions.push(Action::OpenFolder(dir, Some(r.output.clone())));
+                    }
+                } else if ui.small_button("Cancel").clicked() {
+                    actions.push(Action::CancelExport(i));
+                }
+            });
+        });
+        let mb = p.bytes as f64 / 1e6;
+        match &p.state {
+            State::Waiting => {
+                ui.label(RichText::new("Waiting").weak());
+            }
+            State::Starting => {
+                ui.add(egui::ProgressBar::new(0.0).text("Starting…").animate(true));
+            }
+            State::Running => {
+                let eta = p.eta().map_or(String::new(), |s| format!(", {} left", crate::export::clock(s)));
+                let text = format!("{:.0}%  {:.1} fps{eta}, {mb:.0} MB", p.fraction() * 100.0, p.fps);
+                ui.add(egui::ProgressBar::new(p.fraction()).text(text));
+            }
+            State::Done => {
+                let size = p.size.map_or(String::new(), |(w, h)| format!("{w}×{h} "));
+                let speed = if p.elapsed > 0.0 { p.frames as f64 / p.elapsed } else { 0.0 };
+                ui.label(
+                    RichText::new(format!(
+                        "Done: {size}{:.3} fps, {mb:.0} MB, in {} ({speed:.1} fps)",
+                        p.rate,
+                        crate::export::clock(p.elapsed)
+                    ))
+                    .color(GREEN),
+                );
+            }
+            State::Failed(why) => {
+                ui.colored_label(RED, format!("Failed: {why}"));
+            }
+            State::Cancelled => {
+                ui.label(RichText::new("Cancelled").weak());
+            }
+        }
+        for n in &p.notes {
+            ui.label(RichText::new(n).weak());
+        }
+    }
+    if e.rows.iter().any(|r| r.progress.state.over()) && ui.small_button("Clear the finished").clicked() {
+        actions.push(Action::ClearExports);
+    }
 }
 
 /// The keyboard shortcuts: a preset, and any key given a job of the user's choosing.

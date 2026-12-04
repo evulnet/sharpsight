@@ -34,6 +34,8 @@ pub enum Wake {
     Setup,
     /// The update check has an answer.
     Update,
+    /// An export's got further.
+    Export,
 }
 
 /// How long a message stays over the video.
@@ -316,6 +318,13 @@ pub struct Ui {
     rect_points: egui::Rect,
     /// Quit was asked for.
     quit: bool,
+    /// Exports: the queue, and the open video's part marked for one.
+    exports: crate::export::Queue,
+    marks: (Option<f64>, Option<f64>),
+    /// When closing was put off for an export running.
+    close_warned: Option<Instant>,
+    /// The GPU's encoders.
+    codecs: Vec<crate::export::Codec>,
 }
 
 impl ApplicationHandler<Wake> for App {
@@ -366,6 +375,11 @@ impl ApplicationHandler<Wake> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
+                if ui.exports.busy() && ui.close_warned.is_none_or(|t| t.elapsed() > Duration::from_secs(8)) {
+                    ui.close_warned = Some(Instant::now());
+                    ui.say("Exporting: close again to stop the export and quit");
+                    return;
+                }
                 ui.restore_display();
                 ui.remember_position();
                 ui.settings.save();
@@ -641,9 +655,56 @@ impl Ui {
             target: (0, 0),
             rect_points: egui::Rect::NOTHING,
             quit: false,
+            exports: Default::default(),
+            marks: (None, None),
+            close_warned: None,
+            codecs: crate::export::Codec::ALL
+                .into_iter()
+                .filter(|c| sharpsight_media::has_encoder(c.encoder()))
+                .collect(),
             audio_off: false,
             force_mute: std::env::var_os("SHARPSIGHT_MUTE").is_some_and(|v| v == "1"),
         }
+    }
+
+    /// The open video (its marked part) added to the exports.
+    fn export_this(&mut self) {
+        let Some(m) = &self.media else { return };
+        let path = m.path.clone();
+        let enhance = resolved(&self.settings, &path, &m.info);
+        self.queue_export(&path, self.marks, Some((enhance, self.region)));
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.say(format!("Exporting {name}"));
+    }
+
+    /// `path` added to the exports, with the settings in use (and, for the open video, its
+    /// source type and crop).
+    fn queue_export(
+        &mut self,
+        path: &Path,
+        marks: (Option<f64>, Option<f64>),
+        open: Option<(Enhance, Option<[f32; 4]>)>,
+    ) {
+        let (enhance, region) = open.unwrap_or_else(|| {
+            let mut e = self.settings.enhance.clone();
+            if e.upscale.family == Family::Auto
+                && let Some(f) = self.settings.file_source(path)
+            {
+                e.upscale.family = f;
+            }
+            (e, None)
+        });
+        let s = self.settings.export.clone();
+        self.exports.push(crate::export::Job {
+            input: path.to_path_buf(),
+            output: s.folder().join("x"),
+            settings: s,
+            enhance,
+            deinterlace: self.settings.deinterlace,
+            region,
+            from: marks.0,
+            to: marks.1,
+        });
     }
 
     pub fn open(&mut self, path: &Path) {
@@ -651,6 +712,7 @@ impl Ui {
         self.remember_position();
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
+        self.marks = (None, None);
         // The profile it was played with last time; a new one keeps the one in use.
         if let Some(name) = self.settings.file_profile(path).map(str::to_owned)
             && name != self.settings.profile
@@ -1311,6 +1373,21 @@ impl Ui {
                     self.pending_shot.push_back(s.shot);
                 }
             }
+            Act::Export => self.export_this(),
+            Act::MarkIn | Act::MarkOut => {
+                if self.media.is_some() {
+                    let at = self.position();
+                    let (from, to) = self.marks;
+                    self.marks = if act == Act::MarkIn {
+                        (Some(at), to.filter(|&t| t > at))
+                    } else {
+                        (from.filter(|&f| f < at), Some(at))
+                    };
+                    let part = self.marks;
+                    let t = |s: Option<f64>, or: &str| s.map_or(or.to_string(), crate::export::clock);
+                    self.say(format!("Export part: {} to {}", t(part.0, "the start"), t(part.1, "the end")));
+                }
+            }
             Act::ZoomIn | Act::ZoomOut => {
                 let f = if act == Act::ZoomIn { 1.1 } else { 1.0 / 1.1 };
                 let p = &mut s.picture;
@@ -1595,7 +1672,8 @@ impl Ui {
             let original = if same { Some(&enhanced) } else { original.as_ref() };
             let sharpen = if self.settings.enhance.enabled { self.settings.enhance.sharpen } else { 0.0 };
             let look = crate::shot::Look { sharpen, turns: m.info.turns };
-            crate::shot::take(kind, &enhanced, original, look, &crate::shot::default_folder(), &path, at)
+            let folder = self.settings.shot_folder.clone().unwrap_or_else(crate::shot::default_folder);
+            crate::shot::take(kind, &enhanced, original, look, &folder, &path, at)
         })();
         match result {
             Ok(p) => {
@@ -1643,6 +1721,9 @@ impl Ui {
             }
         }
         self.screenshot();
+        let wake = self.host.wake();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake(Wake::Export));
+        self.exports.pump(&wake);
 
         let raw = self.host.take_input();
         let mut actions = Vec::new();
@@ -1702,6 +1783,13 @@ impl Ui {
                     chosen: self.settings.file_source(&m.path),
                     guess: Family::guess(&m.info.codec_name, m.info.bits_per_pixel),
                 }),
+                export: panel::ExportView {
+                    marks: self.marks,
+                    rows: self.exports.rows(),
+                    hdr: self.media.as_ref().and_then(|m| m.frame.as_ref()).is_some_and(|f| f.hdr_source),
+                    list_len: self.settings.playlist.len(),
+                    codecs: self.codecs.clone(),
+                },
             };
             let settings = &mut self.settings;
             let state = &mut self.panel;
@@ -2043,6 +2131,33 @@ impl Ui {
                     self.settings.positions.clear();
                     self.say("Forgot where every file was left");
                 }
+                Action::ExportThis => self.export_this(),
+                Action::ExportList => {
+                    let list: Vec<PathBuf> = self.settings.playlist.iter().map(PathBuf::from).collect();
+                    for p in &list {
+                        self.queue_export(p, (None, None), None);
+                    }
+                    self.say(format!("{} videos added to the exports", list.len()));
+                }
+                Action::SetMarks(a, b) => self.marks = (a, b),
+                Action::CancelExport(i) => self.exports.cancel(i),
+                Action::RemoveExport(i) => self.exports.remove(i),
+                Action::ClearExports => self.exports.clear_finished(),
+                Action::ChooseExportFolder => {
+                    let start = self.settings.export.folder();
+                    if let Some(d) = rfd::FileDialog::new().set_title("Export to").set_directory(start).pick_folder() {
+                        self.settings.export.folder = Some(d);
+                    }
+                }
+                Action::ChooseShotFolder => {
+                    let start = self.settings.shot_folder.clone().unwrap_or_else(crate::shot::default_folder);
+                    if let Some(d) =
+                        rfd::FileDialog::new().set_title("Save screenshots to").set_directory(start).pick_folder()
+                    {
+                        self.settings.shot_folder = Some(d);
+                    }
+                }
+                Action::OpenFolder(dir, file) => crate::export::open_folder(&dir, file.as_deref()),
             }
         }
 
@@ -2391,6 +2506,7 @@ pub struct Screenshot {
     audio: bool,
     /// Things to do on the way, as SECS:ACTION, where ACTION is seek=S, pause, play,
     /// audio=TRACK (the menu's, from 0; or audio=none), click=X,Y, hover=X,Y, speed=S,
+    /// wheel=X,Y,DOWN (scrolling DOWN points),
     /// press=X,Y and release=X,Y (the mouse button, for drags: hover=X,Y between),
     /// shot=KIND (Enhanced, Original, SideBySide: what act=Screenshot takes),
     /// or act=NAME (what a key does: StepBack, Screenshot, ZoomIn...).
@@ -2403,6 +2519,8 @@ enum Step {
     Click(f32, f32),
     Button(f32, f32, bool),
     Hover(f32, f32),
+    /// The wheel turned over a point, by points down.
+    Wheel(f32, f32, f32),
     Seek(f64),
     Pause,
     Play,
@@ -2427,6 +2545,11 @@ fn parse_step(s: &str) -> Result<(f64, Step)> {
                 "hover" => Step::Hover(x, y),
                 _ => Step::Button(x, y, name == "press"),
             }
+        }
+        "wheel" => {
+            let v: Vec<f32> = arg.split(',').map(str::parse).collect::<Result<_, _>>()?;
+            anyhow::ensure!(v.len() == 3, "expected X,Y,DOWN");
+            Step::Wheel(v[0], v[1], v[2])
         }
         "pause" => Step::Pause,
         "act" => Step::Act(
@@ -2501,6 +2624,18 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
                         events.push(egui::Event::PointerMoved(pos));
                         let button = egui::PointerButton::Primary;
                         events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() });
+                    }
+                }
+                Step::Wheel(x, y, down) => {
+                    if let Host::Headless { events, .. } = &mut ui.host {
+                        events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+                        events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -down),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Unknown,
+                            modifiers: egui::Modifiers::NONE,
+                        });
                     }
                 }
                 Step::Click(x, y) | Step::Hover(x, y) => {

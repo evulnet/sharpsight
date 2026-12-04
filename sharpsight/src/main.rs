@@ -13,6 +13,7 @@ mod deint;
 mod demux;
 mod engine;
 mod enginetest;
+mod export;
 mod interop;
 mod panel;
 mod player;
@@ -50,6 +51,8 @@ struct Cli {
 enum Command {
     /// Download NVIDIA's Video Effects SDK (RTX Video Super Resolution), about 440 MB.
     Setup(Setup),
+    /// Export a video enhanced, with the saved settings, without a window.
+    Export(export::ExportCli),
     /// Time Video Super Resolution on a video's frames.
     Bench(bench::Bench),
     /// Play a file without a window, printing the performance readouts.
@@ -148,6 +151,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Bench(b)) => bench::run(b),
+        Some(Command::Export(e)) => export::cli(e),
         Some(Command::EngineTest(t)) => enginetest::run(t),
         Some(Command::Screenshot(s)) => app::screenshot(s),
         Some(Command::VsrProbe) => bench::probe(),

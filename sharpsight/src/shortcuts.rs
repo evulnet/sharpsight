@@ -43,6 +43,11 @@ pub enum Act {
     HoldOriginal,
     Open,
     Screenshot,
+    /// Export the open video (or its marked part).
+    Export,
+    /// The marked part's start and end, for exporting.
+    MarkIn,
+    MarkOut,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -61,7 +66,7 @@ pub enum Act {
 }
 
 impl Act {
-    pub const ALL: [Act; 48] = [
+    pub const ALL: [Act; 51] = [
         Act::PlayPause,
         Act::BackSmall,
         Act::ForwardSmall,
@@ -95,6 +100,9 @@ impl Act {
         Act::HoldOriginal,
         Act::Open,
         Act::Screenshot,
+        Act::Export,
+        Act::MarkIn,
+        Act::MarkOut,
         Act::ZoomIn,
         Act::ZoomOut,
         Act::ZoomReset,
@@ -147,6 +155,9 @@ impl Act {
             Act::HoldOriginal => "Original while held",
             Act::Open => "Open a file",
             Act::Screenshot => "Screenshot",
+            Act::Export => "Export the video",
+            Act::MarkIn => "Export from here",
+            Act::MarkOut => "Export to here",
             Act::ZoomIn => "Zoom in",
             Act::ZoomOut => "Zoom out",
             Act::ZoomReset => "Fit (no zoom or pan)",
@@ -229,6 +240,9 @@ const SHARPSIGHT: &[(&str, Act)] = &[
     ("O", Act::HoldOriginal),
     ("Ctrl+O", Act::Open),
     ("Ctrl+S", Act::Screenshot),
+    ("Ctrl+E", Act::Export),
+    ("I", Act::MarkIn),
+    ("Shift+O", Act::MarkOut),
     ("Ctrl+=", Act::ZoomIn),
     ("Ctrl+-", Act::ZoomOut),
     ("Ctrl+0", Act::ZoomReset),
@@ -279,6 +293,9 @@ const MPC_HC: &[(&str, Act)] = &[
     ("C", Act::Compare),
     ("Ctrl+O", Act::Open),
     ("Alt+I", Act::Screenshot),
+    ("Ctrl+E", Act::Export),
+    ("I", Act::MarkIn),
+    ("Shift+O", Act::MarkOut),
     ("Num9", Act::ZoomIn),
     ("Num1", Act::ZoomOut),
     ("Num5", Act::ZoomReset),
