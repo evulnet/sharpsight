@@ -1569,7 +1569,15 @@ impl Ui {
     fn take_frames(&mut self) {
         self.receive_frames();
         self.say_if_behind();
+        // Half a refresh's slack before dropping a frame, at a fixed refresh rate (in the
+        // video's seconds); none with variable refresh, which draws as each is due.
+        let slack = if self.paced_by_frames() {
+            0.0
+        } else {
+            0.5 * self.settings.speed.max(0.01) / self.host.refresh_hz().max(1.0)
+        };
         let Some(m) = &mut self.media else { return };
+        m.player.slack = slack;
         // The sound's the clock, while there's some to go by. Sound that's stopped moving
         // (a device still saying it has some queued at the very end) isn't: the picture
         // goes on by the wall clock from there.
@@ -2248,7 +2256,8 @@ impl Ui {
             egui_textures: &output.textures_delta,
             pixels_per_point: ppp,
         })?;
-        let drawn = started.elapsed().as_secs_f32() * 1000.0;
+        // Not counting the wait for the display's refresh (with vsync, most of it).
+        let drawn = started.elapsed().saturating_sub(self.display.waited).as_secs_f32() * 1000.0;
         self.stats.displayed(drawn);
         self.draw_ms += (drawn.min(10.0) - self.draw_ms) * 0.1;
         if let (Some(pts), Some(m)) = (self.shown_pts.take(), &self.media) {

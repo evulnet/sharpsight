@@ -79,6 +79,12 @@ pub struct Player {
     pub stepped: bool,
     /// When the engine last sent a frame (of any serial).
     received: Instant,
+    /// How far behind (seconds of video) playback may fall before a frame's dropped to
+    /// catch up: half a refresh at a fixed refresh rate, so a draw a little early or late
+    /// doesn't drop one frame and repeat the next (when the video's frames fall near the
+    /// draws, as 60 fps at 60 Hz may, a millisecond either way would). With variable
+    /// refresh, which draws as each frame's due: 0.
+    pub slack: f64,
 }
 
 /// What the player wants done after looking at the queue.
@@ -107,6 +113,7 @@ impl Player {
             steps: 0,
             stepped: false,
             received: Instant::now(),
+            slack: 0.0,
         }
     }
 
@@ -214,15 +221,23 @@ impl Player {
         }
         // The latest frame that's due; any due before it are dropped. Frames off frame
         // generation's grid are passed over (not dropped: the in-betweens stand for them).
-        let mut pick = None;
+        let mut pick: Option<Output> = None;
         while self.queue.front().is_some_and(|f| f.pts <= now + 0.002 && !(f.info.rebuilt && pick.is_some())) {
             let f = self.queue.pop_front().expect("checked");
             if f.hidden && !f.info.rebuilt {
                 t.done.push(f);
                 continue;
             }
-            if let Some(old) = pick.replace(f) {
+            if let Some(old) = &pick {
+                // Two due: the earlier's dropped only when the later's well overdue too
+                // (playback's behind); else the later waits for the next draw.
+                if self.slack > 0.0 && f.pts > now - self.slack {
+                    self.queue.push_front(f);
+                    break;
+                }
                 log::trace!("dropping {:.4} for a later one, at {now:.4}", old.pts);
+            }
+            if let Some(old) = pick.replace(f) {
                 t.dropped += 1;
                 t.done.push(old);
             }
@@ -298,5 +313,86 @@ mod tests {
         p.received = Instant::now();
         p.ended = true;
         assert!(p.over(Some(10.0)), "ended");
+    }
+
+    fn output(pts: f64) -> Output {
+        Output {
+            pts,
+            serial: 0,
+            refresh: false,
+            slot: Default::default(),
+            info: crate::engine::FrameInfo {
+                stages: Default::default(),
+                skipped: 0,
+                source_size: (0, 0),
+                region: None,
+                output_size: (0, 0),
+                path: crate::source::DecodePath::Gpu,
+                format: String::new(),
+                fields: None,
+                rate: None,
+                colour: String::new(),
+                precision: String::new(),
+                measured_peak: None,
+                hdr_out: false,
+                hdr_source: false,
+                hdr_error: None,
+                chain: String::new(),
+                vsr_error: None,
+                rebuilt: false,
+                enhanced: false,
+                bars: None,
+                shown_rate: None,
+                framegen: None,
+                auto: None,
+            },
+            generated: false,
+            hidden: false,
+        }
+    }
+
+    /// 60 fps on a 60 Hz display, its frames `phase` after the draws, each draw up to
+    /// 1.5 ms early or late, and running `behind_by` late by the end (as a slow GPU would).
+    fn drops(slack: f64, behind_by: f64, phase: f64) -> u64 {
+        let mut p = Player::new(60.0);
+        p.playing = true;
+        p.awaiting = false;
+        p.slack = slack;
+        p.clock.running = false;
+        let refresh = 1.0 / 60.0;
+        let mut dropped = 0;
+        let mut seed = 12345u32;
+        for i in 0..600 {
+            p.queue.push_back(output(i as f64 / 60.0 + phase));
+        }
+        for k in 1..590 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let jitter = ((seed >> 8) as f64 / (1u64 << 24) as f64 - 0.5) * 0.003;
+            p.clock.set(k as f64 * refresh + jitter + behind_by * k as f64 / 590.0);
+            dropped += p.tick().dropped;
+        }
+        dropped
+    }
+
+    /// Wherever the frames fall between the draws: with no slack, those due near a draw
+    /// (2 ms after, where frames are taken early up to) drop and repeat frames; with half
+    /// a refresh's, none drop.
+    #[test]
+    fn a_draw_a_little_off_doesnt_drop_frames() {
+        let half = 1.0 / 120.0;
+        assert!(drops(0.0, 0.0, 0.002) > 50, "{}", drops(0.0, 0.0, 0.002));
+        for i in 0..17 {
+            let phase = i as f64 / 1000.0;
+            assert_eq!(drops(half, 0.0, phase), 0, "phase {phase}");
+        }
+    }
+
+    #[test]
+    fn falling_behind_still_drops_to_catch_up() {
+        // Ten frames behind by the end: dropped, not shown ever later.
+        for i in 0..17 {
+            let n = drops(1.0 / 120.0, 10.0 / 60.0, i as f64 / 1000.0);
+            assert!((8..=11).contains(&n), "{n}");
+        }
     }
 }

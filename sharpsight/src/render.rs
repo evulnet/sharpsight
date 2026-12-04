@@ -14,6 +14,9 @@ pub struct Display {
     pub surface: Option<wgpu::Surface<'static>>,
     /// The picture drawn into when there's no surface.
     offscreen: Option<wgpu::Texture>,
+    /// How long the last draw waited for the window's next picture (with vsync, till the
+    /// display's next refresh): idle, not work.
+    pub waited: std::time::Duration,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
@@ -207,6 +210,7 @@ impl Display {
             sharer,
             surface,
             offscreen: None,
+            waited: std::time::Duration::ZERO,
             device,
             queue,
             config,
@@ -357,6 +361,8 @@ impl Display {
 
     pub fn draw(&mut self, frame: &Frame) -> Result<()> {
         crate::watch::window(crate::watch::Step::Acquiring);
+        let acquiring = std::time::Instant::now();
+        self.waited = std::time::Duration::ZERO;
         let texture = match &self.surface {
             None => None,
             Some(surface) => Some(match surface.get_current_texture() {
@@ -369,6 +375,7 @@ impl Display {
                 other => anyhow::bail!("the window's surface failed: {other:?}"),
             }),
         };
+        self.waited = acquiring.elapsed();
         crate::watch::window(crate::watch::Step::Drawing);
         let target = match (&texture, &self.offscreen) {
             (Some(t), _) => t.texture.create_view(&wgpu::TextureViewDescriptor::default()),

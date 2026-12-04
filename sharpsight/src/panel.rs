@@ -1682,7 +1682,11 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
                 ("RTX HDR", sm.hdr, "SDR made HDR (RTX HDR)"),
                 ("Readback", sm.readback, "Copying the result for display"),
                 ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
-                ("Display", sm.display, "Drawing the window (CPU time)"),
+                (
+                    "Display",
+                    sm.display,
+                    "Drawing the window (CPU time, not counting the wait for the display's refresh)",
+                ),
                 (
                     "Shown late",
                     sm.pacing,
