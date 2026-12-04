@@ -1441,6 +1441,8 @@ int ssm_venc_open(const ssm_venc_opts *o, ssm_venc **out, char *err, size_t err_
     if (o->ten_bit && strstr(o->codec, "hevc")) av_dict_set(&opts, "profile", "main10", 0);
     if (o->ten_bit && strstr(o->codec, "h264")) av_dict_set(&opts, "profile", "high10", 0);
     int ret = avcodec_open2(c, codec, &opts);
+    for (const AVDictionaryEntry *t = NULL; ret >= 0 && (t = av_dict_iterate(opts, t));)
+        av_log(NULL, AV_LOG_WARNING, "%s doesn't take %s=%s\n", o->codec, t->key, t->value);
     av_dict_free(&opts);
     if (ret < 0) {
         set_err(err, err_len, "the encoder wouldn't start", ret);
