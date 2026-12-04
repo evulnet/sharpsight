@@ -724,12 +724,15 @@ impl Settings {
     }
 
     /// After loading: a profile for the live values if there's none in use, and presets
-    /// from earlier versions made into profiles.
+    /// from earlier versions made into profiles. (The live values may differ from the
+    /// profile's: changes not saved yet, kept from the last run.)
     pub fn settle_profiles(&mut self) {
         if self.profile.trim().is_empty() {
             self.profile = DEFAULT_PROFILE.into();
         }
-        self.store_profile();
+        if !self.profiles.iter().any(|p| p.name == self.profile) {
+            self.store_profile();
+        }
         for p in std::mem::take(&mut self.presets) {
             if !self.profiles.iter().any(|q| q.name == p.name) {
                 let look = Look { enhance: p.enhance, ..self.look() };
@@ -738,7 +741,7 @@ impl Settings {
         }
     }
 
-    /// The live values written into the profile in use (made, if it's not there).
+    /// The live values written into the profile in use (made, if it's not there): Save.
     pub fn store_profile(&mut self) {
         let look = self.look();
         match self.profiles.iter_mut().find(|p| p.name == self.profile) {
@@ -747,8 +750,29 @@ impl Settings {
         }
     }
 
-    /// Switches to the profile `name`, keeping the one in use's values first. False if
-    /// there's no such profile.
+    /// The profile in use, as saved.
+    fn saved_look(&self) -> Option<&Look> {
+        self.profiles.iter().find(|p| p.name == self.profile).map(|p| &p.look)
+    }
+
+    /// Whether the live values differ from the profile in use's (changes not saved). Video
+    /// enhancement being on or off doesn't count: it's flicked on and off to compare.
+    pub fn profile_changed(&self) -> bool {
+        let Some(saved) = self.saved_look() else { return false };
+        let mut live = self.look();
+        live.enhance.enabled = saved.enhance.enabled;
+        live != *saved
+    }
+
+    /// Back to the profile in use's saved values (enhancement on or off as it is).
+    pub fn revert_profile(&mut self) {
+        let Some(mut look) = self.saved_look().cloned() else { return };
+        look.enhance.enabled = self.enhance.enabled;
+        self.set_look(&look);
+    }
+
+    /// Switches to the profile `name`, its saved values (changes not saved to the one in
+    /// use are dropped: the panel asks first). False if there's no such profile.
     pub fn use_profile(&mut self, name: &str) -> bool {
         if name == self.profile {
             return true;
@@ -756,20 +780,18 @@ impl Settings {
         let Some(look) = self.profiles.iter().find(|p| p.name == name).map(|p| p.look.clone()) else {
             return false;
         };
-        self.store_profile();
         self.set_look(&look);
         self.profile = name.into();
         true
     }
 
-    /// A new profile, `name`, starting from the values in use, and switched to. False if
-    /// the name's empty or taken.
+    /// A new profile, `name`, saved with the values in use (changed or not), and switched
+    /// to; the one in use stays as it was saved. False if the name's empty or taken.
     pub fn new_profile(&mut self, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() || self.profiles.iter().any(|p| p.name == name) {
             return false;
         }
-        self.store_profile();
         self.profiles.push(Profile { name: name.into(), look: self.look() });
         self.profile = name.into();
         true
@@ -956,10 +978,7 @@ impl Settings {
             std::fs::create_dir_all(config_dir())?;
             // Written aside, then moved over, so a crash mid-write can't lose the settings.
             let tmp = path.with_extension("toml.new");
-            // With the profile in use's latest values in it.
-            let mut s = self.clone();
-            s.store_profile();
-            std::fs::write(&tmp, toml::to_string_pretty(&s)?)?;
+            std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
             std::fs::rename(&tmp, &path)?;
             Ok(())
         };
@@ -1058,24 +1077,47 @@ mod tests {
         s.settle_profiles();
         assert_eq!(s.profiles.len(), 1);
         s.enhance.sharpen = 0.3;
+        s.store_profile();
         assert!(s.new_profile("Anime"));
         assert!(!s.new_profile("Anime"), "a taken name");
         assert!(!s.new_profile("  "), "an empty name");
+        assert!(!s.profile_changed());
         s.enhance.sharpen = 0.8;
         s.picture.auto_crop = true;
+        assert!(s.profile_changed());
+        s.store_profile();
+        assert!(!s.profile_changed(), "saved");
         assert!(s.use_profile(DEFAULT_PROFILE));
         assert_eq!((s.enhance.sharpen, s.picture.auto_crop), (0.3, false));
         assert!(s.use_profile("Anime"));
         assert_eq!((s.enhance.sharpen, s.picture.auto_crop), (0.8, true));
         assert!(!s.use_profile("Nope"));
-        // Saved and read back, the one in use has its latest values.
+        // Changes not saved: dropped by switching, gone back on by Revert.
+        s.enhance.sharpen = 0.1;
+        assert!(s.use_profile(DEFAULT_PROFILE) && s.use_profile("Anime"));
+        assert_eq!(s.enhance.sharpen, 0.8);
+        s.enhance.sharpen = 0.1;
+        s.enhance.enabled = false;
+        s.revert_profile();
+        assert_eq!((s.enhance.sharpen, s.enhance.enabled), (0.8, false), "on or off stays");
+        s.enhance.enabled = true;
+        assert!(!s.profile_changed());
+        s.enhance.enabled = false;
+        assert!(!s.profile_changed(), "turning enhancement off isn't a change to save");
+        s.enhance.enabled = true;
+        // Read back, changes not saved are still there, still not saved.
         s.enhance.sharpen = 0.9;
-        let mut saved = s.clone();
-        saved.store_profile();
-        let mut back: Settings = toml::from_str(&toml::to_string_pretty(&saved).unwrap()).unwrap();
+        let mut back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
         back.settle_profiles();
         assert_eq!(back.profile, "Anime");
         assert_eq!(back.enhance.sharpen, 0.9);
+        assert!(back.profile_changed());
+        assert!(back.use_profile(DEFAULT_PROFILE));
+        assert_eq!(back.enhance.sharpen, 0.3);
+        // A new profile takes the changes; the one it came from stays as saved.
+        back.enhance.sharpen = 0.6;
+        assert!(back.new_profile("Film"));
+        assert!(!back.profile_changed());
         assert!(back.use_profile(DEFAULT_PROFILE));
         assert_eq!(back.enhance.sharpen, 0.3);
     }

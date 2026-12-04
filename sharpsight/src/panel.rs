@@ -50,6 +50,8 @@ pub enum Action {
     RenameProfile(String),
     /// The profile in use deleted.
     DeleteProfile,
+    SaveProfile,
+    RevertProfile,
     /// The source type for the open video, over the profile's Auto (None: back to Auto).
     SourceType(Option<Family>),
     /// Play the playlist's entry: on through the list after it, or just it.
@@ -185,6 +187,8 @@ pub struct PanelState {
     /// A profile's name being typed: for a new one, or (`renaming`) the one in use.
     profile_name: Option<String>,
     renaming: bool,
+    /// A profile picked with changes to the one in use not saved: asking about them.
+    switching: Option<String>,
     /// Asking whether to delete the profile in use.
     deleting: bool,
     /// The language fields as typed, until they're left.
@@ -1979,31 +1983,116 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 }
 
 /// The profiles: which is in use, and making, renaming and deleting them.
+/// What a profile's settings come to, in a line: "VSR Auto Ultra, sharpen 0.78,
+/// Supersample, frame generation High".
+fn look_summary(e: &Enhance) -> String {
+    if !e.enabled {
+        return "Enhancement off".into();
+    }
+    let mut parts = Vec::new();
+    let level = if e.auto { "Auto".to_string() } else { e.upscale.family.level_name(e.upscale.level).to_string() };
+    parts.push(match e.upscale.family {
+        Family::Bicubic => "no VSR".to_string(),
+        Family::Auto => format!("VSR {level}"),
+        f => format!("VSR {} {level}", f.label()),
+    });
+    match e.restore.kind {
+        RestoreKind::Off => {}
+        k => parts.push(format!(
+            "{} {}",
+            if k == RestoreKind::Denoise { "denoise" } else { "deblur" },
+            Family::Standard.level_name(e.restore.level)
+        )),
+    }
+    for (name, v) in [("sharpen", e.sharpen), ("recover", e.upscale.recover), ("deband", e.deband), ("grain", e.grain)]
+    {
+        if v > 0.0 {
+            parts.push(format!("{name} {v:.2}"));
+        }
+    }
+    parts.push(match e.output {
+        OutputSize::Fit => "fit".into(),
+        OutputSize::Supersample => "supersample".into(),
+        OutputSize::Scale(k) => format!("{k}×"),
+    });
+    if e.frame_gen.enabled {
+        parts.push(format!("frame generation {}", e.frame_gen.quality.name()));
+    }
+    if e.hdr.enabled {
+        parts.push("RTX HDR".into());
+    }
+    parts.join(", ")
+}
+
 fn profiles(ui: &mut Ui, s: &Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    let changed = s.profile_changed();
     ui.horizontal(|ui| {
         ui.label("Profile").on_hover_text(
-            "A profile keeps the enhancement, deinterlacing, HDR and black-bar settings. Changes go into \
-             the one in use. Each video remembers the profile it was played with, and a new one gets the \
-             last one used.",
+            "A profile keeps the enhancement, deinterlacing, HDR and black-bar settings. Changes apply at \
+             once, and are kept in the profile when you press Save (Revert goes back to as it was saved). \
+             Each video remembers the profile it was played with, and a new one gets the last one used.",
         );
-        egui::ComboBox::from_id_salt("profile").selected_text(&s.profile).show_ui(ui, |ui| {
+        let text = if changed { format!("{} (changed)", s.profile) } else { s.profile.clone() };
+        egui::ComboBox::from_id_salt("profile").selected_text(text).show_ui(ui, |ui| {
             for p in &s.profiles {
                 if ui.selectable_label(p.name == s.profile, &p.name).clicked() && p.name != s.profile {
-                    actions.push(Action::Profile(p.name.clone()));
+                    if changed {
+                        st.switching = Some(p.name.clone());
+                    } else {
+                        actions.push(Action::Profile(p.name.clone()));
+                    }
                     st.deleting = false;
                 }
             }
         });
-        if ui.small_button("New").on_hover_text("A new profile, starting from these settings").clicked() {
-            (st.profile_name, st.renaming, st.deleting) = (Some(String::new()), false, false);
+        if ui
+            .add_enabled(changed, egui::Button::new("Save").small())
+            .on_hover_text("Keeps the changes in this profile")
+            .clicked()
+        {
+            actions.push(Action::SaveProfile);
         }
-        if ui.small_button("Rename").clicked() {
-            (st.profile_name, st.renaming, st.deleting) = (Some(s.profile.clone()), true, false);
-        }
-        if ui.add_enabled(s.profiles.len() > 1, egui::Button::new("Delete").small()).clicked() {
-            (st.profile_name, st.deleting) = (None, true);
+        if ui
+            .add_enabled(changed, egui::Button::new("Revert").small())
+            .on_hover_text("Back to the profile as it was saved")
+            .clicked()
+        {
+            actions.push(Action::RevertProfile);
         }
     });
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("New")
+            .on_hover_text("A new profile with the settings as they are now (this one stays as it was saved)")
+            .clicked()
+        {
+            (st.profile_name, st.renaming, st.deleting, st.switching) = (Some(String::new()), false, false, None);
+        }
+        if ui.small_button("Rename").clicked() {
+            (st.profile_name, st.renaming, st.deleting, st.switching) = (Some(s.profile.clone()), true, false, None);
+        }
+        if ui.add_enabled(s.profiles.len() > 1, egui::Button::new("Delete").small()).clicked() {
+            (st.profile_name, st.deleting, st.switching) = (None, true, None);
+        }
+    });
+    ui.label(RichText::new(look_summary(&s.enhance)).weak()).on_hover_text("What this profile's settings come to");
+    if let Some(to) = st.switching.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{} has changes not saved.", s.profile)).color(AMBER));
+            if ui.small_button("Save, then switch").clicked() {
+                actions.push(Action::SaveProfile);
+                actions.push(Action::Profile(to.clone()));
+                st.switching = None;
+            }
+            if ui.small_button("Switch without saving").clicked() {
+                actions.push(Action::Profile(to.clone()));
+                st.switching = None;
+            }
+            if ui.small_button("Cancel").clicked() {
+                st.switching = None;
+            }
+        });
+    }
     if st.deleting {
         ui.horizontal(|ui| {
             ui.label(format!("Delete \"{}\"?", s.profile));
@@ -2048,7 +2137,8 @@ fn presets(ui: &mut Ui, e: &mut Enhance) {
     let builtin = builtin_presets();
     let current = builtin.iter().find(|p| p.enhance.same_as(e)).map(|p| p.name.clone());
     ui.horizontal(|ui| {
-        ui.label("Preset").on_hover_text("Starting points: picking one changes the profile in use.");
+        ui.label("Preset")
+            .on_hover_text("Starting points: picking one changes the settings (Save keeps them in the profile).");
         egui::ComboBox::from_id_salt("preset").selected_text(current.as_deref().unwrap_or("Custom")).show_ui(
             ui,
             |ui| {

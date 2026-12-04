@@ -722,14 +722,28 @@ impl Ui {
         self.marks = (None, None);
         self.skips.clear();
         self.behind_said = false;
-        // The profile it was played with last time; a new one keeps the one in use.
+        // The profile it was played with last time; a new one keeps the one in use. Not
+        // with changes to the one in use not saved: they're kept (and it's not remembered
+        // as this file's).
+        let mut remember = true;
         if let Some(name) = self.settings.file_profile(path).map(str::to_owned)
             && name != self.settings.profile
         {
-            self.settings.use_profile(&name);
-            log::info!("profile: {name} (as this file was last played)");
+            if self.settings.profile_changed() {
+                remember = false;
+                log::info!("profile: kept, with changes not saved (this file was last played with another)");
+                self.say(format!(
+                    "Kept your changes to {}, not saved (this video was last played with {name})",
+                    self.settings.profile
+                ));
+            } else {
+                self.settings.use_profile(&name);
+                log::info!("profile: {name} (as this file was last played)");
+            }
         }
-        self.settings.played_with_profile(path);
+        if remember {
+            self.settings.played_with_profile(path);
+        }
         // Each file starts with its sound in step, and fitted.
         self.settings.audio_delay = 0.0;
         let p = &mut self.settings.picture;
@@ -2174,6 +2188,16 @@ impl Ui {
                         let label = f.map_or("Auto".to_string(), |f| format!("{} for this video", f.label()));
                         self.say(format!("Source type: {label}"));
                     }
+                }
+                Action::SaveProfile => {
+                    self.settings.store_profile();
+                    self.settings.save();
+                    self.say(format!("Saved {}", self.settings.profile));
+                }
+                Action::RevertProfile => {
+                    self.settings.revert_profile();
+                    self.refresh();
+                    self.say(format!("{}: back to as saved", self.settings.profile));
                 }
                 Action::DeleteProfile => {
                     let gone = self.settings.profile.clone();
