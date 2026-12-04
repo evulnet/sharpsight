@@ -34,6 +34,14 @@ best. Sharpsight is built around it.
 - **The decode path is always visible.** A badge says whether the GPU (NVDEC) is decoding
   or the CPU is. If it's the CPU, the badge gives the exact reason, which comes from asking
   the GPU itself rather than from a hard-coded list.
+- **Export what you see.** The enhanced video, with its sharpening, film grain and crop,
+  can be saved to a file, encoded on the GPU with NVENC: H.264, HEVC or AV1, at a
+  quality or a bitrate, with the preset, 8 or 10 bits, and the size (up to 4K) yours to
+  pick. Frame generation can raise the frame rate on the way (24 fps to 60, say), HDR
+  stays HDR10, and the sound, subtitles, fonts and chapters are copied as they are. Mark
+  a part on the seek bar to export just that, or queue up the whole playlist; each
+  export shows its progress, speed in fps, time left and size, and can be cancelled. It
+  works from the command line too (`sharpsight export FILE`).
 - **Frame generation for smooth motion.** It adds in-between frames to fill high-refresh
   displays, with the audio clock still in charge, so lip sync holds.
 - **Frame pacing built for G-Sync and FreeSync.** With variable refresh on, each frame is
@@ -52,10 +60,26 @@ best. Sharpsight is built around it.
   ships inside, and subtitles (including styled ASS with embedded fonts) render with
   libass. Deinterlacing, inverse telecine and black-bar detection happen automatically,
   and phone video stored on its side plays upright.
+- **HDR handled properly.** HDR10 video goes out as HDR on an HDR display, and is tone
+  mapped on an SDR one. TrueHDR can turn SDR video into HDR for an HDR display. In full
+  screen the display can switch to a refresh rate that fits the video (23.976 fps at
+  23.976, 47.952 or 119.88 Hz), so pans don't judder.
+- **Screenshots at full quality.** A screenshot is a PNG at the picture's own resolution:
+  the enhanced picture, the original, or the two side by side. HDR is saved as 16-bit PQ.
+  You choose the folder.
+- **The everyday things, done well.** A playlist (videos, folders and M3U files, dragged
+  into order, played through or repeated), thumbnails over the seek bar, chapter marks,
+  picking up where you left off, zoom and pan, picture shapes, a crop of your own, and
+  black bars cut off automatically. Subtitles can be restyled, moved, retimed and shown
+  two at once, and your languages pick the sound and subtitle tracks. Every key can be
+  changed, and there's a preset for the keys other Windows players use.
 - **Respectful by default.** The installer is per-user and needs no admin. Sharpsight is
   offered under "Open with" for video files, but it never takes over your defaults; you
   choose it in Settings if you want it. The once-a-day update check (which you can turn
   off) sends nothing but the request itself.
+- **Easy to report problems with.** Each run writes a diagnostic log with file names and
+  paths masked, replaced at the next start, and About copies the versions, GPU and
+  system for a bug report.
 - **Written in Rust**, and dual-licensed MIT or Apache-2.0.
 
 ## Building
