@@ -694,6 +694,11 @@ impl Engine {
             let slots = SLOTS
                 + 2 * (self.enhance.frame_gen.multiplier(self.fps, screen.refresh_hz, screen.speed, most) as usize - 1);
             if !want_new && !redo || self.slots_out >= slots || self.target.is_none() {
+                crate::watch::engine(if want_new && self.slots_out >= slots {
+                    crate::watch::Step::WaitingForSlots
+                } else {
+                    crate::watch::Step::Idle
+                });
                 if let Flow::Quit = self.drain(Some(Duration::from_millis(20)))? {
                     return Ok(());
                 }
@@ -726,6 +731,7 @@ impl Engine {
                 continue;
             } else {
                 let t = Instant::now();
+                crate::watch::engine(crate::watch::Step::Decoding);
                 match self.source.next().context("decoding")? {
                     Next::Picture(p) => {
                         let decode_ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -736,6 +742,7 @@ impl Engine {
                         continue;
                     }
                     Next::Wait => {
+                        crate::watch::engine(crate::watch::Step::WaitingForCommands);
                         if let Flow::Quit = self.drain(None)? {
                             return Ok(());
                         }
@@ -787,6 +794,7 @@ impl Engine {
                 playing: self.playing && !is_refresh,
                 frame_time: frame.rate.map_or(1.0 / self.fps.max(1.0), |r| 1.0 / r.max(1.0)),
             };
+            crate::watch::engine(crate::watch::Step::Enhancing);
             let (slot, mut info, between, hidden) =
                 self.gpu.process(&frame, slot, &self.enhance, target, &run, &mut self.spare)?;
             info.bars = self.bars.as_ref().map(|b| b.bars);
@@ -823,6 +831,7 @@ impl Engine {
     /// Sends to the window, handling commands while it's busy; a seek meanwhile drops the
     /// event (it's for before the seek).
     fn send(&mut self, mut ev: EngineEvent) -> Result<()> {
+        crate::watch::engine(crate::watch::Step::Sending);
         let serial = self.serial;
         loop {
             match self.events.try_send(ev) {

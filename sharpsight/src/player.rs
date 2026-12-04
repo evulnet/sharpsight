@@ -54,6 +54,9 @@ impl Clock {
 /// How far (seconds of video) the clock can run past the end, and past the last frame
 /// shown, before playback counts as over without the end having been reached.
 const PAST_END: f64 = 0.5;
+/// How long without a frame from the engine (that hasn't said it's ended) before it's taken
+/// to have nothing more.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct Player {
     pub clock: Clock,
@@ -74,6 +77,8 @@ pub struct Player {
     pub steps: u32,
     /// Stepped since playing: the sound's no longer where the picture is.
     pub stepped: bool,
+    /// When the engine last sent a frame (of any serial).
+    received: Instant,
 }
 
 /// What the player wants done after looking at the queue.
@@ -101,6 +106,7 @@ impl Player {
             resumed: false,
             steps: 0,
             stepped: false,
+            received: Instant::now(),
         }
     }
 
@@ -115,6 +121,7 @@ impl Player {
 
     /// Takes a frame from the engine; a stale one is returned at once.
     pub fn push(&mut self, out: Output) -> Option<Output> {
+        self.received = Instant::now();
         if out.serial != self.serial {
             return Some(out);
         }
@@ -169,7 +176,10 @@ impl Player {
         }
         let Some(d) = duration.filter(|d| d.is_finite() && *d > 0.0) else { return false };
         let shown = self.current.as_ref().map_or(0.0, |f| f.pts);
-        let nothing_more = self.ended || self.queue.is_empty();
+        // An engine that's behind is still sending: only one that's ended, or gone quiet,
+        // has nothing more.
+        let quiet = self.queue.is_empty() && self.received.elapsed() > QUIET;
+        let nothing_more = self.ended || quiet;
         self.playing && !self.awaiting && nothing_more && self.clock.now() > d.max(shown) + PAST_END
     }
 
@@ -279,8 +289,14 @@ mod tests {
         assert!(!p.over(Some(10.0)), "just past the end: the last frames may yet come");
         assert!(!p.over(None), "without a duration there's no telling");
         p.clock.set(10.6);
-        assert!(p.over(Some(10.0)));
+        assert!(!p.over(Some(10.0)), "the engine may be behind, still sending");
+        p.received -= QUIET * 2;
+        assert!(p.over(Some(10.0)), "gone quiet");
         p.playing = false;
         assert!(!p.over(Some(10.0)), "paused isn't over");
+        p.playing = true;
+        p.received = Instant::now();
+        p.ended = true;
+        assert!(p.over(Some(10.0)), "ended");
     }
 }

@@ -270,6 +270,7 @@ impl Display {
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
+        crate::watch::window(crate::watch::Step::Resizing);
         if (w, h) != (self.config.width, self.config.height) && w > 0 && h > 0 {
             (self.config.width, self.config.height) = (w, h);
             self.overlay = None;
@@ -294,6 +295,7 @@ impl Display {
     /// copied from shared memory, which mustn't be reused till [`after_gpu`](Self::after_gpu)
     /// says.
     pub fn upload(&mut self, enhanced: &Rgba, source: Option<&Rgba>) -> bool {
+        crate::watch::window(crate::watch::Step::Uploading);
         // HDR pictures switch the window to HDR, and SDR ones back.
         let hdr = matches!(enhanced.encoding, Encoding::ScRgb | Encoding::Pq);
         if self.hdr_forced {
@@ -328,6 +330,7 @@ impl Display {
 
     /// Runs the [`after_gpu`](Self::after_gpu) calls that are due.
     pub fn poll(&self) {
+        crate::watch::window(crate::watch::Step::Polling);
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
@@ -353,6 +356,7 @@ impl Display {
     }
 
     pub fn draw(&mut self, frame: &Frame) -> Result<()> {
+        crate::watch::window(crate::watch::Step::Acquiring);
         let texture = match &self.surface {
             None => None,
             Some(surface) => Some(match surface.get_current_texture() {
@@ -365,6 +369,7 @@ impl Display {
                 other => anyhow::bail!("the window's surface failed: {other:?}"),
             }),
         };
+        crate::watch::window(crate::watch::Step::Drawing);
         let target = match (&texture, &self.offscreen) {
             (Some(t), _) => t.texture.create_view(&wgpu::TextureViewDescriptor::default()),
             (None, Some(t)) => t.create_view(&wgpu::TextureViewDescriptor::default()),
@@ -462,8 +467,10 @@ impl Display {
         }
         self.queue.submit(extra.into_iter().chain([encoder.finish()]));
         if let Some(t) = texture {
+            crate::watch::window(crate::watch::Step::Presenting);
             self.queue.present(t);
         }
+        crate::watch::window(crate::watch::Step::Drawing);
         for id in &frame.egui_textures.free {
             self.egui.free_texture(id);
         }

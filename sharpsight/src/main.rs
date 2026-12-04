@@ -29,6 +29,7 @@ mod subs;
 mod thumbs;
 mod tracks;
 mod update;
+mod watch;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -102,14 +103,17 @@ fn attach_console() -> bool {
     true
 }
 
-/// The player's log, in the settings folder: `sharpsight.log`, the last run's renamed
-/// `sharpsight.old.log`. None if it can't be made.
+/// Sharpsight's own crates in detail, the libraries it uses less so.
+const VERBOSE: &str = "info,sharpsight=debug,sharpsight_media=debug,sharpsight_audio=debug,sharpsight_vfx=debug,\
+                       sharpsight_cuda=debug,sharpsight_subs=debug";
+
+/// The player's log, in the settings folder: `sharpsight.log`, started afresh each run.
+/// None if it can't be made.
 fn log_file() -> Option<std::fs::File> {
     let dir = settings::config_dir();
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("sharpsight.log");
-    let _ = std::fs::rename(&path, dir.join("sharpsight.old.log"));
-    std::fs::File::create(path).ok()
+    let _ = std::fs::remove_file(dir.join("sharpsight.old.log"));
+    std::fs::File::create(dir.join("sharpsight.log")).ok()
 }
 
 fn main() -> Result<()> {
@@ -118,18 +122,16 @@ fn main() -> Result<()> {
     #[cfg(not(windows))]
     let console = true;
     let cli = Cli::parse();
-    let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if cli.debug {
-        "debug"
-    } else {
-        "info"
-    }));
-    // The player, started from a shortcut, has nowhere to show its log: it goes to a file
-    // (the last run's kept beside it), for finding out what went wrong.
-    if cli.command.is_none()
-        && !console
-        && let Some(file) = log_file()
-    {
-        log.target(env_logger::Target::Pipe(Box::new(file)));
+    // The player, started from a shortcut, has nowhere to show its log: it goes to a file,
+    // in detail, for finding out what went wrong (this run's only; names of files masked).
+    // (SHARPSIGHT_LOG_FILE=1 asks for it anyway, for testing it.)
+    let to_file =
+        cli.command.is_none() && !console || std::env::var_os("SHARPSIGHT_LOG_FILE").is_some_and(|v| v == "1");
+    let file = if to_file { log_file() } else { None };
+    let default = if cli.debug || file.is_some() { VERBOSE } else { "info" };
+    let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default));
+    if let Some(file) = file {
+        log.target(env_logger::Target::Pipe(Box::new(watch::Masked::new(file))));
     }
     log.init();
     match cli.command {

@@ -49,6 +49,8 @@ const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150)
 pub fn run(file: Option<PathBuf>) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    crate::watch::spawn();
+    log::info!("Sharpsight {} on {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
     let mut app = App { file, proxy, ui: None };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -353,6 +355,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        crate::watch::window(crate::watch::Step::Events);
         let Some(ui) = &mut self.ui else { return };
         let response = {
             let Host::Window { window, egui_winit, .. } = &mut ui.host else { return };
@@ -403,6 +406,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        crate::watch::window(crate::watch::Step::Idle);
         let Some(ui) = &mut self.ui else { return };
         if ui.paced_by_frames() {
             // Variable refresh: drawn when the next frame's due, so the display refreshes
@@ -643,6 +647,7 @@ impl Ui {
     }
 
     pub fn open(&mut self, path: &Path) {
+        crate::watch::keep_out(path);
         self.remember_position();
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
@@ -1027,6 +1032,7 @@ impl Ui {
     /// Opens what's asked for by the user (a file, a folder, a playlist file): a video on its
     /// own, or a folder or playlist into the playlist, played through.
     pub fn open_any(&mut self, path: &Path) {
+        crate::watch::keep_out(path);
         if crate::playlist::is_playlist(path) {
             self.load_list(path, true);
         } else if path.is_dir() {
@@ -1621,7 +1627,9 @@ impl Ui {
 
     pub fn redraw(&mut self) -> Result<()> {
         let started = Instant::now();
+        crate::watch::window(crate::watch::Step::TakingFrames);
         self.take_frames();
+        crate::watch::window(crate::watch::Step::Panel);
         if std::mem::take(&mut self.list_ended)
             && let Some(c) = self.list
         {
