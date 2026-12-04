@@ -143,6 +143,23 @@ impl Player {
         self.ended && self.queue.is_empty()
     }
 
+    /// Its state in a line, for the log when playback seems stuck.
+    pub fn describe(&self) -> String {
+        format!(
+            "playing {} awaiting {} ended {} clock {:.3} (speed {}, running {}) shown {:?} queued {} (first {:?}, last {:?})",
+            self.playing,
+            self.awaiting,
+            self.ended,
+            self.clock.now(),
+            self.clock.speed,
+            self.clock.running,
+            self.current.as_ref().map(|f| f.pts),
+            self.queue.len(),
+            self.queue.front().map(|f| (f.pts, f.hidden, f.generated)),
+            self.queue.back().map(|f| f.pts),
+        )
+    }
+
     /// Whether playback's over: finished, or the clock's well past the end with nothing
     /// more to show (a frame stamped long after the rest, or an end that never came), so
     /// it doesn't sit at the end playing.

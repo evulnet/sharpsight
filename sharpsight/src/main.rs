@@ -81,9 +81,10 @@ struct Setup {
 }
 
 /// Started from a terminal with nowhere else for output to go: print to that terminal.
-/// (Output already redirected is left where it goes.)
+/// (Output already redirected is left where it goes.) False if there's nowhere: started
+/// from a shortcut.
 #[cfg(windows)]
-fn attach_console() {
+fn attach_console() -> bool {
     use std::ffi::c_void;
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> *mut c_void;
@@ -95,21 +96,42 @@ fn attach_console() {
     // SAFETY: plain calls; a null handle means there's none.
     unsafe {
         if GetStdHandle(STD_OUTPUT_HANDLE).is_null() && GetStdHandle(STD_ERROR_HANDLE).is_null() {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+            return AttachConsole(ATTACH_PARENT_PROCESS) != 0;
         }
     }
+    true
+}
+
+/// The player's log, in the settings folder: `sharpsight.log`, the last run's renamed
+/// `sharpsight.old.log`. None if it can't be made.
+fn log_file() -> Option<std::fs::File> {
+    let dir = settings::config_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("sharpsight.log");
+    let _ = std::fs::rename(&path, dir.join("sharpsight.old.log"));
+    std::fs::File::create(path).ok()
 }
 
 fn main() -> Result<()> {
     #[cfg(windows)]
-    attach_console();
+    let console = attach_console();
+    #[cfg(not(windows))]
+    let console = true;
     let cli = Cli::parse();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if cli.debug {
+    let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if cli.debug {
         "debug"
     } else {
         "info"
-    }))
-    .init();
+    }));
+    // The player, started from a shortcut, has nowhere to show its log: it goes to a file
+    // (the last run's kept beside it), for finding out what went wrong.
+    if cli.command.is_none()
+        && !console
+        && let Some(file) = log_file()
+    {
+        log.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    log.init();
     match cli.command {
         None => app::run(cli.file),
         Some(Command::Setup(Setup { wheel: true, .. })) => {

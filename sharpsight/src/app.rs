@@ -40,6 +40,8 @@ pub enum Wake {
 const OSD_FOR: Duration = Duration::from_millis(1800);
 /// Sound whose position hasn't moved for this long has stopped being the clock.
 const SOUND_STALLED: Duration = Duration::from_millis(400);
+/// Playing with no new picture for this long is logged (with the player's state).
+const STUCK: Duration = Duration::from_secs(3);
 
 /// How long the video's size has to stay put before VSR's rebuilt for it.
 const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -273,6 +275,9 @@ pub struct Ui {
     screen_checked: Option<(Instant, f64)>,
     /// The time of a new picture going on screen this draw (to see how late it's presented).
     shown_pts: Option<f64>,
+    /// When a new picture last went up while playing, and whether being stuck since was
+    /// logged: playing with nothing new for long is written down, to find out why.
+    last_new: (Instant, bool),
     /// The grain's number for the video frame on screen.
     grain_seed: u32,
     /// How long drawing takes (smoothed), so pacing by frames wakes that much early.
@@ -613,6 +618,7 @@ impl Ui {
             sent_screen: None,
             screen_checked: None,
             shown_pts: None,
+            last_new: (Instant::now(), false),
             grain_seed: 0,
             draw_ms: 0.0,
             osd: None,
@@ -1427,7 +1433,10 @@ impl Ui {
                         let _ = m.engine.free.send(stale.slot);
                     }
                 }
-                EngineEvent::End { serial } => m.player.end(serial),
+                EngineEvent::End { serial } => {
+                    log::info!("the engine's at the end (serial {serial}, playing {})", m.player.serial);
+                    m.player.end(serial);
+                }
                 EngineEvent::Error(e) => self.error = Some(e),
             }
         }
@@ -1510,9 +1519,28 @@ impl Ui {
             if m.player.playing {
                 self.stats.shown();
                 self.shown_pts = Some(cur.pts);
+                self.last_new = (Instant::now(), false);
             }
         }
+        if !m.player.playing {
+            self.last_new = (Instant::now(), false);
+        } else if !self.last_new.1 && self.last_new.0.elapsed() > STUCK {
+            self.last_new.1 = true;
+            log::warn!(
+                "playing, but nothing new shown for {:.1} s: {}; duration {:?} fps {:.3}; sound {:?} (stalled {:?}); \
+                 frame gen {}; speed {}",
+                self.last_new.0.elapsed().as_secs_f64(),
+                m.player.describe(),
+                m.info.duration,
+                m.info.fps,
+                m.audio.as_ref().map(|a| (a.position(), a.output().map(|o| o.stats()))),
+                self.sound_seen.map(|(p, t)| (p, t.elapsed().as_secs_f64())),
+                self.settings.enhance.frame_gen.enabled,
+                self.settings.speed,
+            );
+        }
         if m.player.playing && m.player.over(m.info.duration) {
+            log::info!("the end, at {:.3}: {}", m.player.clock.now(), m.player.describe());
             if !m.player.finished() {
                 log::warn!(
                     "playback stopped {:.2} s past the end, at {:.2}",
