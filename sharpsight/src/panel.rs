@@ -964,15 +964,28 @@ fn export(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
         ui.label("Preset");
         ui.add(egui::Slider::new(&mut x.preset, 1..=7).custom_formatter(|p, _| format!("P{p}")))
             .on_hover_text("P1 is fastest, P7 compresses best (and is slowest).");
-        ui.checkbox(&mut x.ten_bit, "10-bit")
+        let h264 = x.codec == Codec::H264;
+        let mut ten = x.ten_bit && !h264;
+        ui.add_enabled(!h264, egui::Checkbox::new(&mut ten, "10-bit"))
+            .on_disabled_hover_text("NVIDIA's H.264 encoder is 8-bit only: HEVC and AV1 do 10-bit (and HDR).")
             .on_hover_text("Smoother gradients (no banding) for about the same size. 8-bit plays on more old devices.");
+        if !h264 {
+            x.ten_bit = ten;
+        } else {
+            ui.label(RichText::new("H.264 is 8-bit: HEVC or AV1 for 10-bit and HDR").weak());
+        }
     });
     ui.horizontal(|ui| {
-        ui.add_enabled_ui(e.hdr || v.video.is_none(), |ui| {
-            ui.checkbox(&mut x.keep_hdr, "Keep HDR").on_hover_text(
-                "HDR video is saved as HDR10 (10-bit, PQ). Off: tone mapped to SDR. SDR video is saved as SDR.",
-            );
-        });
+        let h264 = x.codec == Codec::H264;
+        let mut keep = x.keep_hdr && !h264;
+        let r = ui.add_enabled(!h264 && (e.hdr || v.video.is_none()), egui::Checkbox::new(&mut keep, "Keep HDR"));
+        let r = if h264 { r.on_disabled_hover_text("H.264 is 8-bit only, so HDR is tone mapped to SDR.") } else { r };
+        r.on_hover_text(
+            "HDR video is saved as HDR10 (10-bit, PQ). Off: tone mapped to SDR. SDR video is saved as SDR.",
+        );
+        if !h264 {
+            x.keep_hdr = keep;
+        }
         ui.checkbox(&mut x.audio, "Sound");
         ui.checkbox(&mut x.subtitles, "Subtitles")
             .on_hover_text("MP4 holds only text subtitles of its own kind; MKV holds them all (and their fonts).");

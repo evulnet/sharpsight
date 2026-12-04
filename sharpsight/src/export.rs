@@ -519,7 +519,14 @@ fn target_size(size: ExportSize, h: u32, aspect: f64, turns: u32) -> (u32, u32) 
 
 /// Exports `job`: true when it got to the end, false when it was cancelled.
 fn run(job: &Job, progress: &Mutex<Progress>, cancel: &AtomicBool, wake: &dyn Fn()) -> Result<bool> {
-    let s = &job.settings;
+    let mut settings = job.settings.clone();
+    // NVIDIA's H.264 encoder is 8-bit only (so SDR only).
+    let h264_hdr = settings.codec == Codec::H264 && settings.keep_hdr;
+    if settings.codec == Codec::H264 {
+        settings.ten_bit = false;
+        settings.keep_hdr = false;
+    }
+    let s = &settings;
     if let Some(parent) = job.output.parent() {
         std::fs::create_dir_all(parent).with_context(|| "making the folder to export to")?;
     }
@@ -662,6 +669,9 @@ fn run(job: &Job, progress: &Mutex<Progress>, cancel: &AtomicBool, wake: &dyn Fn
             p.size = Some((w, h));
             p.rate = made;
             p.notes.extend(copy.notes.iter().cloned());
+            if h264_hdr && o.info.hdr_source {
+                p.notes.push("H.264 is 8-bit here, so the HDR is tone mapped to SDR (HEVC or AV1 keep it)".into());
+            }
             out = Some(o2);
         }
         let Some(dst) = out.as_mut() else { unreachable!() };

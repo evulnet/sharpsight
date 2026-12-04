@@ -14,6 +14,7 @@ mod demux;
 mod engine;
 mod enginetest;
 mod export;
+mod fonts;
 mod interop;
 mod panel;
 mod player;

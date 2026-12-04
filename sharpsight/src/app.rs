@@ -601,6 +601,7 @@ impl Ui {
     fn with(host: Host, display: Display, egui: egui::Context, mut settings: Settings) -> Self {
         settings.settle_profiles();
         egui.set_visuals(egui::Visuals::dark());
+        crate::fonts::install(&egui);
         // Ctrl +/- are the picture's zoom, not the controls'.
         egui.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
