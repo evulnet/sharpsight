@@ -72,6 +72,7 @@ pub enum Action {
     SetMarks(Option<f64>, Option<f64>),
     CancelExport(usize),
     RemoveExport(usize),
+    RetryExport(usize),
     ClearExports,
     ChooseExportFolder,
     ChooseShotFolder,
@@ -120,6 +121,8 @@ pub struct View<'a> {
     pub summary: &'a Summary,
     pub dropped: u64,
     pub late: u64,
+    /// The GPU's not keeping up: frames are passed over to stay with the sound.
+    pub behind: bool,
     pub playing: bool,
     pub position: f64,
     pub error: Option<&'a str>,
@@ -1066,6 +1069,11 @@ fn export(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
                     if ui.small_button("Remove").on_hover_text("Take it off the list").clicked() {
                         actions.push(Action::RemoveExport(i));
                     }
+                    if matches!(p.state, State::Failed(_) | State::Cancelled)
+                        && ui.small_button("Retry").on_hover_text("Export it again, as it was set up").clicked()
+                    {
+                        actions.push(Action::RetryExport(i));
+                    }
                     if p.state == State::Done && ui.small_button("Show").clicked() {
                         let dir = r.output.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                         actions.push(Action::OpenFolder(dir, Some(r.output.clone())));
@@ -1646,6 +1654,18 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             actions.push(Action::ResetCounts);
         }
     });
+    if v.behind && s.enhance.enabled && !s.enhance.auto {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("The GPU can't keep up: frames are skipped to stay with the sound.").color(AMBER));
+            if ui
+                .small_button("Use Auto")
+                .on_hover_text("Chooses the best VSR level and frame generation quality the GPU keeps up with")
+                .clicked()
+            {
+                s.enhance.auto = true;
+            }
+        });
+    }
     details(ui, "stage-details", "Time by stage", &mut s.show_stages, |ui| {
         egui::Grid::new("stages").num_columns(3).striped(true).show(ui, |ui| {
             ui.label(RichText::new("Stage").strong());

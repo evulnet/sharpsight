@@ -323,6 +323,10 @@ pub struct Ui {
     marks: (Option<f64>, Option<f64>),
     /// When closing was put off for an export running.
     close_warned: Option<Instant>,
+    /// When the engine passed over frames too late to show, lately (the GPU not keeping
+    /// up), and whether that's been pointed out for this video.
+    skips: std::collections::VecDeque<Instant>,
+    behind_said: bool,
     /// The GPU's encoders.
     codecs: Vec<crate::export::Codec>,
 }
@@ -659,6 +663,8 @@ impl Ui {
             exports: Default::default(),
             marks: (None, None),
             close_warned: None,
+            skips: Default::default(),
+            behind_said: false,
             codecs: crate::export::Codec::ALL
                 .into_iter()
                 .filter(|c| sharpsight_media::has_encoder(c.encoder()))
@@ -714,6 +720,8 @@ impl Ui {
         // The old engine stops before the new one starts (they share the GPU).
         self.media = None;
         self.marks = (None, None);
+        self.skips.clear();
+        self.behind_said = false;
         // The profile it was played with last time; a new one keeps the one in use.
         if let Some(name) = self.settings.file_profile(path).map(str::to_owned)
             && name != self.settings.profile
@@ -1507,6 +1515,9 @@ impl Ui {
                         // Passed over, too late to show: dropped, as far as anyone watching
                         // can tell.
                         self.stats.dropped += u64::from(out.info.skipped);
+                        for _ in 0..out.info.skipped.min(64) {
+                            self.skips.push_back(Instant::now());
+                        }
                     }
                     // What's done about fields changed (film found, say): said over the video.
                     let was = m.frame.as_ref().map(|f| f.fields.clone());
@@ -1529,8 +1540,35 @@ impl Ui {
         }
     }
 
+    /// Whether the GPU's not keeping up: frames passed over, three a second or more, over
+    /// the last few seconds.
+    fn behind(&self) -> bool {
+        self.skips.iter().filter(|t| t.elapsed() < BEHIND_OVER).count() as f64 >= 3.0 * BEHIND_OVER.as_secs_f64()
+    }
+
+    /// Says so, once a video, when the GPU's not keeping up and Auto's off (it would step
+    /// down by itself).
+    fn say_if_behind(&mut self) {
+        while self.skips.front().is_some_and(|t| t.elapsed() >= BEHIND_OVER) {
+            self.skips.pop_front();
+        }
+        let e = &self.settings.enhance;
+        if !self.behind_said && e.enabled && !e.auto && self.behind() {
+            self.behind_said = true;
+            log::info!("the GPU's not keeping up: {} frames passed over in {:?}", self.skips.len(), BEHIND_OVER);
+            self.osd = Some((
+                "Dropping frames: the GPU can't keep up with these settings. Auto, in the panel, finds the best \
+                 it can"
+                    .into(),
+                // Up longer than most (it's longer to read).
+                Instant::now() + Duration::from_secs(4),
+            ));
+        }
+    }
+
     fn take_frames(&mut self) {
         self.receive_frames();
+        self.say_if_behind();
         let Some(m) = &mut self.media else { return };
         // The sound's the clock, while there's some to go by. Sound that's stopped moving
         // (a device still saying it has some queued at the very end) isn't: the picture
@@ -1767,6 +1805,7 @@ impl Ui {
                 summary: &summary,
                 dropped: self.stats.dropped,
                 late: self.stats.late,
+                behind: self.behind(),
                 playing: self.media.as_ref().is_some_and(|m| m.player.playing),
                 position: self.position(),
                 error: self.error.as_deref(),
@@ -2149,6 +2188,7 @@ impl Ui {
                 Action::SetMarks(a, b) => self.marks = (a, b),
                 Action::CancelExport(i) => self.exports.cancel(i),
                 Action::RemoveExport(i) => self.exports.remove(i),
+                Action::RetryExport(i) => self.exports.retry(i),
                 Action::ClearExports => self.exports.clear_finished(),
                 Action::ChooseExportFolder => {
                     let start = self.settings.export.folder();
@@ -2732,6 +2772,9 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
 
 /// The settings as the engine gets them for this video: with the source type the video
 /// was given by hand, or for Auto, the one its bitrate suggests.
+/// How long frames passed over are counted for, to tell the GPU's not keeping up.
+const BEHIND_OVER: Duration = Duration::from_secs(5);
+
 fn resolved(settings: &Settings, path: &Path, info: &VideoInfo) -> Enhance {
     let mut e = settings.enhance.clone();
     if e.upscale.family == Family::Auto {

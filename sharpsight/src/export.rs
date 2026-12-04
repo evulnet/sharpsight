@@ -329,6 +329,21 @@ impl Queue {
         }
     }
 
+    /// Puts a failed or cancelled job back in the queue, as it was set up (its output named
+    /// afresh, in case the name's been taken since).
+    pub fn retry(&mut self, i: usize) {
+        if !self.jobs.get(i).is_some_and(|j| matches!(j.2.state, State::Failed(_) | State::Cancelled)) {
+            return;
+        }
+        let (mut job, _, _) = self.jobs.remove(i);
+        let folder = job.output.parent().map(Path::to_path_buf).unwrap_or_default();
+        let trimmed = job.from.is_some() || job.to.is_some();
+        let outputs: Vec<PathBuf> = self.jobs.iter().map(|j| j.0.output.clone()).collect();
+        job.output =
+            output_for(&job.input, &folder, job.settings.container, trimmed, |p| outputs.iter().any(|o| o == p));
+        self.jobs.insert(i, (job, None, Progress::default()));
+    }
+
     pub fn remove(&mut self, i: usize) {
         if i < self.jobs.len() {
             self.cancel(i);
@@ -1185,5 +1200,30 @@ mod tests {
         let c = output_for(Path::new("x/clip.mkv"), &dir, Container::Mp4, false, |p| p == b);
         assert!(c != a && c != b);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_and_cancelled_jobs_go_round_again() {
+        let dir = std::env::temp_dir().join(format!("ss-export-retry-{}", std::process::id()));
+        let job = Job {
+            input: PathBuf::from("x/clip.mkv"),
+            output: dir.join("clip.mp4"),
+            settings: ExportSettings::default(),
+            enhance: Enhance::default(),
+            deinterlace: Deinterlace::default(),
+            region: None,
+            from: None,
+            to: None,
+        };
+        let mut q = Queue::default();
+        q.push(job.clone());
+        q.push(job);
+        q.jobs[0].2.state = State::Failed("no".into());
+        q.jobs[1].2.state = State::Done;
+        q.retry(1);
+        assert_eq!(q.jobs[1].2.state, State::Done, "done stays done");
+        q.retry(0);
+        assert_eq!(q.jobs[0].2.state, State::Waiting);
+        assert_ne!(q.jobs[0].0.output, q.jobs[1].0.output);
     }
 }
