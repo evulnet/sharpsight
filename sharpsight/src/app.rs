@@ -193,6 +193,20 @@ impl Host {
     fn resize(&self, size: (f32, f32)) {
         if let Host::Window { window, .. } = self {
             let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(size.0.round(), size.1.round()));
+            // Kept on its monitor, about where its middle was (a window made tall for a
+            // portrait video would go off the bottom).
+            let (Ok(at), Some(mon)) = (window.outer_position(), window.current_monitor()) else { return };
+            let (now, outer) = (window.inner_size(), window.outer_size());
+            let (frame_w, frame_h) = (outer.width as f32 - now.width as f32, outer.height as f32 - now.height as f32);
+            let (w, h) = (size.0 + frame_w, size.1 + frame_h);
+            let (mx, my) = (mon.position().x as f32, mon.position().y as f32);
+            let (mw, mh) = (mon.size().width as f32, mon.size().height as f32);
+            let centre = (at.x as f32 + outer.width as f32 / 2.0, at.y as f32 + outer.height as f32 / 2.0);
+            let x = (centre.0 - w / 2.0).min(mx + mw - w).max(mx);
+            let y = (centre.1 - h / 2.0).min(my + mh - h).max(my);
+            if (x - at.x as f32).abs() >= 1.0 || (y - at.y as f32).abs() >= 1.0 {
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+            }
         }
     }
 
@@ -310,6 +324,8 @@ pub struct Ui {
     before_crop: Option<(f32, f32)>,
     /// The window's to be fitted to the crop, once a frame of it's in.
     fit_crop: bool,
+    /// The window's to take a newly opened video's shape, once its first frame's here.
+    fit_video: bool,
     /// The part of the picture shown (cropped), as fractions: left, top, width, height.
     crop: [f32; 4],
     /// The size VSR's asked for: the whole picture at the scale it's shown.
@@ -656,6 +672,7 @@ impl Ui {
             choosing: None,
             before_crop: None,
             fit_crop: false,
+            fit_video: false,
             crop: [0.0, 0.0, 1.0, 1.0],
             target: (0, 0),
             rect_points: egui::Rect::NOTHING,
@@ -825,6 +842,7 @@ impl Ui {
         // A crop's for the video it was chosen on (the window keeps its shape).
         (self.region, self.sent_region, self.choosing, self.fit_crop) = (None, None, None, false);
         self.before_crop = None;
+        self.fit_video = true;
         self.pending_shot.clear();
         self.check_screen(true);
         engine.send(Command::Screen(self.screen));
@@ -1268,23 +1286,38 @@ impl Ui {
         }
     }
 
-    /// Fits the window to the crop's shape, keeping about the picture's area, once.
-    fn fit_to_crop(&mut self, central: egui::Rect, ppp: f32) {
-        let made = self.media.as_ref().and_then(|m| m.frame.as_ref()).is_some_and(|f| f.region.is_some());
-        if !self.fit_crop || !made || !self.rect.w.is_finite() || self.rect.h <= 0.0 {
+    /// Fits the window to the picture's shape, keeping about the picture's area, once: a
+    /// crop's (when it's made), or a video's just opened (with its first frame, which says
+    /// what black bars auto crop takes off).
+    fn fit_window(&mut self, central: egui::Rect, ppp: f32) {
+        let frame = self.media.as_ref().and_then(|m| m.frame.as_ref());
+        let crop = self.fit_crop && frame.is_some_and(|f| f.region.is_some());
+        let video = self.fit_video && frame.is_some();
+        if !(crop || video) || !self.rect.w.is_finite() || self.rect.h <= 0.0 {
             return;
         }
-        self.fit_crop = false;
+        self.fit_crop &= !crop;
+        self.fit_video = false;
+        // Not maximised or full screen, nor zoomed in (the shape's then the user's).
+        if self.settings.picture.zoom != 1.0 {
+            return;
+        }
         let Some(inner) = self.host.resizable_size() else { return };
         let (cw, ch) = (central.width() * ppp, central.height() * ppp);
         let aspect = self.rect.w / self.rect.h;
+        // Near enough the shape already (the next in a playlist, say): left as it is.
+        if !crop && ((cw / ch) / aspect - 1.0).abs() < 0.03 {
+            return;
+        }
         let (extra_w, extra_h) = (inner.0 - cw, inner.1 - ch);
         let (mut w, mut h) = ((cw * ch * aspect).sqrt(), (cw * ch / aspect).sqrt());
         if let Some((mw, mh)) = self.host.monitor_size() {
             let k = ((mw * 0.9 - extra_w) / w).min((mh * 0.85 - extra_h) / h).min(1.0);
             (w, h) = (w * k, h * k);
         }
-        self.before_crop.get_or_insert(inner);
+        if crop {
+            self.before_crop.get_or_insert(inner);
+        }
         self.host.resize((w + extra_w, h + extra_h));
     }
 
@@ -2280,7 +2313,7 @@ impl Ui {
         // The video's rectangle, in physical pixels.
         let ppp = output.pixels_per_point;
         self.place_video(central, ppp);
-        self.fit_to_crop(central, ppp);
+        self.fit_window(central, ppp);
         self.send_changes();
 
         // Subtitles, drawn for the screen's pixels.
