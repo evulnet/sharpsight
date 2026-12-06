@@ -16,6 +16,8 @@ pub struct Effect {
     handle: Handle,
     stream: Arc<Stream>,
     selector: &'static str,
+    /// What it was loaded for (see [`load_for`](Self::load_for)), so it can be used again.
+    loaded: Option<Vec<u64>>,
 }
 
 // SAFETY: an effect is used by one thread at a time (it's `!Sync`), on any thread.
@@ -28,11 +30,31 @@ impl Effect {
         let mut handle = std::ptr::null_mut();
         // SAFETY: an out-parameter.
         check(&sdk.fns, unsafe { (sdk.fns.create_effect)(name.as_ptr(), &mut handle) }, selector)?;
-        let effect = Self { sdk, handle, stream, selector };
-        // SAFETY: our effect, and a stream it keeps.
-        let status = unsafe { (sdk.fns.set_cuda_stream)(handle, c"CudaStream".as_ptr(), effect.stream.raw()) };
-        check(&sdk.fns, status, "setting the CUDA stream")?;
+        let mut effect = Self { sdk, handle, stream, selector, loaded: None };
+        effect.set_stream()?;
         Ok(effect)
+    }
+
+    /// One loaded before for `shape` on `stream` (by [`load_for`](Self::load_for)), since
+    /// dropped: it needs its images set (and anything else that may differ), but not
+    /// loading. Loading is what costs: the SDK doesn't give back what a load takes, even
+    /// when the effect's destroyed (about 400 MB for VSR at 1440p, as of SDK 1.3), so
+    /// loading one per video or window size ran the GPU out of memory after a few. (Only
+    /// on the same stream: a loaded effect moved to another won't run.)
+    pub fn used(sdk: &'static Sdk, selector: &'static str, shape: &[u64], stream: &Arc<Stream>) -> Option<Self> {
+        sdk.enter().ok()?;
+        let mut spare = SPARE.lock().unwrap_or_else(|p| p.into_inner());
+        let i = spare
+            .iter()
+            .position(|s| s.selector == selector && *s.shape == *shape && Arc::ptr_eq(&s.stream, stream))?;
+        let s = spare.swap_remove(i);
+        Some(Self { sdk, handle: s.handle, stream: s.stream, selector, loaded: Some(s.shape) })
+    }
+
+    fn set_stream(&mut self) -> Result<()> {
+        // SAFETY: our effect, and a stream it keeps.
+        let status = unsafe { (self.sdk.fns.set_cuda_stream)(self.handle, c"CudaStream".as_ptr(), self.stream.raw()) };
+        check(&self.sdk.fns, status, "setting the CUDA stream")
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -79,6 +101,19 @@ impl Effect {
         check(&self.sdk.fns, unsafe { (self.sdk.fns.load)(self.handle) }, &format!("loading {}", self.selector))
     }
 
+    /// [`load`](Self::load)s it, for `shape` (everything about its images and settings
+    /// that loading depends on): when dropped, it's kept to be [`used`](Self::used) again
+    /// for the same.
+    pub fn load_for(&mut self, shape: Vec<u64>) -> Result<()> {
+        self.loaded = None;
+        self.load()?;
+        let loads = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let free = self.sdk.cuda.memory_info().map_or(0, |(f, _)| f >> 20);
+        log::info!("loaded {} ({loads} loaded this run; {free} MB of GPU memory free)", self.selector);
+        self.loaded = Some(shape);
+        Ok(())
+    }
+
     /// Runs it on its stream, without waiting for it to finish.
     pub fn run(&mut self) -> Result<()> {
         // SAFETY: our effect, loaded, with its images set.
@@ -94,11 +129,43 @@ impl Effect {
 impl Drop for Effect {
     fn drop(&mut self) {
         // The stream is finished with first: queued runs may still be using the effect.
-        let _ = self.stream.sync();
-        // SAFETY: ours, no longer used.
-        unsafe { (self.sdk.fns.destroy_effect)(self.handle) };
+        let done = self.stream.sync().is_ok();
+        match self.loaded.take() {
+            Some(shape) if done => {
+                SPARE.lock().unwrap_or_else(|p| p.into_inner()).push(Spare {
+                    selector: self.selector,
+                    shape,
+                    handle: self.handle,
+                    stream: self.stream.clone(),
+                });
+            }
+            // Never loaded (nothing to keep), or the GPU's in trouble.
+            // SAFETY: ours, no longer used.
+            _ => unsafe {
+                (self.sdk.fns.destroy_effect)(self.handle);
+            },
+        }
     }
 }
+
+/// A loaded effect no one's using, kept for its load.
+struct Spare {
+    selector: &'static str,
+    shape: Vec<u64>,
+    handle: Handle,
+    /// The one it was loaded on.
+    stream: Arc<Stream>,
+}
+
+// SAFETY: a handle no thread is using (and a stream, which is Send); whichever takes it
+// uses it alone.
+unsafe impl Send for Spare {}
+
+/// Effects done with, to be used again (destroying them would give nothing back).
+static SPARE: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
+
+/// Effects loaded, this run.
+static LOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// What Video Super Resolution does to a frame: its `QualityLevel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,22 +258,32 @@ impl SuperRes {
         if !mode.scales() && (input.width(), input.height()) != (output.width(), output.height()) {
             bail!("{mode:?} keeps the size: its output has to be {}x{}", input.width(), input.height());
         }
-        keep_ngx_running(sdk);
-        let mut sr = Self { effect: Effect::new(sdk, "VideoSuperRes", stream)?, input, output, mode, strength };
-        if sr.input.is_rgb10a2() != sr.output.is_rgb10a2() {
+        if input.is_rgb10a2() != output.is_rgb10a2() {
             bail!("VSR's input and output are both 8-bit or both 10-bit");
         }
-        // 0: RGBA8 in and out; 1: RGB10A2 in and out.
-        if sr.input.is_rgb10a2() {
-            sr.effect.set_u32("ImageEncodingMode", 1)?;
+        keep_ngx_running(sdk);
+        // Same-size modes and upscaling are different models.
+        let shape: Vec<u64> =
+            [input.shape(), output.shape()].concat().into_iter().chain([u64::from(mode.scales())]).collect();
+        let (effect, used) = match Effect::used(sdk, "VideoSuperRes", &shape, &stream) {
+            Some(e) => (e, true),
+            None => (Effect::new(sdk, "VideoSuperRes", stream)?, false),
+        };
+        let mut sr = Self { effect, input, output, mode, strength };
+        if !used {
+            // 0: RGBA8 in and out; 1: RGB10A2 in and out. Only before loading (setting it
+            // again undoes the load); the shape has the images' pixels, so it's the same.
+            sr.effect.set_u32("ImageEncodingMode", u32::from(sr.input.is_rgb10a2()))?;
         }
         sr.effect.set_image("SrcImage0", &mut sr.input)?;
         sr.effect.set_image("DstImage0", &mut sr.output)?;
         sr.effect.set_u32("QualityLevel", mode.quality_level())?;
         sr.effect.set_f32("Strength", strength)?;
-        sr.effect.load()?;
-        if let Some(info) = sr.effect.info() {
-            log::debug!("VideoSuperRes: {info}");
+        if !used {
+            sr.effect.load_for(shape)?;
+            if let Some(info) = sr.effect.info() {
+                log::debug!("VideoSuperRes: {info}");
+            }
         }
         Ok(sr)
     }
@@ -325,11 +402,18 @@ impl TrueHdr {
         stream: Arc<Stream>,
     ) -> Result<Self> {
         keep_ngx_running(sdk);
-        let mut t = Self { effect: Effect::new(sdk, "TrueHDR", stream)?, input, output, tuning };
+        let shape = [input.shape(), output.shape()].concat();
+        let (effect, used) = match Effect::used(sdk, "TrueHDR", &shape, &stream) {
+            Some(e) => (e, true),
+            None => (Effect::new(sdk, "TrueHDR", stream)?, false),
+        };
+        let mut t = Self { effect, input, output, tuning };
         t.effect.set_image("SrcImage0", &mut t.input)?;
         t.effect.set_image("DstImage0", &mut t.output)?;
         t.apply(tuning, true)?;
-        t.effect.load()?;
+        if !used {
+            t.effect.load_for(shape)?;
+        }
         Ok(t)
     }
 
@@ -439,7 +523,12 @@ impl FrameGen {
             bail!("frame generation's frames are all one size and format");
         }
         keep_ngx_running(sdk);
-        let effect = Effect::new(sdk, "VideoFrameGeneration", stream)?;
+        let shape: Vec<u64> =
+            [previous.shape(), current.shape(), output.shape()].concat().into_iter().chain([quality as u64]).collect();
+        let (effect, used) = match Effect::used(sdk, "VideoFrameGeneration", &shape, &stream) {
+            Some(e) => (e, true),
+            None => (Effect::new(sdk, "VideoFrameGeneration", stream)?, false),
+        };
         let mut f = Self { effect, previous, current, output, quality };
         f.effect.set_u32("InputWidth", f.output.width())?;
         f.effect.set_u32("InputHeight", f.output.height())?;
@@ -447,9 +536,11 @@ impl FrameGen {
         f.effect.set_image("SrcImage0", &mut f.previous)?;
         f.effect.set_image("SrcImage1", &mut f.current)?;
         f.effect.set_image("DstImage0", &mut f.output)?;
-        f.effect.load()?;
-        if let Some(info) = f.effect.info() {
-            log::debug!("VideoFrameGeneration: {info}");
+        if !used {
+            f.effect.load_for(shape)?;
+            if let Some(info) = f.effect.info() {
+                log::debug!("VideoFrameGeneration: {info}");
+            }
         }
         Ok(f)
     }

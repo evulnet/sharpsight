@@ -130,6 +130,15 @@ fn main() -> Result<()> {
     #[cfg(not(windows))]
     let console = true;
     let cli = Cli::parse();
+    // A video opened from elsewhere goes to the window already open, if there's one (and
+    // that's wanted): before the log's started, which would set aside that window's log.
+    if cli.command.is_none()
+        && let Some(f) = &cli.file
+        && settings::Settings::load().open_here
+        && instance::hand_off(f)
+    {
+        return Ok(());
+    }
     // The player, started from a shortcut, has nowhere to show its log: it goes to a file,
     // in detail, for finding out what went wrong (this run's only; names of files masked).
     // (SHARPSIGHT_LOG_FILE=1 asks for it anyway, for testing it.)

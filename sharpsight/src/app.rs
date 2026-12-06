@@ -52,13 +52,6 @@ const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150)
 
 pub fn run(file: Option<PathBuf>) -> Result<()> {
     log::info!("Sharpsight {} on {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
-    if let Some(f) = &file
-        && Settings::load().open_here
-        && crate::instance::hand_off(f)
-    {
-        log::info!("the video's playing in the window that was open");
-        return Ok(());
-    }
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let _listening = crate::instance::listen(proxy.clone());

@@ -67,9 +67,31 @@ pub struct EngineTest {
     /// Don't tell the engine where playback is (so it never passes over late frames).
     #[arg(long)]
     no_catch_up: bool,
+    /// Play it this many times over, a fresh engine each (as opening videos one after
+    /// another does), printing the GPU's free memory after each.
+    #[arg(long, default_value_t = 1)]
+    times: u32,
+    /// Half-way through, show it this much narrower (as opening the panel does), pixels.
+    #[arg(long, default_value_t = 0)]
+    narrow: u32,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
+    let free_mb = || {
+        sharpsight_cuda::Cuda::get()
+            .and_then(|c| c.memory_info())
+            .map_or("?".to_string(), |(free, total)| format!("{} of {} MB free", free >> 20, total >> 20))
+    };
+    for i in 0..a.times.max(1) {
+        run_once(&a)?;
+        if a.times > 1 {
+            println!("after run {}: {}", i + 1, free_mb());
+        }
+    }
+    Ok(())
+}
+
+fn run_once(a: &EngineTest) -> Result<()> {
     let (w, h) = a
         .size
         .split_once('x')
@@ -129,6 +151,7 @@ pub fn run(a: EngineTest) -> Result<()> {
     let mut paused_at: Option<f64> = None;
     let mut refreshes = 0;
     let mut seeked = false;
+    let mut narrowed = false;
     let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
     let mut last_info = None;
     // Frames made, and the gaps between them (ms, rounded), for checking cadence.
@@ -217,6 +240,10 @@ pub fn run(a: EngineTest) -> Result<()> {
             }
             engine.send(Command::Refresh { pts, serial });
             println!("paused at {pts:.3}, changed the level");
+        }
+        if a.narrow > 0 && !narrowed && t > a.play_for / 2.0 {
+            narrowed = true;
+            engine.send(Command::Target(w.saturating_sub(a.narrow).max(64), h));
         }
         if let Some(s) = a.seek
             && !seeked

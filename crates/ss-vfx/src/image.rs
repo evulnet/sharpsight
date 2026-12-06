@@ -129,6 +129,18 @@ impl Image {
         Ok(Self { raw: Box::new(raw), sdk })
     }
 
+    /// What an effect loaded for this image depends on: size, layout and pixels (not
+    /// where the pixels are).
+    pub(crate) fn shape(&self) -> [u64; 4] {
+        let r = &*self.raw;
+        [
+            u64::from(r.width) << 32 | u64::from(r.height),
+            r.pitch as u32 as u64,
+            (r.pixel_format as u32 as u64) << 32 | r.component_type as u32 as u64,
+            u64::from(r.planar) << 8 | u64::from(r.gpu_mem),
+        ]
+    }
+
     /// Packed 10-bit RGB ([`Pixels::Rgb10A2`]).
     pub fn is_rgb10a2(&self) -> bool {
         self.raw.pixel_format == format::RGB10A2

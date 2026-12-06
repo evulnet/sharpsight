@@ -1397,6 +1397,23 @@ struct GpuState {
     frame_gen_failed: Option<((u32, u32, Pixel, FrameGenQuality), String)>,
 }
 
+/// Streams engines are done with, for the next. The SDK's effects are kept loaded to be
+/// used again (loading leaks GPU memory: see `Effect::used`), but only work on the stream
+/// they were loaded on, so videos played one after another get the same one.
+static STREAMS: std::sync::Mutex<Vec<Arc<Stream>>> = std::sync::Mutex::new(Vec::new());
+
+impl Drop for GpuState {
+    fn drop(&mut self) {
+        // Its effects are finished with first (their drops wait for the stream).
+        self.chain = None;
+        self.true_hdr = None;
+        self.frame_gen = None;
+        if self.stream.sync().is_ok() {
+            STREAMS.lock().unwrap_or_else(|p| p.into_inner()).push(self.stream.clone());
+        }
+    }
+}
+
 /// The SDK's passes are timed (by waiting for the GPU either side) one frame in this many;
 /// the rest run without waits, and show the last times measured.
 const TIME_EVERY: u64 = 10;
@@ -1405,7 +1422,10 @@ impl GpuState {
     fn new() -> Result<Self> {
         let cuda = Cuda::get()?;
         let conv = Converter::new(cuda)?;
-        let stream = Arc::new(Stream::new(cuda)?);
+        let stream = match STREAMS.lock().unwrap_or_else(|p| p.into_inner()).pop() {
+            Some(s) => s,
+            None => Arc::new(Stream::new(cuda)?),
+        };
         let events = [(); 7].map(|_| Event::new(cuda));
         let events = match events {
             [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g)] => [a, b, c, d, e, f, g],
