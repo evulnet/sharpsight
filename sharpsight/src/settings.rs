@@ -94,7 +94,13 @@ impl FrameGen {
             FrameGenTarget::Fps120 => 120.0 / speed,
             FrameGenTarget::Double => fps * 2.0,
         };
-        let r = want.min(hz).min(fps * most.max(1) as f64);
+        let want = want.min(hz);
+        // More than the slots kept allow (very slow motion): a rate that goes into the one
+        // wanted a whole number of times, so each picture's up as many refreshes as the next
+        // (at 0.1x on 60 Hz, 600 a second of the video's time, with 275 allowed: 200, three
+        // refreshes each, not 275's two and three by turns).
+        let most = fps * most.max(1) as f64;
+        let r = if want > most * 1.001 { want / (want / most).ceil() } else { want };
         (r > fps * 1.05).then_some(r)
     }
 
@@ -444,6 +450,9 @@ pub struct Settings {
     pub night: bool,
     /// Pick up each file where it was left.
     pub resume: bool,
+    /// A video opened from outside (the file manager, say) while Sharpsight's open plays in
+    /// the window that's open, not a new one.
+    pub open_here: bool,
     /// The display has variable refresh (G-Sync, FreeSync) on: each frame's drawn when it's
     /// due, so the display refreshes then, rather than at its own fixed rate.
     pub variable_refresh: bool,
@@ -920,6 +929,7 @@ impl Default for Settings {
             audio_delay: 0.0,
             night: false,
             resume: true,
+            open_here: true,
             variable_refresh: false,
             match_refresh: false,
             source_carries_on: false,
@@ -1226,5 +1236,8 @@ mod tests {
         assert_eq!(t(FrameGenTarget::Double).rate(100.0, 144.0, 1.0, 8), Some(144.0));
         // 60 fps video, up to 60: nothing to make.
         assert_eq!(t(FrameGenTarget::Fps60).rate(60.0, 144.0, 1.0, 8), None);
+        // A tenth of the speed on 60 Hz (600 a second in the video's time), with room for 20
+        // a frame of 13.75 fps (275): 200, each picture up three refreshes.
+        assert_eq!(t(FrameGenTarget::Display).rate(13.75, 600.0, 0.1, 20), Some(200.0));
     }
 }

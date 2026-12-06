@@ -36,6 +36,8 @@ pub enum Wake {
     Update,
     /// An export's got further.
     Export,
+    /// A video opened elsewhere, to play here (see [`crate::instance`]).
+    Open(PathBuf),
 }
 
 /// How long a message stays over the video.
@@ -49,10 +51,18 @@ const STUCK: Duration = Duration::from_secs(3);
 const TARGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub fn run(file: Option<PathBuf>) -> Result<()> {
+    log::info!("Sharpsight {} on {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+    if let Some(f) = &file
+        && Settings::load().open_here
+        && crate::instance::hand_off(f)
+    {
+        log::info!("the video's playing in the window that was open");
+        return Ok(());
+    }
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let _listening = crate::instance::listen(proxy.clone());
     crate::watch::spawn();
-    log::info!("Sharpsight {} on {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
     let mut app = App { file, proxy, ui: None };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -101,6 +111,23 @@ impl Host {
         };
         let test = std::env::var("SHARPSIGHT_TEST_HZ").ok().and_then(|v| v.parse::<f64>().ok());
         window.map(crate::refresh::hz).or(test).filter(|hz| *hz >= 20.0).unwrap_or(60.0)
+    }
+
+    /// Shows the window (if it's minimised) and brings it forward.
+    fn come_forward(&self) {
+        if let Host::Window { window, .. } = self {
+            window.set_minimized(false);
+            window.focus_window();
+        }
+    }
+
+    /// Lets the window be moved by the mouse, the button held down now.
+    fn drag_window(&self) {
+        if let Host::Window { window, .. } = self
+            && let Err(e) = window.drag_window()
+        {
+            log::debug!("moving the window: {e}");
+        }
     }
 
     fn request_redraw(&self) {
@@ -326,6 +353,8 @@ pub struct Ui {
     fit_crop: bool,
     /// The window's to take a newly opened video's shape, once its first frame's here.
     fit_video: bool,
+    /// The window was just moved by dragging the picture.
+    moved_window: bool,
     /// The part of the picture shown (cropped), as fractions: left, top, width, height.
     crop: [f32; 4],
     /// The size VSR's asked for: the whole picture at the scale it's shown.
@@ -367,6 +396,17 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, w: Wake) {
+        if let Wake::Open(p) = &w {
+            match &mut self.ui {
+                Some(ui) => {
+                    ui.host.come_forward();
+                    ui.open_any(p);
+                    ui.host.request_redraw();
+                }
+                None => self.file = Some(p.clone()),
+            }
+            return;
+        }
         if let Some(ui) = &mut self.ui {
             if let Wake::Setup = w
                 && let Some(m) = &ui.media
@@ -673,6 +713,7 @@ impl Ui {
             before_crop: None,
             fit_crop: false,
             fit_video: false,
+            moved_window: false,
             crop: [0.0, 0.0, 1.0, 1.0],
             target: (0, 0),
             rect_points: egui::Rect::NOTHING,
@@ -1851,7 +1892,19 @@ impl Ui {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake(Wake::Export));
         self.exports.pump(&wake);
 
-        let raw = self.host.take_input();
+        let mut raw = self.host.take_input();
+        // The window was moved by dragging the picture: the system had the mouse, so its
+        // button's let go here (or the picture would go on being dragged).
+        if std::mem::take(&mut self.moved_window)
+            && let Some(pos) = self.egui.input(|i| i.pointer.latest_pos())
+        {
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
         let mut actions = Vec::new();
         let summary = self.stats.summary();
         let setup = self.setup.lock().unwrap().clone();
@@ -1863,6 +1916,7 @@ impl Ui {
         let video_rect = self.rect_points;
         let zoomed = self.settings.picture.zoom != 1.0 || self.settings.picture.pan != (0.0, 0.0);
         let mut pan_drag = egui::Vec2::ZERO;
+        let mut move_window = false;
         let mut crop_drag = egui::Vec2::ZERO;
         let mut choosing = self.choosing;
         let mut chose: Option<(egui::Pos2, egui::Pos2)> = None;
@@ -2007,6 +2061,9 @@ impl Ui {
                     } else if !compare && zoomed && r.dragged() {
                         pan_drag += r.drag_delta();
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if !compare && !fullscreen && r.drag_started_by(egui::PointerButton::Primary) {
+                        // Neither cropped nor zoomed: the picture moves the window.
+                        move_window = true;
                     }
                     if r.hovered() {
                         let (dy, ctrl) = ui.input(|i| {
@@ -2115,6 +2172,10 @@ impl Ui {
         {
             let d = (crop_drag.x / video_rect.width(), crop_drag.y / video_rect.height());
             self.region = Some(crate::crop::dragged(r, crate::crop::unturn_move(d, m.info.turns)));
+        }
+        if move_window {
+            self.host.drag_window();
+            self.moved_window = true;
         }
         if pan_drag != egui::Vec2::ZERO && video_rect.is_positive() {
             let p = &mut self.settings.picture;

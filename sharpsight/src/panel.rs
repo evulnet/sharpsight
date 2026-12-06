@@ -198,6 +198,8 @@ pub struct PanelState {
     pub capture: Option<Act>,
     /// The time under the pointer on the seek bar, as last drawn.
     pub hover_at: Option<f64>,
+    /// The controls' widths as last drawn (with what's around them), for fitting them in.
+    widths: [Option<f32>; ITEMS],
 }
 
 pub fn time(secs: f64) -> String {
@@ -271,29 +273,227 @@ fn icon(ui: &mut Ui, icon: Icon) -> egui::Response {
 }
 
 /// The bar along the bottom.
-pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        if play_button(ui, v.video.is_some(), v.playing).on_hover_text("Play / pause (Space)").clicked() {
-            actions.push(Action::TogglePlay);
-        }
-        let known = v.video.and_then(|i| i.duration);
-        let duration = known.unwrap_or(0.0);
-        let shown = st.drag.unwrap_or(v.position);
-        let text = match known {
-            Some(d) => format!("{} / {}", time(shown), time(d)),
-            None => time(shown),
-        };
-        ui.label(RichText::new(text).monospace());
+/// What's on the controls' row, right to left (as it's laid out), but for the play button
+/// and the time, on the left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    Fullscreen,
+    Panel,
+    Loop,
+    Playlist,
+    Recent,
+    Open,
+    Vsr,
+    Tracks,
+    Volume,
+    Sound,
+    Speed,
+    More,
+    Play,
+    Time,
+}
 
-        // Right-hand buttons first, so the seek bar takes what's left.
+const ITEMS: usize = 14;
+
+/// The items on the row, right to left.
+const ROW: [Item; 11] = [
+    Item::Fullscreen,
+    Item::Panel,
+    Item::Loop,
+    Item::Playlist,
+    Item::Recent,
+    Item::Open,
+    Item::Vsr,
+    Item::Tracks,
+    Item::Volume,
+    Item::Sound,
+    Item::Speed,
+];
+
+/// What goes in the More menu, a step at a time as the window narrows: the least used
+/// first. Play, the time, Sound, full screen and More itself always stay.
+const FOLDS: [&[Item]; 4] = [
+    &[Item::Recent, Item::Playlist, Item::Loop, Item::Open],
+    &[Item::Tracks, Item::Volume],
+    &[Item::Vsr, Item::Panel],
+    &[Item::Speed],
+];
+
+/// The least the seek bar's given beside the buttons before it goes on a row of its own.
+const LEAST_SEEK: f32 = 250.0;
+
+/// How the controls fit the width they have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Fit {
+    /// The seek bar on a row of its own, above the buttons.
+    two_rows: bool,
+    /// How many of [`FOLDS`] are in the More menu.
+    folded: usize,
+}
+
+impl Fit {
+    fn shows(&self, item: Item) -> bool {
+        !FOLDS[..self.folded].iter().any(|f| f.contains(&item))
+    }
+}
+
+/// The fit for `width`, given each item's width (`w`, with what's around it).
+fn fit(width: f32, w: impl Fn(Item) -> f32) -> Fit {
+    let row = |folded: usize| {
+        let fit = Fit { two_rows: false, folded };
+        let more = if folded > 0 { w(Item::More) } else { 0.0 };
+        ROW.iter().filter(|&&i| fit.shows(i)).map(|&i| w(i)).sum::<f32>() + more
+    };
+    if w(Item::Play) + w(Item::Time) + row(0) + LEAST_SEEK <= width {
+        return Fit { two_rows: false, folded: 0 };
+    }
+    let folded = (0..=FOLDS.len()).find(|&f| w(Item::Play) + row(f) <= width).unwrap_or(FOLDS.len());
+    Fit { two_rows: true, folded }
+}
+
+pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
+    let known = v.video.and_then(|i| i.duration);
+    let shown = st.drag.unwrap_or(v.position);
+    // Each item's width as last drawn, or a guess from its label till it's been drawn.
+    let spacing = ui.spacing().item_spacing.x;
+    let pad = ui.spacing().button_padding.x * 2.0 + spacing;
+    let text = |ui: &Ui, t: &str| {
+        ui.fonts_mut(|f| f.layout_no_wrap(t.into(), egui::TextStyle::Button.resolve(ui.style()), egui::Color32::WHITE))
+            .size()
+            .x
+    };
+    let guess = |ui: &Ui, i: Item| -> f32 {
+        match i {
+            Item::Fullscreen => text(ui, "Exit full screen") + pad,
+            Item::Panel => text(ui, "Panel") + pad,
+            Item::Loop => text(ui, "Loop") + pad,
+            Item::Playlist => text(ui, "Playlist") + pad,
+            Item::Recent => {
+                if s.recent.is_empty() {
+                    0.0
+                } else {
+                    text(ui, "Recent") + pad
+                }
+            }
+            Item::Open => text(ui, "Open…") + pad,
+            Item::Vsr => text(ui, "VSR off") + pad + spacing * 2.0,
+            Item::Tracks => v.tracks.map_or(0.0, |t| {
+                let n = [!t.chapters.is_empty(), !t.subtitles.is_empty(), !t.audio.is_empty()]
+                    .iter()
+                    .filter(|&&x| x)
+                    .count();
+                n as f32 * (text(ui, "Subtitles") + pad)
+            }),
+            Item::Volume => 80.0 + spacing,
+            Item::Sound => text(ui, "Muted") + pad,
+            Item::Speed => text(ui, "0.25x") + pad + spacing * 2.0,
+            Item::More => text(ui, "More") + pad,
+            Item::Play => 30.0 + spacing,
+            Item::Time => text(ui, "0:00:00 / 0:00:00") + spacing,
+        }
+    };
+    let widths: [f32; ITEMS] = std::array::from_fn(|k| st.widths[k].unwrap_or_else(|| guess(ui, ALL[k])));
+    let f = fit(ui.available_width(), |i| widths[i as usize]);
+    // Remembered so the layout keeps to the width it was worked out for.
+    let measure = |ui: &mut Ui, st: &mut PanelState, i: Item, draw: &mut dyn FnMut(&mut Ui)| {
+        let before = ui.available_width();
+        draw(ui);
+        st.widths[i as usize] = Some(before - ui.available_width());
+    };
+
+    let buttons = |ui: &mut Ui, st: &mut PanelState, s: &mut Settings, actions: &mut Vec<Action>| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for item in ROW.iter().copied() {
+                // More, left of Panel and full screen.
+                if item == Item::Loop && f.folded > 0 {
+                    measure(ui, st, Item::More, &mut |ui| {
+                        ui.menu_button("More", |ui| {
+                            for fold in &FOLDS[..f.folded] {
+                                for &i in fold.iter() {
+                                    draw_item(ui, i, v, s, actions);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("The controls there's no room for here");
+                    });
+                }
+                if f.shows(item) {
+                    measure(ui, st, item, &mut |ui| draw_item(ui, item, v, s, actions));
+                }
+            }
+            if !f.two_rows {
+                let width = ui.available_width();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    seek_bar(ui, v, st, actions, width - 16.0);
+                });
+            }
+        });
+    };
+
+    if f.two_rows {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(time(shown)).monospace());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(known.map_or(String::new(), time)).monospace());
+                let width = ui.available_width();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    seek_bar(ui, v, st, actions, width - 16.0);
+                });
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        measure(ui, st, Item::Play, &mut |ui| {
+            if play_button(ui, v.video.is_some(), v.playing).on_hover_text("Play / pause (Space)").clicked() {
+                actions.push(Action::TogglePlay);
+            }
+        });
+        if !f.two_rows {
+            let text = match known {
+                Some(d) => format!("{} / {}", time(shown), time(d)),
+                None => time(shown),
+            };
+            measure(ui, st, Item::Time, &mut |ui| {
+                ui.label(RichText::new(text.clone()).monospace());
+            });
+        }
+        buttons(ui, st, s, actions);
+    });
+}
+
+const ALL: [Item; ITEMS] = [
+    Item::Fullscreen,
+    Item::Panel,
+    Item::Loop,
+    Item::Playlist,
+    Item::Recent,
+    Item::Open,
+    Item::Vsr,
+    Item::Tracks,
+    Item::Volume,
+    Item::Sound,
+    Item::Speed,
+    Item::More,
+    Item::Play,
+    Item::Time,
+];
+
+/// One of the controls, on the row or in the More menu (where a click closes it).
+fn draw_item(ui: &mut Ui, item: Item, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
+    let mut clicked = false;
+    match item {
+        Item::Fullscreen => {
             if ui
                 .button(if v.fullscreen { "Exit full screen" } else { "Full screen" })
                 .on_hover_text("F or double-click")
                 .clicked()
             {
                 actions.push(Action::Fullscreen);
+                clicked = true;
             }
+        }
+        Item::Panel => {
             if ui
                 .selectable_label(v.panel_open, "Panel")
                 .on_hover_text(if v.fullscreen {
@@ -304,7 +504,10 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 .clicked()
             {
                 actions.push(Action::Act(Act::Panel));
+                clicked = true;
             }
+        }
+        Item::Loop => {
             if ui
                 .selectable_label(s.repeat, "Loop")
                 .on_hover_text(format!(
@@ -314,14 +517,20 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 .clicked()
             {
                 actions.push(Action::Act(Act::Loop));
+                clicked = true;
             }
+        }
+        Item::Playlist => {
             if ui
                 .selectable_label(s.show_playlist && !v.fullscreen, "Playlist")
                 .on_hover_text(format!("Show or hide the playlist{}", s.shortcuts.hint(Act::Playlist)))
                 .clicked()
             {
                 actions.push(Action::Act(Act::Playlist));
+                clicked = true;
             }
+        }
+        Item::Recent => {
             if !s.recent.is_empty() {
                 ui.menu_button("Recent", |ui| {
                     for p in &s.recent {
@@ -341,60 +550,93 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 .response
                 .on_hover_text("Files opened lately");
             }
+        }
+        Item::Open => {
             if ui
                 .button("Open…")
                 .on_hover_text(format!("Open a video{}, or drop a file on the window", s.shortcuts.hint(Act::Open)))
                 .clicked()
             {
                 actions.push(Action::Open);
+                clicked = true;
             }
+        }
+        Item::Vsr => {
             let mut on = s.enhance.enabled;
             let label = if on { "VSR on" } else { "VSR off" };
             if ui.toggle_value(&mut on, label).on_hover_text("Turn enhancement on or off (E)").changed() {
                 s.enhance.enabled = on;
             }
-            ui.separator();
+            if ui.layout().main_dir() == egui::Direction::RightToLeft {
+                ui.separator();
+            }
+        }
+        Item::Tracks => {
             if let Some(t) = v.tracks {
                 track_menus(ui, v, t, actions);
             }
-            volume(ui, v, s);
-            speed_menu(ui, s);
-            ui.separator();
-
-            let width = ui.available_width();
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().slider_width = (width - 16.0).max(40.0);
-                let mut pos = if known.is_some() { shown } else { 0.0 };
-                let r = ui.add_enabled(
-                    duration > 0.0,
-                    egui::Slider::new(&mut pos, 0.0..=duration.max(0.001)).show_value(false).trailing_fill(true),
-                );
-                if duration > 0.0 {
-                    if let Some(t) = v.tracks {
-                        chapter_ticks(ui, &r, t, duration);
-                    }
-                    marks(ui, &r, v.export.marks, duration);
-                    st.hover_at = seek_tip(ui, &r, v, duration);
-                } else {
-                    st.hover_at = None;
-                }
-                if r.dragged() || r.changed() {
-                    st.drag = Some(pos);
-                    let now = std::time::Instant::now();
-                    // Seek as it's dragged, but not more than a few times a second.
-                    if st.last_drag_seek.is_none_or(|t| now.duration_since(t).as_millis() > 150) {
-                        st.last_drag_seek = Some(now);
-                        actions.push(Action::Seek(pos));
-                    }
-                }
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    actions.push(Action::Seek(pos));
-                    st.drag = None;
-                    st.last_drag_seek = None;
-                }
+        }
+        Item::Volume => {
+            ui.add_enabled_ui(v.has_sound, |ui| {
+                ui.spacing_mut().slider_width = 80.0;
+                let pct = (s.volume * 100.0).round() as u32;
+                ui.add(egui::Slider::new(&mut s.volume, 0.0..=2.0).show_value(false))
+                    .on_hover_text(format!("Volume {pct}% (Up / Down; above 100% boosts)"));
             });
-        });
-    });
+        }
+        Item::Sound => {
+            ui.add_enabled_ui(v.has_sound, |ui| {
+                let label = if s.muted { "Muted" } else { "Sound" };
+                ui.toggle_value(&mut s.muted, label).on_hover_text("Mute (M)");
+            });
+        }
+        Item::Speed => {
+            speed_menu(ui, s);
+            if ui.layout().main_dir() == egui::Direction::RightToLeft {
+                ui.separator();
+            }
+        }
+        Item::More | Item::Play | Item::Time => {}
+    }
+    if clicked {
+        ui.close();
+    }
+}
+
+/// The seek bar, `width` wide.
+fn seek_bar(ui: &mut Ui, v: &View, st: &mut PanelState, actions: &mut Vec<Action>, width: f32) {
+    let known = v.video.and_then(|i| i.duration);
+    let duration = known.unwrap_or(0.0);
+    let shown = st.drag.unwrap_or(v.position);
+    ui.spacing_mut().slider_width = width.max(40.0);
+    let mut pos = if known.is_some() { shown } else { 0.0 };
+    let r = ui.add_enabled(
+        duration > 0.0,
+        egui::Slider::new(&mut pos, 0.0..=duration.max(0.001)).show_value(false).trailing_fill(true),
+    );
+    if duration > 0.0 {
+        if let Some(t) = v.tracks {
+            chapter_ticks(ui, &r, t, duration);
+        }
+        marks(ui, &r, v.export.marks, duration);
+        st.hover_at = seek_tip(ui, &r, v, duration);
+    } else {
+        st.hover_at = None;
+    }
+    if r.dragged() || r.changed() {
+        st.drag = Some(pos);
+        let now = std::time::Instant::now();
+        // Seek as it's dragged, but not more than a few times a second.
+        if st.last_drag_seek.is_none_or(|t| now.duration_since(t).as_millis() > 150) {
+            st.last_drag_seek = Some(now);
+            actions.push(Action::Seek(pos));
+        }
+    }
+    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+        actions.push(Action::Seek(pos));
+        st.drag = None;
+        st.last_drag_seek = None;
+    }
 }
 
 /// The Audio, Subtitles and Chapters menus (those the file has).
@@ -466,18 +708,6 @@ fn speed_menu(ui: &mut Ui, s: &mut Settings) {
         s.shortcuts.hint(Act::Slower),
         s.shortcuts.hint(Act::Faster)
     ));
-}
-
-/// Mute and the volume slider (0 to 200%).
-fn volume(ui: &mut Ui, v: &View, s: &mut Settings) {
-    ui.add_enabled_ui(v.has_sound, |ui| {
-        ui.spacing_mut().slider_width = 80.0;
-        let pct = (s.volume * 100.0).round() as u32;
-        ui.add(egui::Slider::new(&mut s.volume, 0.0..=2.0).show_value(false))
-            .on_hover_text(format!("Volume {pct}% (Up / Down; above 100% boosts)"));
-        let label = if s.muted { "Muted" } else { "Sound" };
-        ui.toggle_value(&mut s.muted, label).on_hover_text("Mute (M)");
-    });
 }
 
 /// The time under the pointer on the seek bar (and its chapter's name, and a thumbnail
@@ -642,6 +872,10 @@ fn about(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
     );
     ui.checkbox(&mut s.check_updates, "Check for a new version once a day")
         .on_hover_text("Asks GitHub for the latest release. Nothing's sent but the request itself.");
+    ui.checkbox(&mut s.open_here, "Play videos opened from elsewhere in this window").on_hover_text(
+        "A video opened from the file manager (or Open with) while Sharpsight's open plays in the window \
+         that's open, rather than a new one.",
+    );
     if cfg!(windows) {
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -2270,4 +2504,31 @@ pub fn playlist(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
         .weak()
         .small(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_fold_as_the_window_narrows() {
+        // Every button 60 wide, the play button 30, the time 120: the row's 11 x 60.
+        let w = |i: Item| match i {
+            Item::Play => 30.0,
+            Item::Time => 120.0,
+            _ => 60.0,
+        };
+        // Room for it all and a seek bar: one row, nothing folded.
+        assert_eq!(fit(30.0 + 120.0 + 660.0 + LEAST_SEEK, w), Fit { two_rows: false, folded: 0 });
+        // Not quite: the seek bar on its own row, the buttons all there below it.
+        assert_eq!(fit(1000.0, w), Fit { two_rows: true, folded: 0 });
+        // Narrower: the least used into More (four out, More in: 30 + 7 x 60 + 60).
+        assert_eq!(fit(510.0, w), Fit { two_rows: true, folded: 1 });
+        assert_eq!(fit(509.0, w), Fit { two_rows: true, folded: 2 });
+        // However narrow, no more than everything folded.
+        assert_eq!(fit(50.0, w), Fit { two_rows: true, folded: FOLDS.len() });
+        let all = Fit { two_rows: true, folded: FOLDS.len() };
+        let left: Vec<Item> = ROW.iter().copied().filter(|&i| all.shows(i)).collect();
+        assert_eq!(left, vec![Item::Fullscreen, Item::Sound]);
+    }
 }

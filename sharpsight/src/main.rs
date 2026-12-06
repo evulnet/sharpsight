@@ -15,6 +15,7 @@ mod engine;
 mod enginetest;
 mod export;
 mod fonts;
+mod instance;
 mod interop;
 mod panel;
 mod player;
@@ -111,13 +112,16 @@ fn attach_console() -> bool {
 const VERBOSE: &str = "info,sharpsight=debug,sharpsight_media=debug,sharpsight_audio=debug,sharpsight_vfx=debug,\
                        sharpsight_cuda=debug,sharpsight_subs=debug";
 
-/// The player's log, in the settings folder: `sharpsight.log`, started afresh each run.
-/// None if it can't be made.
+/// The player's log, in the settings folder: `sharpsight.log`, started afresh each run,
+/// with the run before's kept as `sharpsight.old.log` (something that went wrong is often
+/// only told of after a restart). None if it can't be made.
 fn log_file() -> Option<std::fs::File> {
     let dir = settings::config_dir();
     std::fs::create_dir_all(&dir).ok()?;
-    let _ = std::fs::remove_file(dir.join("sharpsight.old.log"));
-    std::fs::File::create(dir.join("sharpsight.log")).ok()
+    let (log, old) = (dir.join("sharpsight.log"), dir.join("sharpsight.old.log"));
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(&log, &old);
+    std::fs::File::create(log).ok()
 }
 
 fn main() -> Result<()> {

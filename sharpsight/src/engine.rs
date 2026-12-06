@@ -453,6 +453,85 @@ struct Engine {
     /// Nothing's passed over till then: after the chain's built, playback carries on from
     /// the frame held up by it (see `Player::tick`), not from the clock.
     no_skip_till: Option<Instant>,
+    /// Whether the GPU's got much slower than it was.
+    slowdown: Slowdown,
+}
+
+/// Watches for the GPU's work taking many times what it did on this video with these
+/// settings, for seconds on end: once seen after switching away and back, with nothing
+/// changed. Either something else is busy on the GPU (it shares its time), or the memory
+/// the work's in was moved out of the GPU's while something else wanted it (which made
+/// again is put back). The GPU's things are made again, once a video, and the log says
+/// which it looks like.
+struct Slowdown {
+    /// Since the settings were last changed (or the chain rebuilt).
+    since: Instant,
+    /// The least a second's frames took, on average, since then (ms).
+    best: Option<f32>,
+    sum: f32,
+    count: u32,
+    window: Instant,
+    /// Seconds on end it's been slow.
+    slow_for: u32,
+    /// The GPU's things were made again then, and how long frames had taken before.
+    remade: Option<(Instant, f32)>,
+    /// Made again already for this video (not again: if it didn't help, it won't).
+    tried: bool,
+}
+
+impl Default for Slowdown {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { since: now, best: None, sum: 0.0, count: 0, window: now, slow_for: 0, remade: None, tried: false }
+    }
+}
+
+impl Slowdown {
+    /// Starts again (settings changed, or the chain rebuilt), remembering what was tried.
+    fn restart(&mut self) {
+        let (remade, tried) = (self.remade, self.tried);
+        *self = Self { remade, tried, ..Self::default() };
+    }
+
+    /// A frame took `ms` of the GPU, with `budget` ms for it, `now`. Whether to make the
+    /// GPU's things again now.
+    fn note(&mut self, ms: f32, budget: f32, now: Instant) -> bool {
+        // Not straight after a change (models loading, clocks rising).
+        if now.duration_since(self.since) < Duration::from_secs(2) {
+            self.window = now;
+            return false;
+        }
+        self.sum += ms;
+        self.count += 1;
+        if now.duration_since(self.window) < Duration::from_secs(1) {
+            return false;
+        }
+        let mean = self.sum / self.count.max(1) as f32;
+        (self.sum, self.count, self.window) = (0.0, 0, now);
+        if let Some((_, before)) = self.remade.take() {
+            if mean < before * 2.0 {
+                log::warn!("the GPU's back to speed after its things were made again: {mean:.1} ms a frame");
+            } else {
+                log::warn!(
+                    "still slow after the GPU's things were made again ({mean:.1} ms a frame, {before:.1} before):                      something else is likely busy on the GPU"
+                );
+            }
+        }
+        let best = *self.best.get_or_insert(mean);
+        self.best = Some(best.min(mean));
+        self.slow_for = if mean > best * 4.0 && mean > budget { self.slow_for + 1 } else { 0 };
+        if self.slow_for == 3 {
+            log::warn!(
+                "the GPU's slowed down: {mean:.1} ms a frame for 3 s, {best:.1} earlier with the same settings                  ({budget:.1} ms a frame to keep up)"
+            );
+            if !self.tried {
+                self.tried = true;
+                self.remade = Some((now, best));
+                return true;
+            }
+        }
+        false
+    }
 }
 
 enum Flow {
@@ -504,6 +583,7 @@ impl Engine {
             playhead: Arc::default(),
             skipped: 0,
             no_skip_till: None,
+            slowdown: Slowdown::default(),
         }
     }
 
@@ -529,16 +609,22 @@ impl Engine {
         match c {
             Command::Enhance(e) => {
                 self.enhance = e;
+                self.slowdown.restart();
             }
             Command::Target(w, h) => {
                 self.target = Some((w, h));
+                self.slowdown.restart();
             }
             Command::Compare(c) => {
                 self.compare = c;
+                self.slowdown.restart();
             }
             Command::Seek { secs, serial, before } => {
                 self.serial = serial;
                 self.last = None;
+                if let Some(f) = self.gpu.state.as_mut().and_then(|s| s.frame_gen.as_mut()) {
+                    f.at = None;
+                }
                 self.ended = false;
                 self.steps = 0;
                 self.forget_fields();
@@ -838,7 +924,14 @@ impl Engine {
             let slot = self.spare.pop().unwrap_or_default();
             let path = self.source.path();
             self.find_bars(&frame);
-            let run = Run { compare: self.compare, decode_ms, path, playing: self.playing && !is_refresh, frame_time };
+            let run = Run {
+                compare: self.compare,
+                decode_ms,
+                path,
+                playing: self.playing && !is_refresh,
+                frame_time,
+                after_skip: self.skipped > 0,
+            };
             crate::watch::engine(crate::watch::Step::Enhancing);
             let (slot, mut info, between, hidden) =
                 self.gpu.process(&frame, slot, &self.enhance, target, &run, &mut self.spare)?;
@@ -846,6 +939,24 @@ impl Engine {
             info.skipped = std::mem::take(&mut self.skipped);
             if info.rebuilt {
                 self.no_skip_till = Some(Instant::now() + Duration::from_millis(500));
+                self.slowdown.restart();
+            }
+            if run.playing {
+                let ms = info.stages.gpu_total() - info.stages.framegen.unwrap_or(0.0);
+                let budget = (frame_time / self.gpu.screen.speed.max(0.01)) as f32 * 1000.0;
+                if self.slowdown.note(ms, budget, Instant::now())
+                    && let Some(state) = self.gpu.state.take()
+                {
+                    match state.cuda.memory_info() {
+                        Ok((free, total)) => log::warn!(
+                            "making the GPU's things again; its memory: {} of {} MB free",
+                            free >> 20,
+                            total >> 20
+                        ),
+                        Err(e) => log::warn!("making the GPU's things again (its memory: {e:#})"),
+                    }
+                    drop(state);
+                }
             }
             if let Some(p) = std::env::var_os("SHARPSIGHT_DUMP_LUMA") {
                 crate::deint::dump_luma(&frame, std::path::Path::new(&p))?;
@@ -1037,28 +1148,39 @@ fn most_between(w: u32, h: u32) -> u32 {
 }
 
 /// Where in the gap between frames at `b` and `b + gap` to make in-betweens (0 to 1), for
-/// `rate` pictures a second of `fps` video, and whether the frame at the end's shown. A
-/// whole number for each frame: spread evenly over each gap (however long, with a variable
-/// frame rate). Otherwise, on an even grid of `rate` a second, which the video's own frames
-/// only sometimes fall on (24 fps at 60: one in two); those that don't aren't shown, so
-/// the motion's even, with no 3:2 judder.
-fn between_times(b: f64, gap: f64, rate: f64, fps: f64) -> (Vec<f64>, bool) {
-    if crate::settings::whole_multiple(rate, fps) {
+/// `rate` pictures a second of `fps` video, and whether the frame at the end's shown.
+///
+/// With a steady frame rate (`steady`) and a whole number for each frame: spread evenly
+/// over each gap. Otherwise, on an even grid of `rate` a second, which the video's own
+/// frames only sometimes fall on (24 fps at 60: one in two); those that don't aren't
+/// shown, so the motion's even, with no 3:2 judder. With a variable frame rate that's so
+/// even when they're whole (spread over a gap that's not the average, they'd fall between
+/// refreshes). No more than `most` a gap: a longer one's on a grid of every second tick, or
+/// third, and so on (each up two refreshes, or three), still even.
+fn between_times(b: f64, gap: f64, rate: f64, fps: f64, steady: bool, most: u32) -> (Vec<f64>, bool) {
+    if steady && crate::settings::whole_multiple(rate, fps) {
         let n = in_betweens(gap, rate, (rate / fps).round() as u32);
         return ((1..n).map(|k| k as f64 / n as f64).collect(), true);
     }
-    let tick = 1.0 / rate;
-    // A grid point this near a frame is the frame.
-    let near = 0.2 * tick;
-    let e = b + gap;
+    let ticks = (gap * rate).floor().max(1.0);
+    let tick = (ticks / f64::from(most.max(1))).ceil().max(1.0) / rate;
+    // A grid point less than a fifth of a tick from a frame is the frame. Each point's
+    // distances are worked out once, in ticks, so one's never both the frame and an
+    // in-between beside it (nor neither), and the end of one gap is the start of the next.
+    const NEAR: f64 = 0.2;
+    let (from, to) = (b / tick, (b + gap) / tick);
     let mut ts = Vec::new();
-    let mut m = ((b + near) / tick).ceil();
-    while m * tick <= e - near {
-        ts.push((m * tick - b) / gap);
-        m += 1.0;
+    let mut shown = false;
+    for m in (from.floor() as i64)..=(to.ceil() as i64) {
+        let m = m as f64;
+        let (after, before) = (m - from, to - m);
+        if before.abs() < NEAR {
+            shown = true;
+        } else if after >= NEAR && before >= NEAR {
+            ts.push((m * tick - b) / gap);
+        }
     }
-    let f = e / tick;
-    (ts, (f - f.round()).abs() * tick < near)
+    (ts, shown)
 }
 
 /// A scene cut between two small pictures of luma (one byte a pixel): in-betweens across it
@@ -1096,6 +1218,8 @@ struct Run {
     playing: bool,
     /// Seconds between the video's frames.
     frame_time: f64,
+    /// Frames were passed over just before this one (so the gap to the last is longer).
+    after_skip: bool,
 }
 
 /// Frame generation for one size, pixel format and quality, and the last two frames.
@@ -1108,6 +1232,9 @@ struct FrameGenPass {
     out: Plane,
     /// The time of the frame in `current`, if there's one.
     at: Option<f64>,
+    /// The gaps between frames have differed from the average: a variable frame rate,
+    /// whose in-betweens all go on an even grid.
+    variable: bool,
 }
 
 /// A small picture of each frame, for finding cuts: made on the GPU, copied back, and the
@@ -1747,19 +1874,40 @@ impl Gpu {
                     f.current.copy_from(last, &stream)?;
                     let before = f.at.replace(frame.pts);
                     let gap = before.map(|b| frame.pts - b);
-                    // Only between frames that follow each other (not across a seek), and
-                    // as many as fit this gap: with a variable frame rate, gaps differ.
+                    // Only between frames that follow each other (a seek forgets the last),
+                    // and as many as fit this gap: with a variable frame rate, gaps differ.
                     if cut {
                         g.cuts.cuts += 1;
                     }
+                    if let Some(gap) = gap
+                        && !run.after_skip
+                        && !f.variable
+                        && gap > 0.0
+                        && gap < 0.5
+                        && (gap / run.frame_time - 1.0).abs() > 0.1
+                    {
+                        log::debug!(
+                            "frame generation: a gap of {:.1} ms, the average's {:.1}: a variable frame rate",
+                            gap * 1000.0,
+                            run.frame_time * 1000.0
+                        );
+                        f.variable = true;
+                    }
+                    // A long gap's still a gap, with a variable frame rate (a phone's in the
+                    // dark, a screen recording's while nothing moves); otherwise it's frames
+                    // passed over.
+                    let longest = if f.variable { 0.5 } else { (run.frame_time * 2.5).max(0.1) };
+                    // Nor after frames were passed over for being late: making more would
+                    // only put it further behind.
                     if run.playing
                         && !compare
                         && !cut
+                        && !run.after_skip
                         && let (Some(b), Some(gap)) = (before, gap)
                         && gap > 0.0
-                        && gap < (run.frame_time * 2.5).max(0.1)
+                        && gap < longest
                     {
-                        let (times, shown) = between_times(b, gap, rate, fps);
+                        let (times, shown) = between_times(b, gap, rate, fps, !f.variable, most);
                         hidden = !shown && !times.is_empty();
                         for t in times {
                             f.effect.run_at(t as f32)?;
@@ -1915,7 +2063,7 @@ fn build_frame_gen(
     let (previous, current, out) = (plane()?, plane()?, plane()?);
     let effect = FrameGen::new(sdk, previous.view(sdk)?, current.view(sdk)?, out.view(sdk)?, quality, stream.clone())
         .with_context(|| format!("starting frame generation at {w}x{h}"))?;
-    Ok(FrameGenPass { key, effect, previous, current, out, at: None })
+    Ok(FrameGenPass { key, effect, previous, current, out, at: None, variable: false })
 }
 
 fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: ChainKey, e: &Enhance) -> Result<Chain> {
@@ -2069,7 +2217,7 @@ mod tests {
         let mut shown = Vec::new();
         for i in 0..5 {
             let b = i as f64 * gap;
-            let (ts, real) = between_times(b, gap, 60.0, fps);
+            let (ts, real) = between_times(b, gap, 60.0, fps, true, 20);
             shown.extend(ts.iter().map(|t| b + gap * t));
             if real {
                 shown.push(b + gap);
@@ -2080,8 +2228,66 @@ mod tests {
             assert!((t - (k + 1) as f64 / 60.0).abs() < 1e-9, "{k}: {t}");
         }
         // A whole multiple: even over each gap, every frame shown.
-        let (ts, real) = between_times(0.0, 1.0 / 30.0, 60.0, 30.0);
+        let (ts, real) = between_times(0.0, 1.0 / 30.0, 60.0, 30.0, true, 20);
         assert_eq!((ts, real), (vec![0.5], true));
+    }
+
+    #[test]
+    fn a_gpu_slowed_down_is_made_again_once() {
+        let mut w = Slowdown::default();
+        let t0 = w.since;
+        let mut remade = Vec::new();
+        // 60 frames a second: 3 ms each for 10 s, then 150 ms (with 16.7 to keep up).
+        for i in 0..60 * 30 {
+            let at = t0 + Duration::from_secs_f64(i as f64 / 60.0);
+            let ms = if i < 60 * 10 { 3.0 } else { 150.0 };
+            if w.note(ms, 16.7, at) {
+                remade.push(i / 60);
+            }
+        }
+        // Three seconds or so after it slowed (where its seconds fall), and not again.
+        assert!(remade.len() == 1 && (12..=13).contains(&remade[0]), "{remade:?}");
+
+        // Slower but still keeping up (heavier settings, say): left be.
+        let mut w = Slowdown::default();
+        let t0 = w.since;
+        let hit = (0..60 * 20).any(|i| {
+            let at = t0 + Duration::from_secs_f64(i as f64 / 60.0);
+            w.note(if i < 60 * 8 { 2.0 } else { 12.0 }, 16.7, at)
+        });
+        assert!(!hit);
+    }
+
+    #[test]
+    fn a_variable_frame_rate_goes_on_the_refresh_grid() {
+        // Averaging 30 fps on 60 Hz (a whole two), but with gaps from 20 to 200 ms: every
+        // picture lands on a refresh, not spread over each gap.
+        let gaps = [0.02, 0.05, 0.033, 0.2, 0.041, 0.1, 0.017];
+        let mut b = 0.0;
+        let mut shown = Vec::new();
+        for gap in gaps {
+            let (ts, real) = between_times(b, gap, 60.0, 30.0, false, 20);
+            shown.extend(ts.iter().map(|t| b + gap * t));
+            if real {
+                shown.push(b + gap);
+            }
+            b += gap;
+        }
+        for t in &shown {
+            let k = t * 60.0;
+            assert!((k - k.round()).abs() < 0.2 + 1e-9, "{t} is off the grid");
+        }
+        // And every refresh from the first to the last has its picture.
+        let ks: Vec<i64> = shown.iter().map(|t| (t * 60.0).round() as i64).collect();
+        assert!(ks.windows(2).all(|w| w[1] == w[0] + 1), "{ks:?}");
+
+        // A long gap with room for few: on a grid of every third tick, evenly.
+        let (ts, _) = between_times(0.0, 0.2, 60.0, 30.0, false, 4);
+        assert_eq!(ts.len(), 3);
+        let at: Vec<f64> = ts.iter().map(|t| t * 0.2 * 60.0).collect();
+        for (i, k) in at.iter().enumerate() {
+            assert!((k - 3.0 * (i + 1) as f64).abs() < 1e-9, "{at:?}");
+        }
     }
 
     #[test]
