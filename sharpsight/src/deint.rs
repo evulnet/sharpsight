@@ -42,6 +42,14 @@ const WATCHED_MATCHED: usize = 6;
 /// Pictures flagged progressive are watched for combing up to this tall (interlaced
 /// video's no taller than 1080 lines).
 const WATCHED_HEIGHT: u32 = 1088;
+/// ...and up to this frame rate: interlaced video stored as progressive frames is 25 or
+/// 29.97 of them a second. Faster, the pictures are too close in time for weaving with a
+/// neighbour to comb much more than weaving as they are, so detail passes for combing.
+const WATCHED_FPS: f64 = 31.0;
+/// Watched, a picture's taken as combed only where woven with a neighbour's field it combs
+/// less than this many times as much as woven as it is (shot interlaced, about as much;
+/// progressive detail that moves a little, 1.3 times as much and more).
+const WATCHED_RATIO: f64 = 1.3;
 
 /// A picture's planes in GPU memory of ours, laid out as `layout` says.
 pub struct FrameBuf {
@@ -250,7 +258,7 @@ impl Fields {
             DeintMode::Always => true,
             DeintMode::Auto => {
                 self.interlaced_seen |= pic.interlaced;
-                self.interlaced_seen || (s.detect_combing && pic.layout.height <= WATCHED_HEIGHT)
+                self.interlaced_seen || (s.detect_combing && pic.layout.height <= WATCHED_HEIGHT && fps <= WATCHED_FPS)
             }
         };
         self.watching = s.mode == DeintMode::Auto && !self.interlaced_seen;
@@ -435,6 +443,8 @@ impl Fields {
             .unwrap_or((Match::Current, tc));
         let (rep_p, rep_n) = (prev != cur && repeat(other_p), next != cur && repeat(other_n));
         let class = classify(tc, tp, tn, rep_p, rep_n, f64::from(luma.width) * f64::from(luma.height));
+        let class = if self.watching { watched(class, tc, tp, tn) } else { class };
+        log::trace!("fields: combed {tc} woven, {tp} with the previous, {tn} with the next: {class:?}");
         if class == Class::Clean {
             self.floor = Some(self.floor.map_or(tc, |f| f * 0.7 + tc * 0.3));
         }
@@ -740,6 +750,11 @@ fn classify(tc: f64, tp: f64, tn: f64, rep_p: bool, rep_n: bool, area: f64) -> C
     Class::Combed
 }
 
+/// A picture flagged progressive's class (from [`classify`]): combed only where it's clear.
+fn watched(class: Class, tc: f64, tp: f64, tn: f64) -> Class {
+    if class == Class::Combed && tp.min(tn) >= WATCHED_RATIO * tc { Class::Still } else { class }
+}
+
 /// One field of a plane, as a plane of its own (every other row).
 fn field_shape(s: Shape, parity: Parity) -> Shape {
     let rows = match parity {
@@ -770,6 +785,16 @@ mod tests {
         assert_eq!(classify(6333.0, 6989.0, 17043.0, false, false, area), Class::Combed);
         assert_eq!(classify(5882.0, 8076.0, 16024.0, false, false, area), Class::Combed);
         assert_eq!(classify(3000.0, 3100.0, 3050.0, false, false, area), Class::Still);
+        // Flagged progressive: shot interlaced, still combed; progressive detail moving a
+        // little (a slow pan, at 60p), not.
+        assert_eq!(
+            watched(classify(45300.0, 45100.0, 46000.0, false, false, area), 45300.0, 45100.0, 46000.0),
+            Class::Combed
+        );
+        assert_eq!(
+            watched(classify(19800.0, 31900.0, 32100.0, false, false, area), 19800.0, 31900.0, 32100.0),
+            Class::Still
+        );
         // The first picture of interlaced video.
         assert_eq!(classify(10046.0, f64::INFINITY, 23985.0, false, false, area), Class::Still);
     }
