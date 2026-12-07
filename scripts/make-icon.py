@@ -1,5 +1,6 @@
 """Draws Sharpsight's icon: a play triangle on a deep blue-to-teal tile, with a spark for
-the enhancing. Writes sharpsight/assets/icon.png (256) and icon.ico (16 to 256).
+the enhancing. Writes sharpsight/assets/icon.png (256) and icon.ico (16 to 256), and the Store's logos
+(packaging/msix/store/store-logo-300.png and -1080.png).
 Run from the repo root: python3 scripts/make-icon.py"""
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -43,5 +44,8 @@ img = draw()
 img.resize((256, 256), Image.LANCZOS).save("sharpsight/assets/icon.png")
 img.resize((256, 256), Image.LANCZOS).save(
     "sharpsight/assets/icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+# The Microsoft Store's logos (1:1 box art), from the full-size drawing.
+for side in (300, 1080):
+    img.resize((side, side), Image.LANCZOS).save(f"packaging/msix/store/store-logo-{side}.png")
 img.resize((64, 64), Image.LANCZOS).save("/tmp/occl/icon64.png")
 img.resize((16, 16), Image.LANCZOS).resize((64, 64), Image.NEAREST).save("/tmp/occl/icon16.png")

@@ -46,6 +46,9 @@ under NVIDIA's licence, the first time you set VSR up.
 
 Sharpsight is free and open source (MIT or Apache-2.0): github.com/evulnet/sharpsight
 
+Screenshots: Tears of Steel, Big Buck Bunny and Sintel (CC BY 3.0, © Blender Foundation,
+www.blender.org).
+
 ## Features
 
 - RTX Video Super Resolution on every video, even at its own size
@@ -70,9 +73,18 @@ Sharpsight is free and open source (MIT or Apache-2.0): github.com/evulnet/sharp
 
 ## Images
 
-Screenshots (Desktop, PNG, 1366x768 or larger) still to make, with videos we have the
-rights to (the Blender open movies): the player with the panel, the before/after wipe,
-and the performance readout.
+In `packaging/msix/store/`, ready to upload:
+
+| File | Where |
+|---|---|
+| `screenshot-1.png` | Screenshots, Desktop: the before/after wipe (*Tears of Steel*) |
+| `screenshot-2.png` | Screenshots, Desktop: 60p with the panel's readouts (*Big Buck Bunny*) |
+| `screenshot-3.png` | Screenshots, Desktop: *Sintel* |
+| `store-logo-300.png`, `store-logo-1080.png` | Store logos, 1:1 box art; made by `scripts/make-icon.py` |
+
+The screenshots are `sharpsight screenshot` (offscreen, default settings) at 1920x1080,
+of the Blender Foundation's open movies (CC BY 3.0, © Blender Foundation,
+www.blender.org). Credit them in the description if Partner Center's caption allows it.
 
 ## Submission notes (for certification)
 
