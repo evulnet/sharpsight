@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "sharpsight"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "ash",
@@ -2683,7 +2683,7 @@ dependencies = [
 
 [[package]]
 name = "sharpsight-audio"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "cc",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "sharpsight-cuda"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "libloading",
@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "sharpsight-media"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "cc",
@@ -2718,7 +2718,7 @@ dependencies = [
 
 [[package]]
 name = "sharpsight-subs"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "libloading",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "sharpsight-vfx"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "hmac-sha256",
