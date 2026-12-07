@@ -332,6 +332,9 @@ pub struct Ui {
     sent_crop: Option<bool>,
     /// Playing the playlist through: where it's up to.
     list: Option<crate::playlist::Cursor>,
+    /// Subtitles picked by hand while playing the playlist through (as remembered for a
+    /// folder): kept for the rest of the list, whatever folders its videos are in.
+    list_subs: Option<String>,
     /// The video's ended, and the playlist goes on to the next.
     list_ended: bool,
     /// The sound clock's last position, and when it got there (to tell it's stopped).
@@ -729,6 +732,7 @@ impl Ui {
             pending_shot: Default::default(),
             sent_crop: None,
             list: None,
+            list_subs: None,
             list_ended: false,
             sound_seen: None,
             region: None,
@@ -842,7 +846,15 @@ impl Ui {
         ) {
             Ok((s, demuxer)) => {
                 let tracks = Tracks::new(demuxer.info(), path, s.start_time());
-                let folder = self.settings.folder_choice(path);
+                // Playing on through the playlist, its pick comes before the folder's.
+                if self.list.is_none() {
+                    self.list_subs = None;
+                }
+                let mut choice = self.settings.folder_choice(path).cloned();
+                if let Some(l) = &self.list_subs {
+                    choice.get_or_insert_default().subtitles = Some(l.clone());
+                }
+                let folder = choice.as_ref();
                 let audio_track = tracks.choose_audio(&self.settings.audio_languages, folder);
                 let audio_lang = audio_track.and_then(|i| tracks.audio[i].language.as_ref());
                 let sub_track = tracks.choose_subtitles(
@@ -995,7 +1007,8 @@ impl Ui {
         }
     }
 
-    /// Shows subtitle track `track` (None: none), remembering the choice for the folder.
+    /// Shows subtitle track `track` (None: none), remembering the choice when `by_hand`: for
+    /// the folder, and for the rest of the playlist when playing it through.
     fn select_subtitles(&mut self, track: Option<usize>, by_hand: bool) {
         let Some(m) = &mut self.media else { return };
         let track = track.filter(|&i| i < m.tracks.subtitles.len());
@@ -1003,12 +1016,13 @@ impl Ui {
         m.subs.show(track.map(|i| &m.tracks.subtitles[i]), false, &self.settings.subtitles);
         if by_hand {
             let lang = match track {
-                None => Some("off".to_string()),
-                Some(i) => m.tracks.subtitles[i].language.as_ref().map(|l| l.code.to_string()),
+                None => "off".to_string(),
+                Some(i) => m.tracks.subtitles[i].language.as_ref().map_or("on".to_string(), |l| l.code.to_string()),
             };
-            if lang.is_some() {
-                self.settings.remember(&m.path, None, lang);
+            if self.list.is_some() {
+                self.list_subs = Some(lang.clone());
             }
+            self.settings.remember(&m.path, None, Some(lang));
         }
     }
 

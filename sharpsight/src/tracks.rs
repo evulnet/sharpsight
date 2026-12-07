@@ -74,7 +74,8 @@ pub enum SubMode {
 pub struct FolderChoice {
     /// The sound's language.
     pub audio: Option<String>,
-    /// The subtitles' language, or "off".
+    /// The subtitles' language, "off", or "on" (a track with no language: shown,
+    /// whatever it's in).
     pub subtitles: Option<String>,
     /// For forgetting the oldest.
     pub used: u64,
@@ -142,6 +143,16 @@ impl Tracks {
         };
         match folder.and_then(|f| f.subtitles.as_deref()) {
             Some("off") => return forced(),
+            Some("on") => {
+                // A track with no language was picked: one like it, else the file's
+                // default, else the first (not forced, all three).
+                if let Some(i) = position(subs, |t| !t.forced && t.language.is_none())
+                    .or(position(subs, |t| !t.forced && t.default))
+                    .or(position(subs, |t| !t.forced))
+                {
+                    return Some(i);
+                }
+            }
             Some(l) => {
                 if let Some(code) = language::normalize(l)
                     && let Some(i) = full(&[code])
@@ -334,6 +345,23 @@ mod tests {
         assert_eq!(tracks.choose_subtitles(&prefs(&["en"]), SubMode::Always, ja.as_ref(), Some(&off)), None);
         let fr = FolderChoice { subtitles: Some("fr".into()), ..Default::default() };
         assert_eq!(tracks.choose_subtitles(&prefs(&["en"]), SubMode::Off, ja.as_ref(), Some(&fr)), Some(2));
+    }
+
+    #[test]
+    fn subtitles_with_no_language() {
+        let subs = vec![t(Some("eng"), true, false), t(Some("eng"), false, false), t(None, false, false)];
+        let tracks = Tracks { subtitles: subs, ..Default::default() };
+        let en = language::normalize("en");
+        let on = FolderChoice { subtitles: Some("on".into()), ..Default::default() };
+        // Picked before: shown even with the sound in a language that's read.
+        assert_eq!(tracks.choose_subtitles(&prefs(&["en"]), SubMode::Auto, en.as_ref(), Some(&on)), Some(2));
+        // None without a language here: a full track anyway.
+        let labelled =
+            Tracks { subtitles: vec![t(Some("eng"), true, false), t(Some("eng"), false, false)], ..Default::default() };
+        assert_eq!(labelled.choose_subtitles(&prefs(&["en"]), SubMode::Off, en.as_ref(), Some(&on)), Some(1));
+        // Nothing but forced: as Auto would.
+        let forced = Tracks { subtitles: vec![t(Some("eng"), true, false)], ..Default::default() };
+        assert_eq!(forced.choose_subtitles(&prefs(&["en"]), SubMode::Auto, en.as_ref(), Some(&on)), Some(0));
     }
 
     #[test]
