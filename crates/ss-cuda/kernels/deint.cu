@@ -14,6 +14,14 @@
 // (found by `mc_search`), so moving detail is filled in from them as still detail is,
 // rather than interpolated within the field; where the motion's wrong, the same checks
 // fall back to interpolating.
+//
+// Where things move, the interpolation within the field is by default a small trained
+// network rather than the edge search: a gated mixture of 16 linear experts over a window
+// of the field (`learned`, weights in deint_nn.h). With motion vectors, a second network
+// (`learned_t`, deint_nnt.h) fills the moving lines in instead, from the field and from the
+// fields one and two either side, moved along the motion; it learns where to trust the
+// motion and where not, so it covers both the interpolation and motion compensation. Both
+// were trained on progressive frames made interlaced (scripts/deint-train/).
 
 // One plane of three successive frames (all at the same pitch), and the output.
 struct Field {
@@ -31,7 +39,10 @@ struct Field {
     // block in rows `vstride` blocks long, dx in half samples, dy in rows, even (0: none).
     unsigned long long vectors;
     int vstride;
-    int pad2_;
+    int learned;  // where things move, rows are filled in by the trained interpolator (1; 2:
+                  // and taken over motion compensation off from it), not along edges; 3: by
+                  // the temporal network (from the fields either side too), instead of all that,
+                  // where there's motion compensation (else as 1)
 };
 
 __device__ __forceinline__ int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -166,14 +177,204 @@ __device__ bool along_edge(const Field& f, int x, int ym3, int ym1, int yp1, int
     return true;
 }
 
+#include "deint_nn.h"
+
+// The trained interpolator (train_deint.py): the missing sample at (x, y) from a window of
+// the field's rows around it, NN_ROWS high and NN_COLS across, taken to its own mean and
+// contrast first (so it's the same at any brightness and bit depth).
+__device__ float learned(const Field& f, int x, int y) {
+    int h = f.height, p = f.pitch, b = f.bytes, w = f.width, s = f.step ? f.step : 1;
+    int lo = x & (s - 1), hi = w - s + lo;
+    float unit = 255.0f / f.maxv;
+    int rows[NN_ROWS];
+#pragma unroll
+    for (int r = 0; r < NN_ROWS; r++) rows[r] = keep_in(y + 2 * r - NN_ROWS + 1, h);
+    float sum = 0.0f, sq = 0.0f;
+#pragma unroll
+    for (int r = 0; r < NN_ROWS; r++) {
+#pragma unroll
+        for (int c = 0; c < NN_COLS; c++) {
+            float v = at(f.cur, p, b, clampi(x + (c - NN_COLS / 2) * s, lo, hi), rows[r]) * unit;
+            sum += v;
+            sq += v * v;
+        }
+    }
+    const float n = NN_ROWS * NN_COLS;
+    float mean = sum / n;
+    float sd = sqrtf(fmaxf(sq / n - mean * mean, 0.0f) + 1.0f), inv = 1.0f / sd;
+#if NN_KIND_MOE
+    float hid[NN_HIDDEN], pred[NN_EXPERTS];
+#pragma unroll
+    for (int j = 0; j < NN_HIDDEN; j++) hid[j] = nn_g1_bias[j];
+#pragma unroll
+    for (int k = 0; k < NN_EXPERTS; k++) pred[k] = nn_pred_bias[k];
+#pragma unroll
+    for (int r = 0; r < NN_ROWS; r++) {
+#pragma unroll
+        for (int c = 0; c < NN_COLS; c++) {
+            float z = (at(f.cur, p, b, clampi(x + (c - NN_COLS / 2) * s, lo, hi), rows[r]) * unit - mean) * inv;
+            int i = r * NN_COLS + c;
+#pragma unroll
+            for (int j = 0; j < NN_HIDDEN; j++) hid[j] += z * nn_g1_weight[i * NN_HIDDEN + j];
+#pragma unroll
+            for (int k = 0; k < NN_EXPERTS; k++) pred[k] += z * nn_pred_weight[i * NN_EXPERTS + k];
+        }
+    }
+    float gate[NN_EXPERTS], top = -1e30f;
+#pragma unroll
+    for (int k = 0; k < NN_EXPERTS; k++) {
+        float g = nn_g2_bias[k];
+#pragma unroll
+        for (int j = 0; j < NN_HIDDEN; j++) g += fmaxf(hid[j], 0.0f) * nn_g2_weight[j * NN_EXPERTS + k];
+        gate[k] = g;
+        top = fmaxf(top, g);
+    }
+    float num = 0.0f, den = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NN_EXPERTS; k++) {
+        float e = __expf(gate[k] - top);
+        num += e * pred[k];
+        den += e;
+    }
+    float o = num / den;
+#else
+    float h1[NN_HIDDEN];
+#pragma unroll
+    for (int j = 0; j < NN_HIDDEN; j++) h1[j] = nn_l1_bias[j];
+#pragma unroll
+    for (int r = 0; r < NN_ROWS; r++) {
+#pragma unroll
+        for (int c = 0; c < NN_COLS; c++) {
+            float z = (at(f.cur, p, b, clampi(x + (c - NN_COLS / 2) * s, lo, hi), rows[r]) * unit - mean) * inv;
+            int i = r * NN_COLS + c;
+#pragma unroll
+            for (int j = 0; j < NN_HIDDEN; j++) h1[j] += z * nn_l1_weight[i * NN_HIDDEN + j];
+        }
+    }
+    float o = nn_l3_bias[0];
+#pragma unroll
+    for (int k = 0; k < NN_HIDDEN; k++) {
+        float g = nn_l2_bias[k];
+#pragma unroll
+        for (int j = 0; j < NN_HIDDEN; j++) g += fmaxf(h1[j], 0.0f) * nn_l2_weight[j * NN_HIDDEN + k];
+        o += fmaxf(g, 0.0f) * nn_l3_weight[k];
+    }
+#endif
+    return (mean + sd * o) / unit;
+}
+
+#include "deint_nnt.h"
+
+// The temporal network (train_deint_t.py): the missing sample at (x, y) from the field's own
+// rows around it and from the fields either side in time, moved along the block's motion
+// (dx half samples, dy rows) and unmoved, all taken to the field's window's own mean and
+// contrast.
+__device__ float learned_t(const Field& f, int x, int y, unsigned long long prev2, unsigned long long next2, int dx, int dy) {
+    int h = f.height, p = f.pitch, b = f.bytes, w = f.width;
+    float unit = 255.0f / f.maxv;
+    float sum = 0.0f, sq = 0.0f;
+#pragma unroll
+    for (int r = 0; r < NNT_SROWS; r++) {
+        int yr = keep_in(y + 2 * r - NNT_SROWS + 1, h);
+#pragma unroll
+        for (int c = 0; c < NNT_SCOLS; c++) {
+            float v = at(f.cur, p, b, clampi(x + c - NNT_SCOLS / 2, 0, w - 1), yr) * unit;
+            sum += v;
+            sq += v * v;
+        }
+    }
+    const float n = NNT_SROWS * NNT_SCOLS;
+    float mean = sum / n;
+    float sd = sqrtf(fmaxf(sq / n - mean * mean, 0.0f) + 1.0f), inv = 1.0f / sd;
+    float hid[NNT_HIDDEN], pred[NNT_EXPERTS];
+#pragma unroll
+    for (int j = 0; j < NNT_HIDDEN; j++) hid[j] = nnt_g1_bias[j];
+#pragma unroll
+    for (int k = 0; k < NNT_EXPERTS; k++) pred[k] = nnt_pred_bias[k];
+    // Input i's sample (raw), into the first layer and the experts.
+#define FEED(i, raw)                                                                           \
+    {                                                                                          \
+        float z = ((raw) * unit - mean) * inv;                                                 \
+        _Pragma("unroll") for (int j = 0; j < NNT_HIDDEN; j++) hid[j] += z * nnt_g1_weight[(i) * NNT_HIDDEN + j]; \
+        _Pragma("unroll") for (int k = 0; k < NNT_EXPERTS; k++) pred[k] += z * nnt_pred_weight[(i) * NNT_EXPERTS + k]; \
+    }
+#pragma unroll
+    for (int r = 0; r < NNT_SROWS; r++) {
+        int yr = keep_in(y + 2 * r - NNT_SROWS + 1, h);
+#pragma unroll
+        for (int c = 0; c < NNT_SCOLS; c++)
+            FEED(r * NNT_SCOLS + c, at(f.cur, p, b, clampi(x + c - NNT_SCOLS / 2, 0, w - 1), yr));
+    }
+    const int t0 = NNT_SROWS * NNT_SCOLS, t1 = t0 + NNT_TROWS * NNT_TCOLS, z0 = t1 + NNT_TROWS * NNT_TCOLS,
+              z1 = z0 + NNT_ZROWS * NNT_ZCOLS;
+#pragma unroll
+    for (int r = 0; r < NNT_TROWS; r++) {
+        int rp = keep_in(y - dy + 2 * (r - NNT_TROWS / 2), h), rn = keep_in(y + dy + 2 * (r - NNT_TROWS / 2), h);
+#pragma unroll
+        for (int c = 0; c < NNT_TCOLS; c++) {
+            int k2 = 2 * (c - NNT_TCOLS / 2);
+            FEED(t0 + r * NNT_TCOLS + c, half_at(prev2, p, b, w, 2 * x - dx + k2, rp));
+            FEED(t1 + r * NNT_TCOLS + c, half_at(next2, p, b, w, 2 * x + dx + k2, rn));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NNT_ZROWS; r++) {
+        int yr = keep_in(y + 2 * (r - NNT_ZROWS / 2), h);
+#pragma unroll
+        for (int c = 0; c < NNT_ZCOLS; c++) {
+            int xc = clampi(x + c - NNT_ZCOLS / 2, 0, w - 1);
+            FEED(z0 + r * NNT_ZCOLS + c, at(prev2, p, b, xc, yr));
+            FEED(z1 + r * NNT_ZCOLS + c, at(next2, p, b, xc, yr));
+        }
+    }
+    // The frames either side: this field's rows two fields away, moved twice as far (dx in
+    // whole samples), which tell motion that's right from a repeating pattern's wrong match.
+    const int q0 = z1 + NNT_ZROWS * NNT_ZCOLS, q1 = q0 + NNT_QROWS * NNT_QCOLS;
+#pragma unroll
+    for (int r = 0; r < NNT_QROWS; r++) {
+        int rp = keep_in(y - 2 * dy + 2 * r - 1, h), rn = keep_in(y + 2 * dy + 2 * r - 1, h);
+#pragma unroll
+        for (int c = 0; c < NNT_QCOLS; c++) {
+            int k = c - NNT_QCOLS / 2;
+            FEED(q0 + r * NNT_QCOLS + c, at(f.prev, p, b, clampi(x - dx + k, 0, w - 1), rp));
+            FEED(q1 + r * NNT_QCOLS + c, at(f.next, p, b, clampi(x + dx + k, 0, w - 1), rn));
+        }
+    }
+#undef FEED
+    float gate[NNT_EXPERTS], top = -1e30f;
+#pragma unroll
+    for (int k = 0; k < NNT_EXPERTS; k++) {
+        float g = nnt_g2_bias[k];
+#pragma unroll
+        for (int j = 0; j < NNT_HIDDEN; j++) g += fmaxf(hid[j], 0.0f) * nnt_g2_weight[j * NNT_EXPERTS + k];
+        gate[k] = g;
+        top = fmaxf(top, g);
+    }
+    float num = 0.0f, den = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NNT_EXPERTS; k++) {
+        float e = __expf(gate[k] - top);
+        num += e * pred[k];
+        den += e;
+    }
+    return (mean + sd * (num / den)) / unit;
+}
+
+// A thread to a column of a pair of rows (launched half the height): the kept row's sample
+// copied, the missing row's filled in, so a warp's threads all do the same.
 extern "C" __global__ void bwdif(Field f) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= f.width || y >= f.height) return;
+    int x = blockIdx.x * blockDim.x + threadIdx.x, pair = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= f.width) return;
+    int kept = 2 * pair + f.parity, y = 2 * pair + 1 - f.parity;
+    if (kept < f.height) {
+        unsigned char* krow = (unsigned char*)f.out + (long long)kept * f.pitch;
+        if (f.bytes == 1) krow[x] = __ldg((const unsigned char*)f.cur + (long long)kept * f.pitch + x);
+        else ((unsigned short*)krow)[x] = __ldg((const unsigned short*)((const unsigned char*)f.cur + (long long)kept * f.pitch) + x);
+    }
+    if (y >= f.height) return;
     unsigned char* orow = (unsigned char*)f.out + (long long)y * f.pitch;
     float v;
-    if ((y & 1) == f.parity) {
-        v = at(f.cur, f.pitch, f.bytes, x, y);
-    } else {
+    {
         int h = f.height, p = f.pitch, b = f.bytes, w = f.width;
         // This block's motion a field (none without vectors).
         int dx = 0, dy = 0;
@@ -209,6 +410,8 @@ extern "C" __global__ void bwdif(Field f) {
         float diff = fmaxf(td0 * 0.5f, fmaxf(td1, td2));
         if (diff == 0.0f) {
             v = d;
+        } else if (f.learned == 3 && f.vectors) {
+            v = learned_t(f, x, y, prev2, next2, dx, dy);
         } else {
             float pm2 = half_at(prev2, p, b, w, x1p, y1pm2), nm2 = half_at(next2, p, b, w, x1n, y1nm2);
             float pp2 = half_at(prev2, p, b, w, x1p, y1pp2), np2 = half_at(next2, p, b, w, x1n, y1np2);
@@ -219,7 +422,14 @@ extern "C" __global__ void bwdif(Field f) {
             float cm3 = at(f.cur, p, b, x, ym3), cp3 = at(f.cur, p, b, x, yp3);
             float interp;
             Edge edge;
-            bool on_edge = f.step && along_edge(f, x, ym3, ym1, yp1, yp3, &edge);
+            bool on_edge;
+            if (f.learned) {
+                edge.v = edge.lo = edge.hi = learned(f, x, y);
+                edge.sure = f.learned == 2;
+                on_edge = true;
+            } else {
+                on_edge = f.step && along_edge(f, x, ym3, ym1, yp1, yp3, &edge);
+            }
             if (on_edge) {
                 interp = edge.v;
             } else if (fabsf(c - e) > td0) {

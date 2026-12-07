@@ -596,6 +596,10 @@ impl Fields {
         // (SHARPSIGHT_NO_EDGES: straight up and down only, for comparing.)
         static EDGES: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("SHARPSIGHT_NO_EDGES").is_none());
+        // (SHARPSIGHT_LEARNED=0, 1 or 2: luma along edges, or by the trained interpolator without or with its say over motion compensation, not the temporal network; for comparing.)
+        static LEARNED: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+            std::env::var("SHARPSIGHT_LEARNED").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+        });
         for (i, shape) in cur.shapes().into_iter().enumerate() {
             // Interleaved chroma's U and V alternate along the row.
             let edge_step = match (*EDGES, i > 0 && cur.layout.interleaved) {
@@ -624,6 +628,7 @@ impl Fields {
                     first,
                     motion,
                     edge_step,
+                    if i == 0 { *LEARNED } else { 0 },
                 )?;
             }
         }

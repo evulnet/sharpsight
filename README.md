@@ -23,6 +23,15 @@ best. Sharpsight is built around it.
   whole sets of settings: switch between them from a drop-down, and each video remembers
   the profile it was played with (a new one gets the last one used). A before/after wipe,
   and a key you hold to see the original, show what each setting changes.
+- **Deinterlacing by a neural network of its own.** Interlaced video (TV recordings,
+  DVDs, camcorder footage) is deinterlaced on the GPU, automatically, by a small network
+  trained for the job. Where the picture moves, it rebuilds each missing line from the
+  field itself and from the fields either side, lined up along the motion. So hair, hands
+  and moving edges stay clean instead of breaking into staircases, and fences, blinds and
+  stripes don't break up. Still areas keep their full detail. It comes before VSR, so the
+  upscaler starts from a clean picture. On test clips scored against their progressive
+  originals, it beats FFmpeg's bwdif by 0.8 to 7 dB, the most on moving diagonal stripes.
+  Film sent as interlaced video is put back together frame by frame (inverse telecine).
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to
@@ -58,8 +67,8 @@ best. Sharpsight is built around it.
   changes, playback carries on and the sound comes back on the new device.
 - **No set-up.** There are no codec packs, filter chains or renderer menus. FFmpeg (LGPL)
   ships inside, and subtitles (including styled ASS with embedded fonts) render with
-  libass. Deinterlacing, inverse telecine and black-bar detection happen automatically,
-  and phone video stored on its side plays upright.
+  libass. Deinterlacing and black-bar detection happen automatically, and phone video
+  stored on its side plays upright.
 - **HDR handled properly.** HDR10 video goes out as HDR on an HDR display, and is tone
   mapped on an SDR one. TrueHDR can turn SDR video into HDR for an HDR display. In full
   screen the display can switch to a refresh rate that fits the video (23.976 fps at
@@ -91,3 +100,7 @@ the zip and the installer.
 
 MIT or Apache-2.0, at your option. The third-party components shipped with it are listed
 in `THIRD-PARTY.txt` in the package.
+
+The deinterlacing networks were trained, with `scripts/deint-train/`, on frames from the
+Blender Foundation's open movies *Sintel*, *Tears of Steel* and *Big Buck Bunny*
+(CC BY 3.0, © Blender Foundation, www.blender.org), plus generated patterns.

@@ -53,7 +53,7 @@ struct FieldArgs {
     step: i32,
     vectors: u64,
     vstride: i32,
-    pad2: i32,
+    learned: i32,
 }
 
 #[repr(C)]
@@ -118,7 +118,8 @@ impl Deint {
     /// filled in from it and from `prev` and `next` (the frames either side). `first`: the
     /// field is `cur`'s earlier one. `edge_step`: where things move, rows are filled in along
     /// edges (not only straight up and down), comparing samples this far apart (1, or 2 for
-    /// interleaved chroma); 0 doesn't.
+    /// interleaved chroma); 0 doesn't. `learned`: they're filled in by the trained
+    /// interpolator instead (1; 2: and it's taken over motion compensation that's off from it).
     ///
     /// # Safety
     /// All four must hold a plane of `shape` and stay valid until the stream's past this.
@@ -135,6 +136,7 @@ impl Deint {
         first: bool,
         motion: Option<Motion>,
         edge_step: u32,
+        learned: u32,
     ) -> Result<()> {
         let edge_step = edge_step as i32;
         let mut a = FieldArgs {
@@ -152,11 +154,12 @@ impl Deint {
             step: edge_step,
             vectors: motion.map_or(0, |m| m.ptr),
             vstride: motion.map_or(0, |m| m.stride as i32),
-            pad2: 0,
+            learned: learned as i32,
         };
         let mut args = [arg(&mut a)];
         // SAFETY: the arguments match the kernel's; the caller vouches for the memory.
-        unsafe { self.bwdif.launch_2d(stream, shape.width, shape.height, &mut args) }
+        // A thread to a pair of rows.
+        unsafe { self.bwdif.launch_2d(stream, shape.width, shape.height.div_ceil(2), &mut args) }
     }
 
     /// Each 16x16 block's motion a field, for the field of `cur` that isn't `keep` to be
@@ -191,7 +194,7 @@ impl Deint {
             step: 0,
             vectors: motion.ptr,
             vstride: motion.stride as i32,
-            pad2: 0,
+            learned: 0,
         };
         let mut args = [arg(&mut a)];
         // One CUDA block (16x16 threads) a 16x16 block.

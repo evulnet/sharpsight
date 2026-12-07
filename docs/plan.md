@@ -190,10 +190,32 @@ filters and renderers, and film-sourced DVDs still often come out combed or judd
      per-sample network, run in CUDA, that predicts missing rows. It's trained on
      progressive video with rows removed, so it handles very shallow angles and fine
      detail better than a rule does. Only if 1 leaves visible staircases.
-  3. **Motion-compensated smoothing over time** (in the QTGMC style). Blend each output
-     with its neighbours along the motion vectors, to calm shimmer on fine horizontal
-     detail and leftover combing. This is also the time to improve the vectors: smaller
-     blocks, smoothed against their neighbours, to avoid blocky mistakes on fast motion.
+     **Done** (1 still left staircases on fast hands and hair). A gated mixture of 16
+     linear experts (a 32-wide hidden layer picks the blend) over the 6 field rows and 17
+     columns around the sample, normalised by the window's mean and spread; about 4,400
+     weights, in `__constant__` memory, generated into kernels/deint_nn.h. Trained
+     (scripts/deint-train/) on frames of the Blender open movies, made interlaced, mining
+     the samples a vertical fill gets most wrong.
+  3. **Using the fields either side, along the motion.** Rather than smoothing afterwards,
+     a second network fills moving lines from the field and from the fields one and two
+     either side, each moved along the block's motion (182 inputs, weights in
+     kernels/deint_nnt.h). It takes over from both the spatial network and the motion
+     compensation where there are vectors, and learns where the motion can be trusted.
+     Wrong vectors on repeating patterns first left dashes on stripes; the fields two
+     away and generated moving gratings in training fixed that. **Done**, and the default
+     (SHARPSIGHT_LEARNED: 0 the edge search, 1 the spatial network, 2 that plus motion
+     compensation, 3 the temporal network). One thread now does a pair of rows, which
+     keeps warps busy. Scored (MC on):
+
+     | Clip | Edges | Spatial net | Temporal net | bwdif |
+     |---|---|---|---|---|
+     | Stripes | 35.27 | 35.41 | 35.23 | 28.28 |
+     | Zoom | 32.26 | 32.49 | 32.54 | 31.72 |
+     | Pan | 39.06 | 39.38 | 39.89 | 38.75 |
+
+     On held-out film frames: vertical 32.44, spatial 34.21, temporal 36.87; on held-out
+     gratings, spatial 30.93, temporal 34.57. A 1080i field costs about 6.6 ms (spatial
+     4.5, edges 3.1, none 2.3). By eye it's the fix: moving hands and hair stay clean.
 
   The well-known filters these follow (EEDI2/3, NNEDI3, QTGMC) are GPL, as are NNEDI3's
   weights, so none of their code or data is used: only the published ideas.
