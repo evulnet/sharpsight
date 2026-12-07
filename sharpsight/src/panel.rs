@@ -131,6 +131,8 @@ pub struct View<'a> {
     pub playing: bool,
     pub position: f64,
     pub error: Option<&'a str>,
+    /// Why there's no NVIDIA GPU to play on, if there isn't.
+    pub no_gpu: Option<&'a str>,
     /// Setup's progress, while NVIDIA's SDK downloads.
     pub setup: Option<&'a str>,
     /// A newer release, if one's been found.
@@ -1749,7 +1751,11 @@ fn lang_field(ui: &mut Ui, name: &str, langs: &mut Vec<String>, editing: &mut Op
 fn decoding(ui: &mut Ui, v: &View, s: &mut Settings) {
     ui.heading("Video");
     let Some(info) = v.video else {
-        ui.label("Nothing open. Drop a video on the window, or press Open.");
+        if v.no_gpu.is_some() {
+            badge(ui, RED, "No NVIDIA GPU: nothing can play");
+        } else {
+            ui.label("Nothing open. Drop a video on the window, or press Open.");
+        }
         return;
     };
     match v.frame.map(|f| &f.path) {

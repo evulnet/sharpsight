@@ -46,6 +46,10 @@ impl Cuda {
     }
 
     fn load() -> Result<Self> {
+        // For seeing what happens on a PC without one.
+        if std::env::var_os("SHARPSIGHT_NO_CUDA").is_some() {
+            bail!("CUDA turned off (SHARPSIGHT_NO_CUDA)");
+        }
         let name = if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" };
         // SAFETY: the NVIDIA driver's CUDA library.
         let lib = unsafe { libloading::Library::new(name) }

@@ -271,6 +271,8 @@ pub struct Ui {
     media: Option<Media>,
     stats: Stats,
     error: Option<String>,
+    /// Why there's no NVIDIA GPU to play on (Sharpsight needs one): nothing's played.
+    no_gpu: Option<String>,
     setup: Arc<Mutex<Option<String>>>,
     /// A newer release, once the check's found one.
     update: Arc<Mutex<Option<crate::update::Newer>>>,
@@ -495,6 +497,28 @@ impl ApplicationHandler<Wake> for App {
 }
 
 /// The icon: the exe's own on Windows (every size Windows wants), else drawn from the PNG.
+/// What the window shows with no NVIDIA GPU to play on, in `area`: what's needed, and why
+/// it isn't there (`why`, as CUDA said it).
+fn no_gpu(ui: &mut egui::Ui, area: egui::Rect, why: &str) {
+    let width = (area.width() - 80.0).clamp(200.0, 560.0);
+    let rect = egui::Rect::from_center_size(area.center(), egui::vec2(width, 240.0));
+    let layout = egui::Layout::top_down(egui::Align::Center);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), |ui| {
+        ui.label(egui::RichText::new("Sharpsight needs an NVIDIA graphics card").size(22.0).strong());
+        ui.add_space(12.0);
+        ui.label(
+            "Every video plays through NVIDIA's CUDA and RTX Video Super Resolution, and this PC \
+             has no NVIDIA GPU (or no NVIDIA driver) to run them.",
+        );
+        ui.add_space(6.0);
+        ui.label("It takes an NVIDIA GeForce RTX graphics card (RTX 20 series or newer) with a current driver.");
+        ui.add_space(12.0);
+        ui.hyperlink_to("NVIDIA drivers", "https://www.nvidia.com/drivers");
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new(why).small().weak());
+    });
+}
+
 fn window_icon() -> Option<winit::window::Icon> {
     #[cfg(windows)]
     {
@@ -667,6 +691,10 @@ impl Ui {
             media: None,
             stats: Stats::default(),
             error: None,
+            no_gpu: sharpsight_cuda::Cuda::get().err().map(|e| {
+                log::warn!("no NVIDIA GPU to play on: {e:#}");
+                format!("{e:#}")
+            }),
             setup: Arc::new(Mutex::new(None)),
             update: Arc::new(Mutex::new(None)),
             registered: false,
@@ -766,6 +794,10 @@ impl Ui {
     }
 
     pub fn open(&mut self, path: &Path) {
+        if self.no_gpu.is_some() {
+            // The window says why.
+            return;
+        }
         crate::watch::keep_out(path);
         self.remember_position();
         // The old engine stops before the new one starts (they share the GPU).
@@ -1144,6 +1176,9 @@ impl Ui {
     }
 
     fn setup_vsr(&mut self) {
+        if self.no_gpu.is_some() {
+            return;
+        }
         let status = self.setup.clone();
         let wake = self.host.wake();
         *status.lock().unwrap() = Some("Starting the download…".into());
@@ -1938,6 +1973,7 @@ impl Ui {
                 playing: self.media.as_ref().is_some_and(|m| m.player.playing),
                 position: self.position(),
                 error: self.error.as_deref(),
+                no_gpu: self.no_gpu.as_deref(),
                 setup: setup.as_deref(),
                 update: update.as_ref(),
                 registered: self.registered,
@@ -2126,7 +2162,9 @@ impl Ui {
                         painter.rect_filled(bg, 6.0, egui::Color32::from_black_alpha((170.0 * fade) as u8));
                         painter.galley(pos, galley, white);
                     }
-                    if view.video.is_none() {
+                    if let Some(why) = view.no_gpu {
+                        no_gpu(ui, central, why);
+                    } else if view.video.is_none() {
                         ui.painter().text(
                             central.center(),
                             egui::Align2::CENTER_CENTER,
