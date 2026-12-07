@@ -8,7 +8,7 @@ kept up to date. The package is made by `scripts/package-msix.ps1`.
 | | |
 |---|---|
 | Name | Sharpsight |
-| Package/Identity/Name | (from Partner Center: Product identity) |
+| Package/Identity/Name | `Palmatum.Sharpsight` |
 | Package/Identity/Publisher | `CN=A5B09595-F75D-429E-82CD-5B6F79A0FA7D` |
 | Publisher display name | Palmatum |
 | Privacy policy | https://github.com/evulnet/sharpsight/blob/main/PRIVACY.md |

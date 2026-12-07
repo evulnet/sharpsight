@@ -2,13 +2,13 @@
 # check, and no registering: the package offers Sharpsight for video files), laid out as
 # scripts\package.ps1 lays out the zip, with the manifest and the tiles.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\package-msix.ps1 -Ffmpeg deps\ffmpeg -Libass deps\libass -Name NAME [-TestSign]
+#   powershell -ExecutionPolicy Bypass -File scripts\package-msix.ps1 -Ffmpeg deps\ffmpeg -Libass deps\libass [-TestSign]
 #
 # -Name, -Publisher and -PublisherDisplayName are the app's identity from Partner Center
-# (Product management > Product identity). The Store signs the package itself; -TestSign
-# signs it with a self-signed certificate instead, to install it on this PC for testing
-# (see the end). Needs the Windows SDK, or makeappx and signtool on PATH. Output goes to
-# target\store.
+# (Product management > Product identity); the defaults are Sharpsight's. The Store signs
+# the package itself; -TestSign signs it with a self-signed certificate instead, to
+# install it on this PC for testing (see the end). Needs the Windows SDK, or makeappx
+# and signtool on PATH. Output goes to target\store.
 #
 # NVIDIA's VFX SDK isn't in the package: as in every build, Sharpsight downloads it from
 # NVIDIA when asked to set VSR up.
@@ -16,7 +16,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Ffmpeg,
     [Parameter(Mandatory = $true)][string]$Libass,
-    [Parameter(Mandatory = $true)][string]$Name,
+    [string]$Name = "Palmatum.Sharpsight",
     [string]$Publisher = "CN=A5B09595-F75D-429E-82CD-5B6F79A0FA7D",
     [string]$PublisherDisplayName = "Palmatum",
     [string]$Version = "",
