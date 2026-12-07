@@ -160,6 +160,43 @@ filters and renderers, and film-sourced DVDs still often come out combed or judd
     Bob and blend are the usual built-in options. Without motion compensation ours equals
     bwdif. NVDEC's own deinterlacer isn't used: it doesn't see the cadence, and
     the CPU decoder's frames need doing too.
+- **Next: moving edges.** Where there's motion (and motion compensation doesn't
+  apply), a missing row is filled straight up and down from the four nearest rows in its
+  column, as in bwdif. A slanted edge falls between those columns, so moving diagonals come
+  out as staircases. That's the artifact left to fix, in this order, each scored against
+  the progressive source (edges especially) before going on:
+  1. **Edge-directed filling** (in the EEDI style, our own). For each missing sample in
+     a moving area, try slopes from steep to shallow, comparing short runs of the rows
+     above and below along each. Fill along the best one only when it's clearly better
+     than vertical, keeping the result between the samples it came from and within the
+     existing temporal clamp. Flat areas and texture come out as now.
+     **Done.** Slopes out to 8 samples across (about 14 degrees), whole samples then half,
+     checked against the rows beyond, eased in from vertical by how clear the match is, and
+     kept between the samples straight above and below (or a thin line gets broken up).
+     Motion compensated, a vector a fraction off put moving edges a little to one side
+     row by row, which was most of the staircase; where there's a clear edge and the
+     compensated sample is off it, the edge wins. Scored as above, plus a clip of
+     anti-aliased stripes at 6, 14, 30 and 60 degrees moving 3 samples a frame:
+
+     | Clip | Before (MC) | Now (MC) | Before (no MC) | Now (no MC) | bwdif | yadif | estdif |
+     |---|---|---|---|---|---|---|---|
+     | Stripes | 31.43 | 35.27 | 28.27 | 34.79 | 28.28 | 32.30 | 36.12 |
+     | Zoom | 32.14 | 32.26 | 31.72 | 31.94 | 31.72 | 32.02 | 31.22 |
+     | Pan | 39.17 | 39.06 | 38.76 | 38.84 | 38.75 | 38.55 | 38.25 |
+
+     It costs about 0.5 to 2 ms more a 1080i picture (the most where everything moves).
+     SHARPSIGHT_NO_EDGES=1 turns it off, for comparing.
+  2. **A small trained interpolator** (in the NNEDI style, with our own weights). A tiny
+     per-sample network, run in CUDA, that predicts missing rows. It's trained on
+     progressive video with rows removed, so it handles very shallow angles and fine
+     detail better than a rule does. Only if 1 leaves visible staircases.
+  3. **Motion-compensated smoothing over time** (in the QTGMC style). Blend each output
+     with its neighbours along the motion vectors, to calm shimmer on fine horizontal
+     detail and leftover combing. This is also the time to improve the vectors: smaller
+     blocks, smoothed against their neighbours, to avoid blocky mistakes on fast motion.
+
+  The well-known filters these follow (EEDI2/3, NNEDI3, QTGMC) are GPL, as are NNEDI3's
+  weights, so none of their code or data is used: only the published ideas.
 
 ## 9. Playback controls
 

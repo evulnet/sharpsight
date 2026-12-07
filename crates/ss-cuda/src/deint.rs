@@ -50,7 +50,7 @@ struct FieldArgs {
     parity: i32,
     first: i32,
     maxv: i32,
-    pad: i32,
+    step: i32,
     vectors: u64,
     vstride: i32,
     pad2: i32,
@@ -116,7 +116,9 @@ impl Deint {
 
     /// One field of `cur` made a whole frame at `out`: `keep`'s rows from `cur`, the others
     /// filled in from it and from `prev` and `next` (the frames either side). `first`: the
-    /// field is `cur`'s earlier one.
+    /// field is `cur`'s earlier one. `edge_step`: where things move, rows are filled in along
+    /// edges (not only straight up and down), comparing samples this far apart (1, or 2 for
+    /// interleaved chroma); 0 doesn't.
     ///
     /// # Safety
     /// All four must hold a plane of `shape` and stay valid until the stream's past this.
@@ -132,7 +134,9 @@ impl Deint {
         keep: Parity,
         first: bool,
         motion: Option<Motion>,
+        edge_step: u32,
     ) -> Result<()> {
+        let edge_step = edge_step as i32;
         let mut a = FieldArgs {
             prev,
             cur,
@@ -145,7 +149,7 @@ impl Deint {
             parity: (keep == Parity::Bottom) as i32,
             first: first as i32,
             maxv: if shape.bytes == 1 { 255 } else { 65535 },
-            pad: 0,
+            step: edge_step,
             vectors: motion.map_or(0, |m| m.ptr),
             vstride: motion.map_or(0, |m| m.stride as i32),
             pad2: 0,
@@ -184,7 +188,7 @@ impl Deint {
             parity: (keep == Parity::Bottom) as i32,
             first: first as i32,
             maxv: 0,
-            pad: 0,
+            step: 0,
             vectors: motion.ptr,
             vstride: motion.stride as i32,
             pad2: 0,

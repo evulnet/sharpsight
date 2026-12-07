@@ -593,7 +593,16 @@ impl Fields {
         stream: &Stream,
     ) -> Result<Arc<FrameBuf>> {
         let out = self.buffer(cur.layout)?;
+        // (SHARPSIGHT_NO_EDGES: straight up and down only, for comparing.)
+        static EDGES: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("SHARPSIGHT_NO_EDGES").is_none());
         for (i, shape) in cur.shapes().into_iter().enumerate() {
+            // Interleaved chroma's U and V alternate along the row.
+            let edge_step = match (*EDGES, i > 0 && cur.layout.interleaved) {
+                (false, _) => 0,
+                (true, true) => 2,
+                (true, false) => 1,
+            };
             // Luma's moved along its motion; chroma's filled in as it is (the checks keep it
             // from combing).
             let motion = if mc && i == 0 { Some(self.motion(shape)?) } else { None };
@@ -614,6 +623,7 @@ impl Fields {
                     keep,
                     first,
                     motion,
+                    edge_step,
                 )?;
             }
         }

@@ -6,7 +6,9 @@
 // average of the fields either side in time where nothing moves, and an interpolation
 // within the field (with high frequencies taken from the fields either side) where things
 // do, the two blended by how much they differ, so still detail stays sharp and motion
-// doesn't comb. Coefficients are W3F's (as bwdif uses them).
+// doesn't comb. Coefficients are W3F's (as bwdif uses them). Where something moves and an
+// edge runs through, the interpolation follows the edge rather than going straight up and
+// down (which leaves moving diagonals stair-stepped): see `along_edge`.
 //
 // Motion compensated, the fields either side are first moved along each block's motion
 // (found by `mc_search`), so moving detail is filled in from them as still detail is,
@@ -23,7 +25,8 @@ struct Field {
     int parity;  // the rows kept from `cur`: 0 the top field's (even rows), 1 the bottom's
     int first;   // this output is `cur`'s earlier field in time
     int maxv;    // 255 or 65535
-    int pad_;
+    int step;    // samples between neighbours of a channel in a row (1, or 2 for interleaved
+                 // chroma), for filling along edges; 0: straight up and down only
     // Motion compensation: a block's motion a field, (dx, dy, cost, 0) ints for each 16x16
     // block in rows `vstride` blocks long, dx in half samples, dy in rows, even (0: none).
     unsigned long long vectors;
@@ -47,7 +50,8 @@ __device__ __forceinline__ float half_at(unsigned long long base, int pitch, int
 
 __device__ __forceinline__ float at(unsigned long long base, int pitch, int bytes, int x, int y) {
     const unsigned char* row = (const unsigned char*)base + (long long)y * pitch;
-    return bytes == 1 ? (float)row[x] : (float)((const unsigned short*)row)[x];
+    // Read only (the output's elsewhere): through the read-only cache.
+    return bytes == 1 ? (float)__ldg(row + x) : (float)__ldg((const unsigned short*)row + x);
 }
 
 // The nearest row to `y` of `y`'s parity inside the picture.
@@ -55,6 +59,111 @@ __device__ __forceinline__ int keep_in(int y, int h) {
     while (y < 0) y += 2;
     while (y >= h) y -= 2;
     return y;
+}
+
+// A row's sample `k2` half steps (of `step` samples) right of `x` (linear between whole
+// steps), kept to `x`'s channel inside the row.
+__device__ __forceinline__ float slope_at(unsigned long long base, int p, int b, int w, int step, int x, int k2, int y) {
+    int lo = x & (step - 1), hi = w - step + lo;  // step's 1 or 2
+    int xa = x + (k2 >> 1) * step;  // >> floors: -1 >> 1 is -1
+    float a = at(base, p, b, clampi(xa, lo, hi), y);
+    if (!(k2 & 1)) return a;
+    return (a + at(base, p, b, clampi(xa + step, lo, hi), y)) * 0.5f;
+}
+
+// Slopes searched either way, in half steps: out to 8 samples across for 2 rows down
+// (about 14 degrees from horizontal).
+#define EDGE_SLOPES 16
+// Samples either side along the rows compared for a slope.
+#define EDGE_RUN 3
+
+// How well the rows above and below the missing sample at (x, y) match along slope `k2`
+// (half steps across from the row above to the missing row; as far again to the row below):
+// the run of samples either side of it, and whether the edge carries on to the rows beyond.
+// Lower is better.
+__device__ __forceinline__ float edge_cost(const Field& f, int x, int ym3, int ym1, int yp1, int yp3, int k2) {
+    int p = f.pitch, b = f.bytes, w = f.width, s = f.step;
+    float c = 0.0f;
+#pragma unroll
+    for (int j = -EDGE_RUN; j <= EDGE_RUN; j++) {
+        int xj = x + j * s;
+        c += fabsf(slope_at(f.cur, p, b, w, s, xj, k2, ym1) - slope_at(f.cur, p, b, w, s, xj, -k2, yp1));
+    }
+    // The rows beyond, three times as far across: an edge goes on; texture that happened to
+    // match doesn't.
+    float up = fabsf(slope_at(f.cur, p, b, w, s, x, 3 * k2, ym3) - slope_at(f.cur, p, b, w, s, x, k2, ym1));
+    float down = fabsf(slope_at(f.cur, p, b, w, s, x, -3 * k2, yp3) - slope_at(f.cur, p, b, w, s, x, -k2, yp1));
+    return c + 2.0f * (up + down);
+}
+
+// The missing sample at (x, y) filled in along an edge through it, where there's one clearly
+// better matched than straight up and down; else false (and the vertical filter's used).
+struct Edge {
+    float v;       // the sample filled in along it, eased from vertical by `sure`
+    float lo, hi;  // the two samples it's between
+    float sure;    // 0 to 1
+};
+
+__device__ bool along_edge(const Field& f, int x, int ym3, int ym1, int yp1, int yp3, Edge* out) {
+    float unit = f.maxv * (1.0f / 255.0f);
+    float flat = edge_cost(f, x, ym3, ym1, yp1, yp3, 0);
+    // Too flat to have an edge worth following.
+    if (flat < 24.0f * unit) return false;
+    float best = 1e30f, best_other = 1e30f;
+    int k_best = 0;
+    // Each side's best, so an ambiguous match (texture, crossing lines) is told apart.
+    float side_best[2] = {1e30f, 1e30f};
+    int side_k[2] = {0, 0};
+    // Whole samples across first, then half a sample either side of each way's best.
+    for (int k2 = 2; k2 <= EDGE_SLOPES; k2 += 2) {
+        // A little against shallower slopes: the further across, the likelier a false match.
+        float bias = 0.75f * unit * k2;
+        float r = edge_cost(f, x, ym3, ym1, yp1, yp3, k2) + bias;
+        float l = edge_cost(f, x, ym3, ym1, yp1, yp3, -k2) + bias;
+        if (r < side_best[0]) { side_best[0] = r; side_k[0] = k2; }
+        if (l < side_best[1]) { side_best[1] = l; side_k[1] = -k2; }
+    }
+#pragma unroll
+    for (int sd = 0; sd < 2; sd++) {
+        int k0 = side_k[sd], dir = sd ? -1 : 1;
+#pragma unroll
+        for (int d = -1; d <= 1; d += 2) {
+            int k2 = k0 + d;
+            if (k2 * dir < 1 || k2 * dir > EDGE_SLOPES) continue;
+            float c = edge_cost(f, x, ym3, ym1, yp1, yp3, k2) + 0.75f * unit * (k2 * dir);
+            if (c < side_best[sd]) { side_best[sd] = c; side_k[sd] = k2; }
+        }
+    }
+    int side = side_best[1] < side_best[0];
+    best = side_best[side];
+    best_other = side_best[!side];
+    k_best = side_k[side];
+    // Clearly better than vertical, and than the best the other way.
+    if (best > 0.6f * flat || best > 0.7f * best_other) return false;
+    int p = f.pitch, b = f.bytes, w = f.width, s = f.step;
+    float c = slope_at(f.cur, p, b, w, s, x, k_best, ym1), e = slope_at(f.cur, p, b, w, s, x, -k_best, yp1);
+    float cm3 = slope_at(f.cur, p, b, w, s, x, 3 * k_best, ym3), cp3 = slope_at(f.cur, p, b, w, s, x, -3 * k_best, yp3);
+    // The same four-tap filter as up and down, along the edge; kept between the two it's
+    // between (no ringing off a slope).
+    float v = (5077.0f * (c + e) - 981.0f * (cm3 + cp3)) * (1.0f / 8192.0f);
+    // Eased in from vertical as the match gets less clear, so it doesn't flicker between them.
+    float vert = (5077.0f * (at(f.cur, p, b, x, ym1) + at(f.cur, p, b, x, yp1)) -
+                  981.0f * (at(f.cur, p, b, x, ym3) + at(f.cur, p, b, x, yp3))) * (1.0f / 8192.0f);
+    float t = fminf(1.0f, (0.6f * flat - best) / (0.3f * flat));
+    v = fminf(fmaxf(v, fminf(c, e)), fmaxf(c, e));
+    // An edge through here passes between the samples straight above and below, so what's
+    // filled in is between them too. (A thin line across the slopes would otherwise be
+    // matched past, background to background, and broken up.)
+    float a = at(f.cur, p, b, x, ym1), z = at(f.cur, p, b, x, yp1);
+    float slack = 2.0f * unit;
+    v = fminf(fmaxf(v, fminf(a, z) - slack), fmaxf(a, z) + slack);
+    c = fminf(fmaxf(c, fminf(a, z) - slack), fmaxf(a, z) + slack);
+    e = fminf(fmaxf(e, fminf(a, z) - slack), fmaxf(a, z) + slack);
+    out->v = vert + (v - vert) * t;
+    out->lo = fminf(c, e);
+    out->hi = fmaxf(c, e);
+    out->sure = t;
+    return true;
 }
 
 extern "C" __global__ void bwdif(Field f) {
@@ -109,7 +218,11 @@ extern "C" __global__ void bwdif(Field f) {
             diff = fmaxf(fmaxf(diff, mn), -mx);
             float cm3 = at(f.cur, p, b, x, ym3), cp3 = at(f.cur, p, b, x, yp3);
             float interp;
-            if (fabsf(c - e) > td0) {
+            Edge edge;
+            bool on_edge = f.step && along_edge(f, x, ym3, ym1, yp1, yp3, &edge);
+            if (on_edge) {
+                interp = edge.v;
+            } else if (fabsf(c - e) > td0) {
                 float hf = 5570.0f * (p0 + n0) - 3801.0f * (pm2 + nm2 + pp2 + np2) +
                            1016.0f * (half_at(prev2, p, b, w, x1p, y1pm4) + half_at(next2, p, b, w, x1n, y1nm4) +
                                       half_at(prev2, p, b, w, x1p, y1pp4) + half_at(next2, p, b, w, x1n, y1np4));
@@ -118,6 +231,13 @@ extern "C" __global__ void bwdif(Field f) {
                 interp = (5077.0f * (c + e) - 981.0f * (cm3 + cp3)) * (1.0f / 8192.0f);
             }
             v = fminf(fmaxf(interp, d - diff), d + diff);
+            // Moved along motion that's a little off, the fields either side put a moving
+            // edge a little to one side, row by row: a staircase. Where there's a clear edge
+            // here and that's off it, the edge is taken instead.
+            if (on_edge && (dx || dy)) {
+                float tol = 4.0f * f.maxv * (1.0f / 255.0f);
+                if (v < edge.lo - tol || v > edge.hi + tol) v += (edge.v - v) * edge.sure;
+            }
         }
     }
     v = fminf(fmaxf(v + 0.5f, 0.0f), (float)f.maxv);
