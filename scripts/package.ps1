@@ -4,14 +4,18 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Ffmpeg deps\ffmpeg -Libass deps\libass [-Installer] [-NoBuild]
 #
 # -Ffmpeg and -Libass are the folders scripts\fetch-ffmpeg.ps1 and scripts\fetch-libass.ps1
-# fill. Output goes to target\package. Every DLL anything shipped imports is checked to be
+# fill. Output goes to target\package. -Bin is where sharpsight.exe is taken from (with
+# -NoBuild, a build made already, as scripts\package-msix.ps1 does); -NoZip lays out the
+# folder only. Every DLL anything shipped imports is checked to be
 # shipped too, or Windows' own.
 param(
     [Parameter(Mandatory = $true)][string]$Ffmpeg,
     [Parameter(Mandatory = $true)][string]$Libass,
     [string]$Out = "",
+    [string]$Bin = "target\release",
     [switch]$Installer,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$NoZip
 )
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -32,7 +36,7 @@ if (-not $NoBuild) {
 $dir = Join-Path $Out "Sharpsight"
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 New-Item -ItemType Directory -Force "$dir\licenses\ffmpeg", "$dir\licenses\libass" | Out-Null
-Copy-Item target\release\sharpsight.exe $dir
+Copy-Item (Join-Path $Bin "sharpsight.exe") $dir
 
 foreach ($n in "avformat-62", "avcodec-62", "avutil-60", "swscale-9", "swresample-6") {
     Copy-Item "$Ffmpeg\bin\$n.dll" $dir
@@ -80,10 +84,11 @@ if ($dumpbin) {
     "dumpbin not found: DLLs not checked"
 }
 
+Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "{0} files, {1:N1} MB" -f $_.Count, ($_.Sum / 1MB) }
+if ($NoZip) { return }
 $zip = Join-Path $Out "Sharpsight-$version-windows-x64.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $dir -DestinationPath $zip
-Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "{0} files, {1:N1} MB" -f $_.Count, ($_.Sum / 1MB) }
 "zip: $zip ({0:N1} MB)" -f ((Get-Item $zip).Length / 1MB)
 
 if ($Installer) {

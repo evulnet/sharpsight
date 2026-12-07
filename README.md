@@ -94,7 +94,10 @@ best. Sharpsight is built around it.
 ## Building
 
 See `scripts/` for fetching FFmpeg and libass on Windows. `scripts/package.ps1` builds
-the zip and the installer.
+the zip and the installer. `scripts/package-msix.ps1` builds the Microsoft Store package
+(with the `store` feature: the Store does the updates and the file associations); what's
+entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy policy is
+`PRIVACY.md`.
 
 ## Licence
 
