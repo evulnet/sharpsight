@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 description = "A video player that makes video look better as it plays, with RTX Video Super Resolution"
 
+[features]
+# The Microsoft Store's build: the Store updates it (no update check), and its package
+# offers it for video files (not `register`).
+store = []
+
 [dependencies]
 sharpsight-cuda.workspace = true
 sharpsight-media.workspace = true

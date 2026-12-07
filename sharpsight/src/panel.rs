@@ -40,6 +40,8 @@ pub enum Action {
     /// Offer Sharpsight for video files (Windows), and open Settings to choose it.
     Register,
     Unregister,
+    /// Windows' Settings, to choose the default player (the Store's package offers it).
+    DefaultApps,
     /// Don't mention this release again.
     SkipUpdate(String),
     /// Switch to this profile.
@@ -872,13 +874,23 @@ fn about(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
         )
         .weak(),
     );
-    ui.checkbox(&mut s.check_updates, "Check for a new version once a day")
-        .on_hover_text("Asks GitHub for the latest release. Nothing's sent but the request itself.");
+    if !cfg!(feature = "store") {
+        ui.checkbox(&mut s.check_updates, "Check for a new version once a day")
+            .on_hover_text("Asks GitHub for the latest release. Nothing's sent but the request itself.");
+    }
     ui.checkbox(&mut s.open_here, "Play videos opened from elsewhere in this window").on_hover_text(
         "A video opened from the file manager (or Open with) while Sharpsight's open plays in the window \
          that's open, rather than a new one.",
     );
-    if cfg!(windows) {
+    if cfg!(all(windows, feature = "store")) {
+        if ui
+            .button("Choose as the default player…")
+            .on_hover_text("Opens Settings, where Windows lets you make Sharpsight the default for video files.")
+            .clicked()
+        {
+            actions.push(Action::DefaultApps);
+        }
+    } else if cfg!(windows) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if v.registered { "Choose as the default player…" } else { "Offer for video files…" })

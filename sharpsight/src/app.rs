@@ -649,6 +649,9 @@ impl Ui {
 
     /// Asks GitHub for the latest release, if it's on and wasn't asked in the last day.
     fn check_for_update(&mut self) {
+        if cfg!(feature = "store") {
+            return;
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         if !self.settings.check_updates || now.saturating_sub(self.settings.update_checked) < 24 * 3600 {
             return;
@@ -2241,6 +2244,7 @@ impl Ui {
                         Err(e) => self.say(format!("Couldn't offer Sharpsight for video files: {e:#}")),
                     }
                 }
+                Action::DefaultApps => crate::register::open_default_apps(),
                 Action::Unregister => {
                     if let Err(e) = crate::register::unregister() {
                         self.say(format!("Couldn't stop offering Sharpsight: {e:#}"));

@@ -53,6 +53,20 @@ mod imp {
         fn RegCloseKey(key: Hkey) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentApplicationUserModelId(len: *mut u32, id: *mut u16) -> i32;
+    }
+
+    /// The app's id in its package (the Store's install), or None when it isn't packaged.
+    fn package_app_id() -> Option<String> {
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; it's written, with its length, on success.
+        let r = unsafe { GetCurrentApplicationUserModelId(&mut len, buf.as_mut_ptr()) };
+        (r == 0 && len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+    }
+
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHChangeNotify(event: i32, flags: u32, a: *const c_void, b: *const c_void);
@@ -229,7 +243,11 @@ mod imp {
 
     /// Opens Settings at Sharpsight's default apps page (Windows 11; the general page on 10).
     pub fn open_default_apps() {
-        let url = format!("ms-settings:defaultapps?registeredAppUser={APP_NAME}");
+        // Installed from the Store, Sharpsight's the package's app, known by its id.
+        let url = match package_app_id() {
+            Some(id) => format!("ms-settings:defaultapps?registeredAUMID={id}"),
+            None => format!("ms-settings:defaultapps?registeredAppUser={APP_NAME}"),
+        };
         let mut c = std::process::Command::new("explorer.exe");
         c.arg(url);
         let _ = c.spawn();

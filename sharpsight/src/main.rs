@@ -170,6 +170,9 @@ fn main() -> Result<()> {
         Some(Command::Screenshot(s)) => app::screenshot(s),
         Some(Command::VsrProbe) => bench::probe(),
         Some(Command::DisplayModes) => refresh::list(),
+        Some(Command::Register) if cfg!(feature = "store") => {
+            anyhow::bail!("the Microsoft Store's Sharpsight is offered for video files by its package")
+        }
         Some(Command::Register) => {
             register::register(&std::env::current_exe()?)?;
             println!("Sharpsight is offered for video files");
