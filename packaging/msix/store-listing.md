@@ -17,6 +17,14 @@ Partner Center requires the privacy policy URL because of the capability the pac
 (runFullTrust): under Properties, "uses personal information" has to stay **Yes**, with the URL,
 or the section stays incomplete.
 
+## Titles
+
+| | |
+|---|---|
+| Short title | Sharpsight |
+| Sort title | Sharpsight |
+| Voice title | Sharpsight |
+
 ## Short description
 
 A video player that makes video look better as it plays, with NVIDIA RTX Video Super
@@ -61,6 +69,20 @@ www.blender.org).
 - HDR10, subtitles with styled ASS, bitstreaming Dolby TrueHD and DTS-HD
 - Free and open source
 
+## Copyright and trademark info
+
+© 2026 The Sharpsight contributors
+
+## Additional license terms
+
+Sharpsight is free and open source software, licensed under the MIT License or the Apache
+License 2.0, at your option: https://github.com/evulnet/sharpsight. It includes FFmpeg
+(LGPL 3) and libass (ISC); their licences are listed in THIRD-PARTY.txt in the app's
+folder. NVIDIA's VFX SDK, which provides RTX Video Super Resolution, TrueHDR and frame
+generation, is not part of Sharpsight: it is downloaded from NVIDIA when you set VSR up,
+and is used under NVIDIA's own licence. NVIDIA, GeForce and RTX are trademarks of NVIDIA
+Corporation.
+
 ## System requirements
 
 | | Minimum | Recommended |
@@ -80,7 +102,11 @@ In `packaging/msix/store/`, ready to upload:
 | `screenshot-1.png` | Screenshots, Desktop: the before/after wipe (*Tears of Steel*) |
 | `screenshot-2.png` | Screenshots, Desktop: 60p with the panel's readouts (*Big Buck Bunny*) |
 | `screenshot-3.png` | Screenshots, Desktop: *Sintel* |
-| `store-logo-300.png`, `store-logo-1080.png` | Store logos, 1:1 box art; made by `scripts/make-icon.py` |
+| `poster-720x1080.png`, `poster-1440x2160.png` | Store logos, 9:16 poster art |
+| `store-logo-1080.png` | Store logos, 1:1 box art |
+| `store-logo-300.png` | Store logos, 1:1 app tile icon |
+
+The logos and poster art are made by `scripts/make-icon.py`.
 
 The screenshots are `sharpsight screenshot` (offscreen, default settings) at 1920x1080,
 of the Blender Foundation's open movies (CC BY 3.0, © Blender Foundation,

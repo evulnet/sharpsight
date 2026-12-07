@@ -1,7 +1,9 @@
 """Draws Sharpsight's icon: a play triangle on a deep blue-to-teal tile, with a spark for
 the enhancing. Writes sharpsight/assets/icon.png (256) and icon.ico (16 to 256), and the Store's logos
-(packaging/msix/store/store-logo-300.png and -1080.png).
+(packaging/msix/store/: store-logo-300.png and -1080.png, and the 9:16 poster art).
 Run from the repo root: python3 scripts/make-icon.py"""
+import os
+
 from PIL import Image, ImageDraw, ImageFilter
 
 S = 1024  # drawn big, then scaled down
@@ -47,5 +49,38 @@ img.resize((256, 256), Image.LANCZOS).save(
 # The Microsoft Store's logos (1:1 box art), from the full-size drawing.
 for side in (300, 1080):
     img.resize((side, side), Image.LANCZOS).save(f"packaging/msix/store/store-logo-{side}.png")
+
+
+def poster(w, h, font):
+    """The Store's 9:16 poster art: the icon over the tile's gradient, with the name."""
+    from PIL import ImageFont
+
+    grad = Image.new("RGB", (w, h))
+    top, bottom = (40, 44, 120), (0, 150, 170)
+    px = grad.load()
+    for y in range(h):
+        for x in range(w):
+            t = (x * 0.35 * h / w + y * 0.65) / h
+            px[x, y] = tuple(round(a + (b - a) * t) for a, b in zip(top, bottom))
+    side = round(w * 0.62)
+    icon = img.resize((side, side), Image.LANCZOS)
+    out = grad.convert("RGBA")
+    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        ((w - side) // 2, round(h * 0.26) + side // 40, (w + side) // 2, round(h * 0.26) + side + side // 40),
+        radius=side // 5, fill=(0, 0, 30, 90))
+    out.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(side // 25)))
+    out.alpha_composite(icon, ((w - side) // 2, round(h * 0.26)))
+    f = ImageFont.truetype(font, round(w * 0.13))
+    d = ImageDraw.Draw(out)
+    d.text((w // 2, round(h * 0.26) + side + round(h * 0.09)), "Sharpsight", font=f, fill=(255, 255, 255, 255),
+           anchor="mm")
+    return out.convert("RGB")
+
+
+font = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+if os.path.exists(font):
+    for w, h in ((720, 1080), (1440, 2160)):
+        poster(w, h, font).save(f"packaging/msix/store/poster-{w}x{h}.png")
 img.resize((64, 64), Image.LANCZOS).save("/tmp/occl/icon64.png")
 img.resize((16, 16), Image.LANCZOS).resize((64, 64), Image.NEAREST).save("/tmp/occl/icon16.png")
