@@ -2137,8 +2137,8 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
              values smooth stronger steps, and at the top, faint texture too. 0 is off.",
         );
-        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture")).on_hover_text(
-            "Puts a fine, natural texture back on skin that noise reduction smoothed waxy (phone \
+        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture (BETA)")).on_hover_text(
+            "Beta: new, and still being tuned. Puts a fine, natural texture back on skin that noise reduction smoothed waxy (phone \
              video's worst for it), before upscaling, from a small network trained for it. It's made \
              up, not recovered: an even grain that moves with the face, not pores. It follows skin \
              tones, so wood, sand and the like in those colours get a little too. Best on 1080p; \

@@ -32,6 +32,16 @@ best. Sharpsight is built around it.
   upscaler starts from a clean picture. On test clips scored against their progressive
   originals, it beats FFmpeg's bwdif by 0.8 to 7 dB, the most on moving diagonal stripes.
   Film sent as interlaced video is put back together frame by frame (inverse telecine).
+- **Skin texture (beta).** Phone cameras' noise reduction smooths skin until faces look
+  waxy, and VSR can't put back what was never encoded. An optional slider runs a second
+  small network of Sharpsight's own on the video before upscaling. It adds a fine, even
+  texture to skin, guided by skin-tone colour so the rest of the picture is left alone.
+  The texture is made up, not recovered (it won't invent pores), but it comes from the
+  picture itself, so it moves with the face instead of crawling like added grain. On test
+  clips degraded the way phones do, it brings skin's fine detail from 43% of the
+  original's to 77%, with no loss in PSNR. It costs 3 to 5 ms a frame at 1080p on an
+  RTX 5070 Ti. It's off by default, and marked beta while it's tuned: other warm colours
+  such as wood and sand get a little of the texture too.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to
@@ -104,6 +114,7 @@ entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy p
 MIT or Apache-2.0, at your option. The third-party components shipped with it are listed
 in `THIRD-PARTY.txt` in the package.
 
-The deinterlacing networks were trained, with `scripts/deint-train/`, on frames from the
+The deinterlacing networks were trained, with `scripts/deint-train/`, and the skin texture
+network, with `scripts/texture-train/`, on frames from the
 Blender Foundation's open movies *Sintel*, *Tears of Steel* and *Big Buck Bunny*
 (CC BY 3.0, © Blender Foundation, www.blender.org), plus generated patterns.
