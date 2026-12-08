@@ -1581,7 +1581,7 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
     }
 
     ui.add_space(4.0);
-    ui.label(RichText::new("SDR video as HDR (RTX HDR)").strong());
+    who(ui, "SDR video as HDR (RTX HDR)", "NVIDIA");
     let showing_hdr = d.hdr_mode == Some(true) && d.capable && s.hdr_output.use_hdr_display;
     let h = &mut s.enhance.hdr;
     ui.checkbox(&mut h.enabled, "Make SDR video HDR").on_hover_text(
@@ -2069,8 +2069,38 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             ui.label(RichText::new(a).weak());
         }
 
-        ui.add_space(6.0);
-        ui.label(RichText::new("Upscaling").strong());
+        // In the order the picture goes through them, each group saying whose it is.
+        section(ui, "Before upscaling", "Sharpsight");
+        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture (BETA)")).on_hover_text(
+            "Beta: new, and still being tuned. Puts a fine, natural texture back on skin that noise \
+             reduction smoothed waxy (phone video's worst for it), from a small network trained for \
+             it. It's made up, not recovered: an even grain that moves with the face, not pores. It \
+             follows skin tones, so wood, sand and the like in those colours get a little too. Best \
+             on 1080p; costs under a millisecond a frame there on recent GPUs. 0 is off.",
+        );
+        ui.add(egui::Slider::new(&mut e.deband, 0.0..=1.0).text("Debanding")).on_hover_text(
+            "Smooths the steps compression leaves in skies, shadows and other soft gradients, \
+             before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
+             values smooth stronger steps, and at the top, faint texture too. 0 is off.",
+        );
+        ui.checkbox(&mut e.chroma_from_luma, "Sharper colour edges").on_hover_text(
+            "Most video keeps colour at half the size of brightness. On, colour is brought back to \
+             full size following the edges in the brightness, where the two line up, so red text or a \
+             coloured outline is as sharp as the rest. Off, it's smoothly scaled.",
+        );
+
+        section(ui, "RTX Video", "NVIDIA");
+        ui.horizontal(|ui| {
+            ui.label("Clean-up").on_hover_text("A same-size pass before upscaling");
+            ui.radio_value(&mut e.restore.kind, RestoreKind::Off, "Off");
+            ui.radio_value(&mut e.restore.kind, RestoreKind::Denoise, "Denoise")
+                .on_hover_text("Removes noise and grain");
+            ui.radio_value(&mut e.restore.kind, RestoreKind::Deblur, "Deblur").on_hover_text("Sharpens soft video");
+        });
+        if e.restore.kind != RestoreKind::Off {
+            level_slider(ui, &mut e.restore.level, Family::Standard);
+            ui.add(egui::Slider::new(&mut e.restore.strength, 0.0..=1.0).text("Strength"));
+        }
         // With the profile on Auto and a video open, a choice here is for this video only.
         let per_video = e.upscale.family == Family::Auto && v.source.is_some() && !s.source_carries_on;
         let (shown, hint) = match &v.source {
@@ -2122,38 +2152,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
                 .on_hover_text("How much of VSR's enhancement is applied.");
-            ui.add(egui::Slider::new(&mut e.upscale.recover, 0.0..=1.0).text("Recover detail")).on_hover_text(
-                "Puts back fine detail and texture VSR smoothed away, taken from the video itself. \
-                 Noise comes back with it, so a little (0.2 to 0.4) is usually best. Where VSR kept the \
-                 detail there's nothing to put back, so edges aren't sharpened twice.",
-            );
         }
-        ui.add(egui::Slider::new(&mut e.sharpen, 0.0..=1.0).text("Sharpening")).on_hover_text(
-            "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \
-             so it adds little ringing. Nearly free, at any size.",
-        );
-        ui.add(egui::Slider::new(&mut e.deband, 0.0..=1.0).text("Debanding")).on_hover_text(
-            "Smooths the steps compression leaves in skies, shadows and other soft gradients, \
-             before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
-             values smooth stronger steps, and at the top, faint texture too. 0 is off.",
-        );
-        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture (BETA)")).on_hover_text(
-            "Beta: new, and still being tuned. Puts a fine, natural texture back on skin that noise reduction smoothed waxy (phone \
-             video's worst for it), before upscaling, from a small network trained for it. It's made \
-             up, not recovered: an even grain that moves with the face, not pores. It follows skin \
-             tones, so wood, sand and the like in those colours get a little too. Best on 1080p; \
-             costs under a millisecond a frame there on recent GPUs. 0 is off.",
-        );
-        ui.add(egui::Slider::new(&mut e.grain, 0.0..=1.0).text("Film grain")).on_hover_text(
-            "Fine grain added after upscaling, at the screen's resolution, new every frame. It gives \
-             back texture to skin, fabric and foliage that compression or VSR left waxy, and hides \
-             what's left of banding. 0 is none. Not in screenshots.",
-        );
-        ui.checkbox(&mut e.chroma_from_luma, "Sharper colour edges").on_hover_text(
-            "Most video keeps colour at half the size of brightness. On, colour is brought back to \
-             full size following the edges in the brightness, where the two line up, so red text or a \
-             coloured outline is as sharp as the rest. Off, it's smoothly scaled.",
-        );
         ui.horizontal_wrapped(|ui| {
             ui.label("Output size");
             let scale = matches!(e.output, OutputSize::Scale(_));
@@ -2178,22 +2177,26 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         }
         output_note(ui, v, e);
 
-        ui.add_space(6.0);
-        ui.label(RichText::new("Clean-up before upscaling").strong());
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut e.restore.kind, RestoreKind::Off, "Off");
-            ui.radio_value(&mut e.restore.kind, RestoreKind::Denoise, "Denoise")
-                .on_hover_text("Removes noise and grain");
-            ui.radio_value(&mut e.restore.kind, RestoreKind::Deblur, "Deblur").on_hover_text("Sharpens soft video");
-        });
-        if e.restore.kind != RestoreKind::Off {
-            level_slider(ui, &mut e.restore.level, Family::Standard);
-            ui.add(egui::Slider::new(&mut e.restore.strength, 0.0..=1.0).text("Strength"));
-        }
+        section(ui, "After upscaling", "Sharpsight");
+        let recover = egui::Slider::new(&mut e.upscale.recover, 0.0..=1.0).text("Recover detail");
+        ui.add_enabled(family != Family::Bicubic, recover).on_hover_text(
+            "Needs VSR (a source type other than Bicubic). Puts back fine detail and texture VSR \
+             smoothed away, taken from the video itself. Noise comes back with it, so a little (0.2 \
+             to 0.4) is usually best. Where VSR kept the detail there's nothing to put back, so \
+             edges aren't sharpened twice.",
+        );
+        ui.add(egui::Slider::new(&mut e.sharpen, 0.0..=1.0).text("Sharpening")).on_hover_text(
+            "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \
+             so it adds little ringing. Nearly free, at any size.",
+        );
+        ui.add(egui::Slider::new(&mut e.grain, 0.0..=1.0).text("Film grain")).on_hover_text(
+            "Fine grain added after upscaling, at the screen's resolution, new every frame. It gives \
+             back texture to skin, fabric and foliage that compression or VSR left waxy, and hides \
+             what's left of banding. 0 is none. Not in screenshots.",
+        );
     });
 
-    ui.add_space(6.0);
-    ui.label(RichText::new("Frame generation").strong());
+    section(ui, "Frame generation", "NVIDIA");
     ui.add_enabled_ui(s.enhance.enabled, |ui| {
         let auto = s.enhance.auto;
         let f = &mut s.enhance.frame_gen;
@@ -2240,6 +2243,20 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
     ui.checkbox(&mut s.compare, "Before / after (C)").on_hover_text(
         "The original, as an ordinary player scales it, left of the line; enhanced right of it. Drag the line on the video.",
     );
+}
+
+/// A group of the enhancement panel's controls: its name, and whose they are (NVIDIA's
+/// SDK or Sharpsight's own).
+fn section(ui: &mut Ui, title: &str, by: &str) {
+    ui.add_space(6.0);
+    who(ui, title, by);
+}
+
+fn who(ui: &mut Ui, title: &str, by: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong());
+        ui.label(RichText::new(format!("· {by}")).weak());
+    });
 }
 
 /// The profiles: which is in use, and making, renaming and deleting them.
