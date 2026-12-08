@@ -27,13 +27,17 @@ FFmpeg (an LGPL build will do). Data goes in `$TEXTURE_TRAIN_DIR` (by default
 
 4. Train, and apply to the test runs:
 
-       python train_texture.py --name t16d --dirs --tex 0.04
-       python train_texture.py --name t16d --apply
+       python train_texture.py --name t16x --dirs --tex 0.04 --dilations 1,2,4,2,1
+       python train_texture.py --name ta01 --dirs --tex 0.04 --dilations 1,2,4,2,1 --init t16x --adv 0.01 --lr 5e-4 --steps 15000
+       python train_texture.py --name ta01 --apply
+
+   The first is trained on texture strength (by direction, so it doesn't make hatching);
+   the second goes on with a discriminator as well, used only in training.
 
 5. Score, look and watch:
 
-       python score.py phone dir:texture-train-data/out-t16d
-       python look.py 9291 dir:texture-train-data/out-t16d
-       python clip.py t16d 9291 7849 --methods dir:texture-train-data/out-t16d
+       python score.py phone dir:texture-train-data/out-ta01
+       python look.py 9291 dir:texture-train-data/out-ta01
+       python clip.py ta01 9291 7849 --methods dir:texture-train-data/out-ta01
 
 `score.py`'s columns are described at its top. 1 is right for each, except PSNR.

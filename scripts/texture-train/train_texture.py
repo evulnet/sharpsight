@@ -12,6 +12,11 @@
 #
 #   python train_texture.py --name t16 [--width 16] [--layers 5] [--tex 0.1] [--temp 0.5] [--dirs]
 #   python train_texture.py --name t16 --apply   (the test runs, to ROOT/out-<name>/ for score.py)
+#
+# With --adv, a discriminator (used only in training) also learns to tell the clean skin's
+# fine detail from the network's, and the network to make detail it can't tell: matching
+# strengths alone gives an even grain, where skin's is pores and lines. --init starts from
+# a trained network.
 import argparse, json, os, time
 import numpy as np
 import torch
@@ -25,11 +30,14 @@ P = 128  # patch side
 
 
 class Net(nn.Module):
-    # 3x3 convolutions, ReLU between; the output is added to the input.
-    def __init__(self, width, layers):
+    # 3x3 convolutions (each spread out by its dilation, for a wider view at the same
+    # cost), ReLU between; the output is added to the input.
+    def __init__(self, width, layers, dilations=None):
         super().__init__()
         ch = [1] + [width] * (layers - 1) + [1]
-        self.convs = nn.ModuleList(nn.Conv2d(a, b, 3, padding=1) for a, b in zip(ch[:-1], ch[1:]))
+        dl = dilations or [1] * layers
+        assert len(dl) == layers, "one dilation a layer"
+        self.convs = nn.ModuleList(nn.Conv2d(a, b, 3, padding=d, dilation=d) for a, b, d in zip(ch[:-1], ch[1:], dl))
         nn.init.zeros_(self.convs[-1].weight)
         nn.init.zeros_(self.convs[-1].bias)
 
@@ -40,6 +48,20 @@ class Net(nn.Module):
             if i < len(self.convs) - 1:
                 x = F.relu(x)
         return y + x / 16  # small corrections, learnt at a comfortable scale
+
+
+class Critic(nn.Module):
+    # Sees a patch's fine detail (above about 3 samples across); one score per 8x8 area.
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(1, 32, 4, 2, 1), nn.LeakyReLU(0.2),
+            nn.Conv2d(32, 64, 4, 2, 1), nn.LeakyReLU(0.2),
+            nn.Conv2d(64, 64, 4, 2, 1), nn.LeakyReLU(0.2),
+            nn.Conv2d(64, 1, 3, 1, 1))
+
+    def forward(self, y):
+        return self.net((y - blur(y, 2.8)) * 16)
 
 
 def blur(x, s):
@@ -120,7 +142,7 @@ def losses(net, clean, phone, mask, a):
     o2, c2, m2 = o.view(N, 2, P, P), c.view(N, 2, P, P), m.view(N, 2, P, P)
     both = m2[:, 0] * m2[:, 1]
     temp = (((o2[:, 1] - o2[:, 0]) - (c2[:, 1] - c2[:, 0])).abs() * both).sum() / (both.sum() + 1)
-    return l1 + a.tex * tex + a.temp * temp, (l1.item(), float(tex), temp.item())
+    return l1 + a.tex * tex + a.temp * temp, (l1.item(), float(tex), temp.item()), (o, c, m)
 
 
 def train(a):
@@ -130,32 +152,51 @@ def train(a):
     C, Pn, M = pool(a.set, a.per_run, rng)
     print(f"{len(C)} patch pairs in {time.time() - t0:.0f} s", flush=True)
     C, Pn, M = C.to(dev), Pn.to(dev), M.to(dev)
-    net = Net(a.width, a.layers).to(dev)
-    print(f"{sum(p.numel() for p in net.parameters())} weights", flush=True)
-    opt = torch.optim.Adam(net.parameters(), lr=a.lr)
+    dl = [int(x) for x in a.dilations.split(",")] if a.dilations else None
+    net = Net(a.width, a.layers, dl).to(dev)
+    view = 1 + 2 * sum(dl or [1] * a.layers)
+    print(f"{sum(p.numel() for p in net.parameters())} weights, a {view}x{view} view", flush=True)
+    if a.init:
+        net.load_state_dict(torch.load(os.path.join(ROOT, "out", f"{a.init}.pt"))["state"])
+    opt = torch.optim.Adam(net.parameters(), lr=a.lr, betas=(0.5, 0.9) if a.adv else (0.9, 0.999))
+    critic = Critic().to(dev) if a.adv else None
+    copt = torch.optim.Adam(critic.parameters(), lr=a.lr, betas=(0.5, 0.9)) if a.adv else None
+    adv = 0.0
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     for step in range(1, a.steps + 1):
         i = torch.randint(0, len(C), (a.batch,), device=dev)
         c, p, m = C[i].float() / 255, Pn[i].float() / 255, M[i].float()
         if torch.rand(()) < 0.5:
             c, p, m = c.flip(-1), p.flip(-1), m.flip(-1)
-        loss, parts = losses(net, c, p, m, a)
+        loss, parts, (o, cl, mk) = losses(net, c, p, m, a)
+        if critic is not None:
+            # Scored where there's skin (most of an 8x8 area).
+            w = (F.avg_pool2d(mk, 8) > 0.5).float()
+            if w.sum() > 0:
+                real, fake = critic(cl), critic(o.detach())
+                closs = ((F.relu(1 - real) + F.relu(1 + fake)) * w).sum() / w.sum()
+                copt.zero_grad()
+                closs.backward()
+                copt.step()
+                g = -(critic(o) * w).sum() / w.sum()
+                loss = loss + a.adv * g
+                adv = g.item()
         opt.zero_grad()
         loss.backward()
         opt.step()
         sched.step()
         if step % 500 == 0:
             print(f"step {step}: loss {loss.item():.5f} (L1 {parts[0]:.5f}, texture {parts[1]:.4f}, "
-                  f"flicker {parts[2]:.5f}) {time.time() - t0:.0f} s", flush=True)
+                  f"flicker {parts[2]:.5f}, critic {adv:.3f}) {time.time() - t0:.0f} s", flush=True)
     os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
-    torch.save({"state": net.state_dict(), "width": a.width, "layers": a.layers, "args": vars(a)},
+    torch.save({"state": net.state_dict(), "width": a.width, "layers": a.layers, "dilations": dl, "args": vars(a)},
                os.path.join(ROOT, "out", f"{a.name}.pt"))
 
 
 @torch.no_grad()
 def apply(a):
     ck = torch.load(os.path.join(ROOT, "out", f"{a.name}.pt"))
-    net = Net(ck["width"], ck["layers"]).to(dev)
+    net = Net(ck["width"], ck["layers"], ck.get("dilations")).to(dev)
     net.load_state_dict(ck["state"])
     out = os.path.join(ROOT, f"out-{a.name}")
     os.makedirs(out, exist_ok=True)
@@ -175,6 +216,7 @@ if __name__ == "__main__":
     ap.add_argument("--set", default="phone")
     ap.add_argument("--width", type=int, default=16)
     ap.add_argument("--layers", type=int, default=5)
+    ap.add_argument("--dilations", default="", help="one a layer, as 1,2,4,2,1")
     ap.add_argument("--tex", type=float, default=0.1)
     ap.add_argument("--temp", type=float, default=0.5)
     ap.add_argument("--steps", type=int, default=20000)
@@ -182,6 +224,8 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--per-run", type=int, default=200)
     ap.add_argument("--dirs", action="store_true", help="texture loss by direction")
+    ap.add_argument("--adv", type=float, default=0.0, help="weight of the critic's score")
+    ap.add_argument("--init", default="", help="start from this trained network")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
     apply(a) if a.apply else train(a)
