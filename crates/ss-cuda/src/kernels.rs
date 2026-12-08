@@ -55,15 +55,29 @@ impl Function {
     /// `args` must point to values of exactly the kernel's parameter types, in order, and
     /// whatever memory they refer to must be valid for the kernel's use.
     pub unsafe fn launch_2d(&self, stream: &Stream, width: u32, height: u32, args: &mut [*mut c_void]) -> Result<()> {
-        let (bx, by) = (16, 16);
+        // SAFETY: as the caller vouches.
+        unsafe { self.launch(stream, (width.div_ceil(16), height.div_ceil(16)), (16, 16), args) }
+    }
+
+    /// Runs it as a `grid` of blocks of `block` threads.
+    ///
+    /// # Safety
+    /// As for [`launch_2d`](Self::launch_2d).
+    pub unsafe fn launch(
+        &self,
+        stream: &Stream,
+        grid: (u32, u32),
+        block: (u32, u32),
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
         let result = unsafe {
             (self.cuda.fns.launch_kernel)(
                 self.raw,
-                width.div_ceil(bx) as c_uint,
-                height.div_ceil(by) as c_uint,
+                grid.0 as c_uint,
+                grid.1 as c_uint,
                 1,
-                bx,
-                by,
+                block.0 as c_uint,
+                block.1 as c_uint,
                 1,
                 0,
                 stream.raw(),

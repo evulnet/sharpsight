@@ -39,7 +39,7 @@ best. Sharpsight is built around it.
   The texture is made up, not recovered (it won't invent pores), but it comes from the
   picture itself, so it moves with the face instead of crawling like added grain. On test
   clips degraded the way phones do, it brings skin's fine detail from 43% of the
-  original's to 77%, with no loss in PSNR. It costs 3 to 5 ms a frame at 1080p on an
+  original's to 77%, with no loss in PSNR. It costs under 1 ms a frame at 1080p on an
   RTX 5070 Ti. It's off by default, and marked beta while it's tuned: other warm colours
   such as wood and sand get a little of the texture too.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU

@@ -2142,7 +2142,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              video's worst for it), before upscaling, from a small network trained for it. It's made \
              up, not recovered: an even grain that moves with the face, not pores. It follows skin \
              tones, so wood, sand and the like in those colours get a little too. Best on 1080p; \
-             costs a few ms a frame there. 0 is off.",
+             costs under a millisecond a frame there on recent GPUs. 0 is off.",
         );
         ui.add(egui::Slider::new(&mut e.grain, 0.0..=1.0).text("Film grain")).on_hover_text(
             "Fine grain added after upscaling, at the screen's resolution, new every frame. It gives \

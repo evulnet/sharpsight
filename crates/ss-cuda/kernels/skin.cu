@@ -4,7 +4,8 @@
 // softly (a skin-tone range of Cb, Cr and Y), so walls and clothes are left alone.
 //
 // Run as five passes over 16x16 blocks, one a layer, with the 16 channels between them kept
-// as half floats in two buffers, a pixel's channels together. `skin_flags` first marks the
+// as half floats in two buffers, a pixel's channels together; the three 16 -> 16 layers on
+// the tensor cores. `skin_flags` first marks the
 // blocks with any skin; the layers work only on those and the blocks next to them (the
 // network sees 10 samples around, under a block's 16), and `skin_out` copies the rest.
 // Values in the buffers outside those blocks are left from earlier frames: they reach no
@@ -121,23 +122,73 @@ extern "C" __global__ void skin_l0(Skin s) {
     store16(s, s.a, x, y, acc);
 }
 
+// The 16 -> 16 layers, on the tensor cores: each 3x3 tap a 16-pixel by 16-channel product
+// with the tap's weights, as mma.sync's 16x8x8 half-float products (to float sums). A warp
+// works a 16-pixel stretch of a row at a time; its threads keep their share of the layer's
+// weights in registers. Blocks are 128 threads, one a 16x16 block of pixels.
+__device__ __forceinline__ unsigned pair(const Skin& s, unsigned long long buf, int x, int y, int ch) {
+    if (x < 0 || y < 0 || x >= s.width || y >= s.height) return 0u;
+    return *((const unsigned*)((const __half*)buf + ((long long)y * s.width + x) * 16 + ch));
+}
+
+__device__ __forceinline__ void mma(float* c, unsigned a0, unsigned a1, unsigned b) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b));
+}
+
 template <int D>
 __device__ __forceinline__ void mid(const Skin& s, const float* W, const float* B, unsigned long long src,
                                     unsigned long long dst) {
-    int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
-    if (x >= s.width || y >= s.height || !near_skin(s)) return;
-    float acc[16], in[16];
+    if (!near_skin(s)) return;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, t = lane & 3;
+    // This thread's weights (B fragments): for each tap, input half (8 channels) and output
+    // half, output channel g of the eight, input channels t*2 and t*2 + 1.
+    unsigned w[9][2][2];
 #pragma unroll
-    for (int o = 0; o < 16; o++) acc[o] = B[o];
+    for (int k = 0; k < 9; k++)
 #pragma unroll
-    for (int k = 0; k < 9; k++) {
-        load16(s, src, x + (k % 3 - 1) * D, y + (k / 3 - 1) * D, in);
+        for (int ks = 0; ks < 2; ks++)
 #pragma unroll
-        for (int o = 0; o < 16; o++)
+            for (int nt = 0; nt < 2; nt++) {
+                int o = nt * 8 + g, i = ks * 8 + t * 2;
+                __half2 h = __floats2half2_rn(W[(o * 16 + i) * 9 + k], W[(o * 16 + i + 1) * 9 + k]);
+                w[k][ks][nt] = *(unsigned*)&h;
+            }
+    float b[2][2];
 #pragma unroll
-            for (int i = 0; i < 16; i++) acc[o] += W[(o * 16 + i) * 9 + k] * in[i];
+    for (int nt = 0; nt < 2; nt++) b[nt][0] = B[nt * 8 + t * 2], b[nt][1] = B[nt * 8 + t * 2 + 1];
+    int x0 = blockIdx.x * 16;
+    for (int row = warp; row < 16; row += 4) {
+        int y = blockIdx.y * 16 + row;
+        if (y >= s.height) break;
+        // Pixels x0 + g (c[.][0..1]) and x0 + g + 8 (c[.][2..3]); output channels nt*8 + t*2, +1.
+        float c[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++) c[nt][0] = c[nt][2] = b[nt][0], c[nt][1] = c[nt][3] = b[nt][1];
+#pragma unroll
+        for (int k = 0; k < 9; k++) {
+            int dx = (k % 3 - 1) * D, yy = y + (k / 3 - 1) * D;
+#pragma unroll
+            for (int ks = 0; ks < 2; ks++) {
+                unsigned a0 = pair(s, src, x0 + g + dx, yy, ks * 8 + t * 2);
+                unsigned a1 = pair(s, src, x0 + g + 8 + dx, yy, ks * 8 + t * 2);
+#pragma unroll
+                for (int nt = 0; nt < 2; nt++) mma(c[nt], a0, a1, w[k][ks][nt]);
+            }
+        }
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+            int x = x0 + g + half * 8;
+            if (x >= s.width) continue;
+            __half* p = (__half*)dst + ((long long)y * s.width + x) * 16;
+#pragma unroll
+            for (int nt = 0; nt < 2; nt++)
+                *(__half2*)(p + nt * 8 + t * 2) =
+                    __floats2half2_rn(fmaxf(c[nt][half * 2], 0.f), fmaxf(c[nt][half * 2 + 1], 0.f));
+        }
     }
-    store16(s, dst, x, y, acc);
 }
 
 extern "C" __global__ void skin_l1(Skin s) { mid<2>(s, SKIN_W1, SKIN_B1, s.a, s.b); }

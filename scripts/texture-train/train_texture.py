@@ -224,7 +224,10 @@ def header(a):
              "// for the first layer's input).",
              f"#define SKIN_DIL {{{', '.join(str(d) for d in dl)}}}"]
     for i in range(5):
-        lines.append(f"__constant__ float SKIN_W{i}[] = {{{fmt(st[f'convs.{i}.weight'])}}};")
+        # The middle layers' are read by each thread for its own share (not all one value at
+        # once, as constant memory wants).
+        mem = "__device__ const" if 0 < i < 4 else "__constant__"
+        lines.append(f"{mem} float SKIN_W{i}[] = {{{fmt(st[f'convs.{i}.weight'])}}};")
         lines.append(f"__constant__ float SKIN_B{i}[] = {{{fmt(st[f'convs.{i}.bias'])}}};")
     out = os.path.join(ROOT, "out", f"{a.name}.h")
     open(out, "w").write("\n".join(lines) + "\n")

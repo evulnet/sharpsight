@@ -142,12 +142,14 @@ impl Skin {
         };
         let mut args = [arg(&mut a)];
         let (w, h) = (yuv.width, yuv.height);
-        // SAFETY: the arguments match the kernels'; the caller vouches for the memory. Each
-        // is a thread a pixel, in 16x16 blocks (which `skin_flags` marks).
+        // SAFETY: the arguments match the kernels'; the caller vouches for the memory. The
+        // rest are a thread a pixel, in the 16x16 blocks `skin_flags` marks.
         unsafe {
             self.flags.launch_2d(stream, w, h, &mut args)?;
-            for l in &self.layers {
-                l.launch_2d(stream, w, h, &mut args)?;
+            self.layers[0].launch_2d(stream, w, h, &mut args)?;
+            // The tensor cores' layers: 128 threads a 16x16 block.
+            for l in &self.layers[1..] {
+                l.launch(stream, (w.div_ceil(16), h.div_ceil(16)), (128, 1), &mut args)?;
             }
             self.out.launch_2d(stream, w, h, &mut args)?;
         }
