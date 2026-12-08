@@ -1,0 +1,39 @@
+# Training the skin texture network (experimental)
+
+Phone cameras' noise reduction takes the fine texture off skin before the video is even
+encoded, so faces come out waxy. These scripts train a small network that adds a
+plausible texture back. The texture is made up (what the phone erased can't be
+recovered), but it comes only from the picture, so it moves with the face rather than
+crawling.
+
+They need Python with PyTorch (CUDA), NumPy, OpenCV (5, for its YuNet face detector) and
+FFmpeg (an LGPL build will do). Data goes in `$TEXTURE_TRAIN_DIR` (by default
+`texture-train-data`).
+
+1. Tears of Steel's lossless 1080p frames (CC BY 3.0, © Blender Foundation,
+   mango.blender.org), from Xiph: about 38 GB, into `png/`.
+
+       python fetch_frames.py
+
+2. The shots with faces, from the 1080p film (`TOS_FILM`, or `src/tears_of_steel_1080p.mov`).
+   Every fifth shot is kept for testing:
+
+       python find_shots.py
+
+3. YuNet's model (MIT, from opencv_zoo) into `models/`:
+   `face_detection_yunet_2023mar.onnx`. Then make the phone versions and the skin masks:
+
+       python degrade.py
+
+4. Train, and apply to the test runs:
+
+       python train_texture.py --name t16d --dirs --tex 0.04
+       python train_texture.py --name t16d --apply
+
+5. Score, look and watch:
+
+       python score.py phone dir:texture-train-data/out-t16d
+       python look.py 9291 dir:texture-train-data/out-t16d
+       python clip.py t16d 9291 7849 --methods dir:texture-train-data/out-t16d
+
+`score.py`'s columns are described at its top. 1 is right for each, except PSNR.
