@@ -1931,10 +1931,11 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             ui.label(RichText::new("mean ms").strong());
             ui.label(RichText::new("95% ms").strong());
             ui.end_row();
-            let rows: [(&str, Option<Timing>, &str); 11] = [
+            let rows: [(&str, Option<Timing>, &str); 12] = [
                 ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
                 ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
                 ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
+                ("Skin", sm.skin, "Skin texture (a small network, on the GPU)"),
                 ("Convert", sm.convert, "YUV to RGB on the GPU"),
                 ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
                 ("Upscale", sm.upscale, "VSR upscaling"),
@@ -2136,6 +2137,13 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
              values smooth stronger steps, and at the top, faint texture too. 0 is off.",
         );
+        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture")).on_hover_text(
+            "Puts a fine, natural texture back on skin that noise reduction smoothed waxy (phone \
+             video's worst for it), before upscaling, from a small network trained for it. It's made \
+             up, not recovered: an even grain that moves with the face, not pores. It follows skin \
+             tones, so wood, sand and the like in those colours get a little too. Best on 1080p; \
+             costs a few ms a frame there. 0 is off.",
+        );
         ui.add(egui::Slider::new(&mut e.grain, 0.0..=1.0).text("Film grain")).on_hover_text(
             "Fine grain added after upscaling, at the screen's resolution, new every frame. It gives \
              back texture to skin, fabric and foliage that compression or VSR left waxy, and hides \
@@ -2256,8 +2264,13 @@ fn look_summary(e: &Enhance) -> String {
             Family::Standard.level_name(e.restore.level)
         )),
     }
-    for (name, v) in [("sharpen", e.sharpen), ("recover", e.upscale.recover), ("deband", e.deband), ("grain", e.grain)]
-    {
+    for (name, v) in [
+        ("sharpen", e.sharpen),
+        ("recover", e.upscale.recover),
+        ("deband", e.deband),
+        ("skin", e.skin),
+        ("grain", e.grain),
+    ] {
         if v > 0.0 {
             parts.push(format!("{name} {v:.2}"));
         }

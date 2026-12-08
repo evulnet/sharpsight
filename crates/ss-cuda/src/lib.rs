@@ -10,6 +10,7 @@ pub mod deint;
 mod ffi;
 pub mod kernels;
 mod memory;
+pub mod skin;
 
 use std::ffi::{CStr, c_int, c_void};
 use std::sync::OnceLock;

@@ -9,7 +9,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvPicture};
+use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvMatrix, YuvPicture};
+use sharpsight_cuda::skin::{Skin, SkinBuffers};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
 use sharpsight_vfx::{FrameGen, FrameGenQuality, Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
 
@@ -226,6 +227,8 @@ pub struct Stages {
     /// Deinterlacing or inverse telecine (GPU work, timed with its waits).
     pub deint: Option<f32>,
     pub upload: Option<f32>,
+    /// Skin texture.
+    pub skin: Option<f32>,
     pub convert: f32,
     pub restore: Option<f32>,
     pub upscale: Option<f32>,
@@ -240,6 +243,7 @@ impl Stages {
     pub fn gpu_total(&self) -> f32 {
         self.upload.unwrap_or(0.0)
             + self.deint.unwrap_or(0.0)
+            + self.skin.unwrap_or(0.0)
             + self.convert
             + self.restore.unwrap_or(0.0)
             + self.upscale.unwrap_or(0.0)
@@ -1370,12 +1374,37 @@ impl Converter {
     }
 }
 
+/// Skin texture on `yuv`'s luma, `strength` of it, into `bufs` (made for its size if they
+/// aren't): the new luma plane, and its pitch.
+fn skin_texture(
+    cuda: &'static Cuda,
+    bufs: &mut Option<SkinBuffers>,
+    stream: &Stream,
+    yuv: &YuvPicture,
+    strength: f32,
+) -> Result<(u64, usize)> {
+    let skin = Skin::get(cuda)?;
+    if !bufs.as_ref().is_some_and(|b| b.fits(yuv)) {
+        // The old ones may still be in use.
+        stream.sync()?;
+        *bufs = None;
+        *bufs = Some(SkinBuffers::new(cuda, yuv.width, yuv.height, yuv.bytes)?);
+    }
+    // SAFETY: the planes stay valid till the stream's synced, at the end of the frame; the
+    // buffers are ours, made for this size, and only replaced after a sync.
+    unsafe { skin.apply(stream, yuv, bufs.as_ref().expect("just made"), strength) }
+}
+
 struct GpuState {
     cuda: &'static Cuda,
     sdk: Result<&'static Sdk, String>,
     stream: Arc<Stream>,
-    events: [Event; 7],
+    events: [Event; 8],
     conv: Converter,
+    /// Skin texture's memory, for the size it last ran at.
+    skin: Option<SkinBuffers>,
+    /// It couldn't run, so it's not tried again.
+    skin_failed: bool,
     chain: Option<Chain>,
     chain_error: Option<String>,
     /// RTX HDR, after the chain, while it's wanted.
@@ -1426,14 +1455,16 @@ impl GpuState {
             Some(s) => s,
             None => Arc::new(Stream::new(cuda)?),
         };
-        let events = [(); 7].map(|_| Event::new(cuda));
+        let events = [(); 8].map(|_| Event::new(cuda));
         let events = match events {
-            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g)] => [a, b, c, d, e, f, g],
+            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h)] => [a, b, c, d, e, f, g, h],
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
         Ok(Self {
             measured_ready: None,
+            skin: None,
+            skin_failed: false,
             count: 0,
             pass_ms: [0.0; 3],
             frame_gen: None,
@@ -1573,7 +1604,7 @@ impl Gpu {
         };
 
         // Upload, for pictures decoded on the CPU.
-        let (mut ptrs, pitches, uploaded) = match &frame.src {
+        let (mut ptrs, mut pitches, uploaded) = match &frame.src {
             Src::Picture(pic) => g.conv.upload(pic, &stream)?,
             Src::Gpu(buf) => (buf.ptrs(), buf.pitches(), false),
         };
@@ -1581,6 +1612,30 @@ impl Gpu {
             offset_planes(&l, &mut ptrs, &pitches, x, y);
         }
         ev[1].record(&stream)?;
+
+        // Skin texture, on the luma, before anything else reads it. It's written to a plane
+        // of its own: the frame's kept as decoded (it can be shown again). Not on PQ, whose
+        // brightness steps are nothing like the SDR video it was trained on, or RGB.
+        let mut ran_skin = false;
+        if enhance.enabled
+            && enhance.skin > 0.0
+            && l.colours.transfer != Transfer::Pq
+            && l.matrix != YuvMatrix::Gbr
+            && !g.skin_failed
+        {
+            let yuv = Converter::picture(&l, &ptrs, &pitches);
+            match skin_texture(g.cuda, &mut g.skin, &stream, &yuv, enhance.skin) {
+                Ok((p, pitch)) => {
+                    (ptrs[0], pitches[0]) = (p, pitch);
+                    ran_skin = true;
+                }
+                Err(e) => {
+                    log::warn!("skin texture: {e:#}");
+                    g.skin_failed = true;
+                }
+            }
+        }
+        ev[7].record(&stream)?;
 
         // HDR: how bright this scene is, to tone map for it.
         let mut colours = l.colours;
@@ -1961,7 +2016,8 @@ impl Gpu {
             decode: decode_ms,
             deint: frame.deint_ms,
             upload: uploaded.then(|| ms(0, 1)),
-            convert: ms(1, 2),
+            skin: ran_skin.then(|| ms(1, 7)),
+            convert: ms(7, 2),
             restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
             upscale: ran_upscale.then(|| ms(3, 4).max(upscale_cpu)),
             hdr: hdr_cpu.map(|c| ms(4, 6).max(c)),

@@ -41,3 +41,9 @@ FFmpeg (an LGPL build will do). Data goes in `$TEXTURE_TRAIN_DIR` (by default
        python clip.py ta01 9291 7849 --methods dir:texture-train-data/out-ta01
 
 `score.py`'s columns are described at its top. 1 is right for each, except PSNR.
+
+6. Into the player: the weights as `crates/ss-cuda/kernels/skin_nn.h`, then the kernels'
+   PTX rebuilt (`scripts/build-kernels.ps1`). `skin_check` (an example in `crates/ss-cuda`)
+   runs them on one raw frame, to compare with the network here.
+
+       python train_texture.py --name ta01 --header
