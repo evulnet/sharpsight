@@ -2316,6 +2316,11 @@ fn look_summary(e: &Enhance) -> String {
 
 fn profiles(ui: &mut Ui, s: &Settings, st: &mut PanelState, actions: &mut Vec<Action>) {
     let changed = s.profile_changed();
+    // Asking about changes not saved only while there are some (Save or Revert up top
+    // answers it too).
+    if !changed {
+        st.switching = None;
+    }
     ui.horizontal(|ui| {
         ui.label("Profile").on_hover_text(
             "A profile keeps the enhancement, deinterlacing, HDR and black-bar settings. Changes apply at \
