@@ -1,7 +1,8 @@
 # Sharpsight
 
 A video player for Windows and Linux that makes video look better as it plays, using
-NVIDIA RTX Video Super Resolution, and shows you exactly what it's doing.
+NVIDIA RTX Video Super Resolution and small networks of its own, and shows you exactly
+what it's doing.
 
 NVIDIA RTX GPUs only. Any RTX card plays with VSR, and Auto picks the most it can keep up
 with. The full settings on 4K60 video (VSR's top levels with frame generation) need an
@@ -129,11 +130,11 @@ entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy p
 MIT or Apache-2.0, at your option. The third-party components shipped with it are listed
 in `THIRD-PARTY.txt` in the package.
 
-The deinterlacing networks were trained, with `scripts/deint-train/`, the skin texture
-network, with `scripts/texture-train/`, and the motion deblur network, with
-`scripts/blur-train/`, and the upscaler, with `scripts/upscale-train/`, on frames from the
-Blender Foundation's open movies *Sintel*, *Tears of Steel* and *Big Buck Bunny*
-(CC BY 3.0, © Blender Foundation, www.blender.org), plus generated patterns.
+Sharpsight's own networks (the deinterlacer, skin texture, motion deblur and upscaler)
+were trained on frames from the Blender Foundation's open movies *Sintel*, *Tears of
+Steel* and *Big Buck Bunny* (CC BY 3.0, © Blender Foundation, www.blender.org), plus
+generated patterns. The training scripts are in `scripts/deint-train/`,
+`scripts/texture-train/`, `scripts/blur-train/` and `scripts/upscale-train/`.
 
 What we've tried and measured on the picture is written up in
 [docs/research.md](docs/research.md). That covers the networks above, and how RTX Video's
