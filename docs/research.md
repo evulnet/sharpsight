@@ -277,17 +277,95 @@ Bicubic row.
 - **Measuring damage from the picture itself**, not only from the bitrate. A re-encoded
   low-resolution source at a high bitrate is still damaged.
 - **A temporal upscaler of our own**, 2× and trained on these frames, aimed at match and
-  steadiness rather than at sharpness.
+  steadiness rather than at sharpness: done, below.
+
+## Upscaling: our own network (shipped, beta)
+
+`scripts/upscale-train/`, and `crates/ss-cuda/kernels/upscale.cu` in the player, as the
+"Sharpsight (beta)" upscaler, and as a blend with VSR.
+
+**Network** (`train_upscale.py`): it sees the luma of the frame and the two before it.
+Seven dilated 3×3 layers (1, 2, 4, 8, 4, 2, 1) give the detail to add to a bicubic 2×
+upscale; the colour is bicubic. Two sizes, both trained on Tears of Steel plus runs from
+Sintel and Big Buck Bunny, from clean and streamed half-size versions alike:
+
+- **Normal**: width 48, at half the low-res size (each 2×2 of samples as channels).
+- **Ultra**: width 32, at the low-res size itself, for about 1.5 times the time.
+
+It's trained on L1 (weighted up where it moves), L1 on the fine detail, and
+frame-to-frame change matched to the original's, like the deblur. Nothing it learns from
+is VSR's output: NVIDIA's licence rules that out, so VSR is only scored against.
+
+**Results** (the same 32 held-out runs as above; the PyTorch rows are the network's own
+output, the others exported through the player as 10-bit HEVC):
+
+| From clean | Match | Steady | PSNR |
+|---|---|---|---|
+| VSR HighBitrate, High (VSR's best) | 0.922 | 6.90 | 39.74 |
+| Normal, PyTorch | 0.918 | 6.47 | 39.92 |
+| Ultra, PyTorch | 0.926 | 6.97 | 40.31 |
+| Normal, in the player | 0.914 | 5.97 | 39.48 |
+| Ultra, in the player | 0.921 | 6.18 | 39.77 |
+| **VSR blended with Normal, 50%, in the player** | 0.924 | 6.03 | 39.94 |
+| VSR blended with Ultra, 50%, in the player | 0.926 | 6.15 | 40.01 |
+
+| From streamed | Match | Steady | PSNR |
+|---|---|---|---|
+| VSR Standard, High (VSR's best) | 0.844 | 9.65 | 36.07 |
+| Normal, PyTorch | 0.833 | 9.41 | 35.96 |
+| Ultra, PyTorch | 0.840 | 9.97 | 36.08 |
+| Normal, in the player | 0.835 | 8.25 | 35.91 |
+| Ultra, in the player | 0.841 | 8.60 | 36.01 |
+| **VSR blended with Normal, 50%, in the player** | 0.846 | 8.51 | 36.15 |
+| VSR blended with Ultra, 50%, in the player | 0.848 | 8.71 | 36.17 |
+
+**Findings:**
+
+- **Ultra is level with VSR's best**, on both sources, and steadier. Normal is a little
+  behind. Ours is less sharp (fine-detail strength about 0.69 against VSR's 0.80), and
+  sharpening it doesn't close the gap: what it lacks is detail, not strength.
+- **The blend beats both.** Ours and VSR go wrong in different places, so their average
+  is better than either: +0.2 dB on VSR clean and +0.1 streamed in the player, and
+  steadier (6.90 to 6.03). The PyTorch mix promised more (+0.6 to +0.7 dB clean); part
+  of the gap is the player's kernel and encode, which cost our network about 0.4 dB on
+  its own too. 30% is sharper and 50% steadier, at the same PSNR. Blending Ultra instead
+  of Normal gains only 0.07 dB for half a millisecond more, so the blend uses Normal.
+- **The player's kernels match PyTorch** to 0.04 of an 8-bit step on average (0.19 at
+  most for Normal, 0.31 for Ultra), with the colour exactly kept. At 960×400 in, Normal
+  takes about 1.1 ms and Ultra about 1.6 ms on an RTX 5070 Ti.
+
+**What didn't work:**
+
+- **A clean-up before VSR** (`--scale 1`, the same network at the same size): +0.1 dB
+  at most (39.86 against 39.74 clean, 36.10 against 36.07 streamed). VSR's own Denoise
+  before upscaling is much worse: 37.98 clean, down 1.8 dB.
+- **More training data** (adding the Sintel and Big Buck Bunny runs) did little: the same
+  for a width-32 half-size network (39.64 against 39.61 clean), and for Ultra the same
+  clean but 0.1 dB down streamed (36.08 against 36.18), a little steadier. Width matters
+  more than data at this size.
+- **A steadier on VSR's output** (`train_steady.py`): it sees VSR's frame and the two
+  before, and was meant to keep detail from coming and going. Trained, it went dead (its
+  output is its input). Hand-made versions show why: without lining the frames up,
+  averaging them was worse than doing nothing even on synthetic flicker. Lined up with
+  `flow.py`, a hand-made steadier on VSR's real output changed almost nothing
+  (+0.04 to +0.06 dB, steadiness the same). VSR's variation between frames isn't random
+  noise that averaging removes.
+- **Lining up the upscaler's own frames** (round 3, `--align`): the same scores as
+  without, to the second decimal, and slightly less steady (6.59 against 6.47 Normal,
+  7.11 against 6.97 Ultra). The network already finds what it needs in the unaligned
+  frames, at this reach. So the player has no flow kernel yet; that waits for a use that
+  needs it (motion-compensated denoising, in [roadmap.md](roadmap.md)).
 
 ## Open questions
 
+The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
+
 - **Detail that comes and goes between frames with VSR.** VSR works one frame at a time,
-  so fine detail can be there in one frame and gone in the next. Networks that see the
-  neighbouring frames (as our deinterlacer and deblur do) are the way to fix it.
-- **A trained upscaler of our own.** Anything run every frame in a player has a budget of
-  a few milliseconds at 4K output, and VSR has NVIDIA's training data and dedicated
-  paths. Beating it on clean sources is a big project. Beating it on *steadiness* and
-  *real detail*, by using the neighbouring frames, is the more promising angle.
+  so fine detail can be there in one frame and gone in the next. Blending in our
+  upscaler makes it steadier; a steadier on VSR's output, even with the frames lined
+  up, didn't (above).
+- **Our upscaler at 4K.** It's level with VSR at 1920×800 out, but 1080p to 4K is about
+  5.4 times the work, beyond a 60 fps budget at today's speed.
 - **Real footage for scoring.** Everything here is made from clean frames, so there's
   ground truth. Checking on real phone and streaming video would need a different kind of
   scoring, such as no-reference measures or people's judgement.

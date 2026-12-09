@@ -12,7 +12,9 @@
 // It takes the converted picture (packed RGB, 8 or 10 bits a colour, as VSR does) and
 // makes one twice the size: each colour upscaled bicubically (as PyTorch's, which the
 // network was trained with), plus the network's luma change on all three (which leaves
-// the colour as it was).
+// the colour as it was). Or, given VSR's upscale of the same picture (the same size and
+// packing), a mix of the two: the two make different mistakes, so the mix is closer to
+// the truth than either (see docs/research.md).
 //
 // Per frame: `upscale_luma` (this frame's luma, kept for the next two), `upscale_pack`,
 // the layers (nnconv.cuh), then `upscale_out`.
@@ -39,6 +41,9 @@ struct Upscale {
     unsigned long long in, f, a, b, d;  // the layers' channels (16, width, width, width halves; OUT_CH floats)
     unsigned long long out;  // twice the size, packed as `src`
     int out_pitch;
+    unsigned long long vsr;  // VSR's upscale, as `out`, to mix with (or 0)
+    int vsr_pitch;
+    float mix;  // how much of ours in the mix (0 to 1)
 };
 
 __device__ inline float3 load(unsigned long long base, int pitch, int x, int y, int format) {
@@ -163,5 +168,10 @@ extern "C" __global__ void upscale_out(Upscale s) {
     float d = ((const float*)s.d)[((long long)(y / OUT_SIDE) * s.w2 + x / OUT_SIDE) * OUT_CH +
                                   (y % OUT_SIDE) * OUT_SIDE + x % OUT_SIDE];
     d *= 0.125f * s.strength * (255.f / 219.f);
-    store(s.out, s.out_pitch, x, y, s.format, make_float3(c.x + d, c.y + d, c.z + d));
+    float3 o = make_float3(c.x + d, c.y + d, c.z + d);
+    if (s.vsr) {
+        float3 v = load(s.vsr, s.vsr_pitch, x, y, s.format);
+        o = make_float3(v.x + s.mix * (o.x - v.x), v.y + s.mix * (o.y - v.y), v.z + s.mix * (o.z - v.z));
+    }
+    store(s.out, s.out_pitch, x, y, s.format, o);
 }

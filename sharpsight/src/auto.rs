@@ -18,13 +18,16 @@ pub struct Choice {
 }
 
 impl Choice {
-    /// `vsr` is the family VSR runs with, if it does.
+    /// `vsr` is the family VSR (or Sharpsight's own upscaler) runs with, if it does.
     pub fn label(&self, vsr: Option<Family>) -> String {
         let fg = match self.frame_gen {
             Some(q) => format!("frame generation {}", q.name()),
             None => "no frame generation".into(),
         };
         match (vsr, self.frame_gen.is_some()) {
+            (Some(Family::Sharpsight), _) => {
+                format!("Sharpsight's upscaler {}, {fg}", Family::Sharpsight.level_name(self.level))
+            }
             (Some(f), _) => format!("VSR {}, {fg}", f.level_name(self.level)),
             (None, true) => fg,
             (None, false) => "nothing to choose".into(),
@@ -50,7 +53,9 @@ fn ladder(s: &Situation) -> Vec<Choice> {
         }
         // Streaming only has two (Low and High round to them).
         Family::Streaming => &[Level::Ultra, Level::Medium],
-        Family::Bicubic | Family::Sharpsight => &[Level::High],
+        // Sharpsight's own: Ultra's network or Normal's.
+        Family::Sharpsight => &[Level::Ultra, Level::High],
+        Family::Bicubic => &[Level::High],
     };
     if s.multiplier < 2 {
         return levels.iter().map(|&level| Choice { level, frame_gen: None }).collect();

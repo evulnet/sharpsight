@@ -116,11 +116,23 @@ def pool_set(root, per_run, rng, L, C, scale):
     return L, C
 
 
+def align(y):
+    # y: [N, 3, h, w] -> the two earlier frames lined up with the last (flow.py's flow).
+    from flow import flow, warp
+    N, T, h, w = y.shape
+    cur = y[:, 2:3].float()
+    out = [warp(y[:, i:i + 1].float(), flow(y[:, i:i + 1].float(), cur)) for i in range(2)]
+    return torch.cat(out + [cur], 1).to(y.dtype)
+
+
 def losses(net, low, clean, a):
     # low: [N, 4, P, P], clean: [N, 4, 2P, 2P] (frames t to t + 3); the outputs are frames
     # t + 2 and t + 3, each from it and the two before.
     N = low.shape[0]
-    o = net(torch.cat([low[:, 0:3], low[:, 1:4]]))[:, 0]
+    inp = torch.cat([low[:, 0:3], low[:, 1:4]])
+    if getattr(a, "align", False):
+        inp = align(inp)
+    o = net(inp)[:, 0]
     c = torch.cat([clean[:, 2], clean[:, 3]])
     prev = torch.cat([clean[:, 1], clean[:, 2]])
     moving = (blur((c - prev).abs()[:, None], 2)[:, 0] > 4 / 255).float()
@@ -177,7 +189,7 @@ def train(a):
                   f"({(time.time() - t0) / step * 1000:.0f} ms a step)", flush=True)
     os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
     torch.save({"state": net.state_dict(), "width": a.width, "dilations": dil, "unshuffle": a.unshuffle,
-                "scale": a.scale, "skip": a.skip, "args": vars(a)}, os.path.join(ROOT, "out", f"{a.name}.pt"))
+                "scale": a.scale, "skip": a.skip, "align": a.align, "args": vars(a)}, os.path.join(ROOT, "out", f"{a.name}.pt"))
 
 
 def apply(a):
@@ -196,7 +208,8 @@ def apply(a):
             res = []
             with torch.no_grad():
                 for t in range(len(low)):
-                    o = net(y[t:t + 3][None])[0, 0]
+                    inp = y[t:t + 3][None]
+                    o = net(align(inp) if ck.get("align") else inp)[0, 0]
                     res.append((o * 255 + 0.5).clamp(0, 255).byte().cpu().numpy())
             if net.scale == 1:
                 lossless(os.path.join(ROOT, kind, f"{first:05d}.mp4"), np.stack(res),
@@ -277,6 +290,7 @@ if __name__ == "__main__":
     ap.add_argument("--scale", type=int, default=2, help="1: a clean-up at the low-res size (for VSR after)")
     ap.add_argument("--skip", action="store_true", help="the first layer's output added to the last's input")
     ap.add_argument("--sets", default="train", help="training sets in ROOT, comma separated")
+    ap.add_argument("--align", action="store_true", help="the earlier frames lined up with the last (flow.py)")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--header", action="store_true", help="the weights for crates/ss-cuda/kernels/upscale.cu")
     a = ap.parse_args()

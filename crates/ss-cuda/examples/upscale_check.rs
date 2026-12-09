@@ -35,13 +35,13 @@ fn main() -> Result<()> {
     // SAFETY: our buffers, of the sizes given, kept till the stream's synced.
     unsafe {
         Copy2d { src: host.mem(3 * bytes), dst: dev.mem(3 * bytes), row_bytes: 3 * bytes, rows: 1 }.enqueue(&stream)?;
-        up.apply(&stream, &pic(0), &big, &mut bufs, strength, Step::Restart)?;
-        up.apply(&stream, &pic(1), &big, &mut bufs, strength, Step::Next)?;
-        up.apply(&stream, &pic(2), &big, &mut bufs, strength, Step::Next)?;
+        up.apply(&stream, &pic(0), &big, None, &mut bufs, strength, Step::Restart)?;
+        up.apply(&stream, &pic(1), &big, None, &mut bufs, strength, Step::Next)?;
+        up.apply(&stream, &pic(2), &big, None, &mut bufs, strength, Step::Next)?;
         stream.sync()?;
         let t = std::time::Instant::now();
         for _ in 0..50 {
-            up.apply(&stream, &pic(2), &big, &mut bufs, strength, Step::Same)?;
+            up.apply(&stream, &pic(2), &big, None, &mut bufs, strength, Step::Same)?;
         }
         stream.sync()?;
         println!("{:.3} ms a frame", t.elapsed().as_secs_f64() * 1000.0 / 50.0);

@@ -273,11 +273,14 @@ pub struct Upscale {
     pub strength: f32,
     /// How much of the detail VSR smoothed away is put back, 0 (none) to 1 (all of it).
     pub recover: f32,
+    /// How much of Sharpsight's own upscaler is mixed into VSR's, 0 (none) to 1 (all ours).
+    /// VSR then makes exactly twice the video's size, as ours does.
+    pub blend: f32,
 }
 
 impl Default for Upscale {
     fn default() -> Self {
-        Self { family: Family::Auto, level: Level::High, strength: 1.0, recover: 0.0 }
+        Self { family: Family::Auto, level: Level::High, strength: 1.0, recover: 0.0, blend: 0.0 }
     }
 }
 

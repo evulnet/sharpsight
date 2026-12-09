@@ -81,6 +81,9 @@ struct UpscaleArgs {
     d: u64,
     out: u64,
     out_pitch: i32,
+    vsr: u64,
+    vsr_pitch: i32,
+    mix: f32,
 }
 
 /// The memory a picture's size needs, for a network: the frames' luma (this one's and the
@@ -186,17 +189,20 @@ impl Upscale {
     }
 
     /// `src` upscaled into `out` (twice its size, packed the same way), with `strength`
-    /// (0 to 1) of the network's change on a bicubic upscale. `bufs` keep this frame's luma
-    /// for the two after.
+    /// (0 to 1) of the network's change on a bicubic upscale. With `blend`, VSR's upscale
+    /// of `src` (as `out`) and how much of ours to mix into it (0 to 1). `bufs` keep this
+    /// frame's luma for the two after.
     ///
     /// # Safety
-    /// `src` and `out` must be the sizes and packing given and stay valid until the stream's
-    /// past this; `bufs` too.
+    /// `src`, `out` and `blend`'s picture must be the sizes and packing given and stay valid
+    /// until the stream's past this; `bufs` too.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn apply(
         &self,
         stream: &Stream,
         src: &Packed,
         out: &Packed,
+        blend: Option<(&Packed, f32)>,
         bufs: &mut UpscaleBuffers,
         strength: f32,
         step: Step,
@@ -206,6 +212,12 @@ impl Upscale {
             (out.width, out.height) == (src.width * 2, src.height * 2) && out.ten_bit == src.ten_bit,
             "the upscaler writes a picture twice the size, packed the same way"
         );
+        if let Some((v, _)) = blend {
+            anyhow::ensure!(
+                (v.width, v.height, v.ten_bit) == (out.width, out.height, out.ten_bit),
+                "VSR's picture to blend with isn't the upscaler's size and packing"
+            );
+        }
         if step != Step::Same || bufs.held == 0 {
             if step == Step::Next && bufs.held > 0 {
                 bufs.newest = (bufs.newest + 1) % 3;
@@ -235,6 +247,9 @@ impl Upscale {
             d: bufs.d.ptr(),
             out: out.ptr,
             out_pitch: out.pitch as i32,
+            vsr: blend.map_or(0, |(v, _)| v.ptr),
+            vsr_pitch: blend.map_or(0, |(v, _)| v.pitch as i32),
+            mix: blend.map_or(1.0, |(_, k)| k.clamp(0.0, 1.0)),
         };
         let mut args = [arg(&mut a)];
         let grid = (w2.div_ceil(16), h2.div_ceil(16));
@@ -260,8 +275,8 @@ mod tests {
     #[test]
     fn args_match_the_kernel() {
         // 8 + 4 ints, 3 pointers, 2 ints and a float (then 4 bytes' padding), 6 pointers,
-        // an int (and 4 bytes' padding).
-        assert_eq!(std::mem::size_of::<UpscaleArgs>(), 8 + 16 + 24 + 12 + 4 + 48 + 4 + 4);
+        // an int (and 4 bytes' padding), a pointer, an int and a float.
+        assert_eq!(std::mem::size_of::<UpscaleArgs>(), 8 + 16 + 24 + 12 + 4 + 48 + 4 + 4 + 8 + 4 + 4);
     }
 
     #[test]

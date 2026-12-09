@@ -1431,7 +1431,7 @@ struct OursPass {
 
 /// `src` upscaled by Sharpsight's own network into `pass`'s plane (made again for a new
 /// size or packing), from this frame and the two before (`pts` a frame after the last
-/// continues; anything else starts again).
+/// continues; anything else starts again); with `blend`, mixed into VSR's upscale.
 #[allow(clippy::too_many_arguments)]
 fn our_upscale(
     cuda: &'static Cuda,
@@ -1439,6 +1439,7 @@ fn our_upscale(
     stream: &Stream,
     net: Net,
     src: &Plane,
+    blend: Option<(&sharpsight_cuda::kernels::Packed, f32)>,
     strength: f32,
     pts: f64,
     frame_time: f64,
@@ -1466,7 +1467,7 @@ fn our_upscale(
     p.last = Some(pts);
     // SAFETY: the planes and buffers are ours, the sizes given, and kept until the stream's
     // past this (they're only dropped after a sync).
-    unsafe { up.apply(stream, &src.packed(), &p.out.packed(), &mut p.bufs, strength, step) }
+    unsafe { up.apply(stream, &src.packed(), &p.out.packed(), blend, &mut p.bufs, strength, step) }
 }
 
 struct GpuState {
@@ -1663,8 +1664,19 @@ impl Gpu {
             && !l.colours.transfer.is_hdr()
             && !g.ours_failed
             && key.upscale.is_some_and(|(uw, uh)| uw > w && uh > h);
+        // Or blended into VSR's upscale: both exactly twice the size.
+        let blend = enhance.enabled
+            && enhance.upscale.blend > 0.0
+            && !matches!(enhance.upscale.family, Family::Bicubic | Family::Sharpsight)
+            && !l.colours.transfer.is_hdr()
+            && !g.ours_failed
+            && w * 2 <= 8192
+            && h * 2 <= 8192
+            && key.upscale.is_some_and(|(uw, uh)| uw > w && uh > h);
         if ours {
             key.upscale = None;
+        } else if blend {
+            key.upscale = Some((w * 2, h * 2));
         } else {
             g.ours = None;
         }
@@ -1957,33 +1969,50 @@ impl Gpu {
             ev[3].record(&stream)?;
         }
         let mut ran_ours = false;
-        if ours {
+        // VSR's upscale, to blend ours into.
+        let vsr_out = match &g.chain {
+            Some(Chain { upscale: Some((_, p)), .. }) if blend && ran_upscale => Some(p.packed()),
+            _ => None,
+        };
+        if ours || vsr_out.is_some() {
             let src = match &g.chain {
                 Some(Chain { restore: Some((_, p)), .. }) if ran_restore => p,
                 _ => rgba,
             };
-            if timed {
+            // Blending, VSR's time's in the pass's (from before VSR ran).
+            if timed && vsr_out.is_none() {
                 stream.sync()?;
             }
             let t = Instant::now();
-            let strength = enhance.upscale.strength.clamp(0.0, 1.0);
-            let ultra = Family::Sharpsight.step(enhance.upscale.level) == 1;
+            let (strength, ultra) = if ours {
+                (enhance.upscale.strength.clamp(0.0, 1.0), Family::Sharpsight.step(enhance.upscale.level) == 1)
+            } else {
+                (1.0, false)
+            };
             let net = if ultra { Net::Full } else { Net::Half };
-            match our_upscale(g.cuda, &mut g.ours, &stream, net, src, strength, frame.pts, run.frame_time) {
+            let mix = vsr_out.as_ref().map(|v| (v, enhance.upscale.blend.clamp(0.0, 1.0)));
+            match our_upscale(g.cuda, &mut g.ours, &stream, net, src, mix, strength, frame.pts, run.frame_time) {
                 Ok(()) => {
                     if timed {
                         stream.sync()?;
-                        g.pass_ms[1] = t.elapsed().as_secs_f32() * 1000.0;
+                        if mix.is_some() {
+                            g.pass_ms[1] += t.elapsed().as_secs_f32() * 1000.0;
+                        } else {
+                            g.pass_ms[1] = t.elapsed().as_secs_f32() * 1000.0;
+                        }
                     }
                     upscale_cpu = g.pass_ms[1];
                     ran_upscale = true;
                     ran_ours = true;
-                    let what = format!(
-                        "Sharpsight's upscaler (beta, {}) to twice the size ({:.0}%)",
-                        if ultra { "Ultra" } else { "Normal" },
-                        strength * 100.0
-                    );
-                    chain_desc = if ran_restore { format!("{chain_desc}, then {what}") } else { what };
+                    let what = match mix {
+                        Some((_, k)) => format!("blended with Sharpsight's upscaler (beta, {:.0}%)", k * 100.0),
+                        None => format!(
+                            "Sharpsight's upscaler (beta, {}) to twice the size ({:.0}%)",
+                            if ultra { "Ultra" } else { "Normal" },
+                            strength * 100.0
+                        ),
+                    };
+                    chain_desc = if ran_restore || mix.is_some() { format!("{chain_desc}, then {what}") } else { what };
                 }
                 Err(e) => {
                     log::warn!("Sharpsight's upscaler: {e:#}");
@@ -2258,7 +2287,7 @@ impl Gpu {
             bars: None,
             shown_rate,
             framegen,
-            auto: auto.then(|| self.auto.summary(vsr)).flatten(),
+            auto: auto.then(|| self.auto.summary(vsr || ours)).flatten(),
         };
         Ok((slot, info, between, hidden))
     }

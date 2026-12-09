@@ -2165,6 +2165,15 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
                 },
             );
         }
+        if !matches!(family, Family::Bicubic | Family::Sharpsight) {
+            ui.add(egui::Slider::new(&mut e.upscale.blend, 0.0..=1.0).text("Blend in Sharpsight's upscaler"))
+                .on_hover_text(
+                    "Beta. Mixes Sharpsight's own upscaler into VSR's: the two make different mistakes, so \
+                     the mix is closer to the real detail and steadier than either (about half is best). \
+                     VSR then makes exactly twice the video's size, and the display scales the rest. SDR \
+                     video only; costs about a millisecond more.",
+                );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Output size");
             let scale = matches!(e.output, OutputSize::Scale(_));
@@ -2297,6 +2306,7 @@ fn look_summary(e: &Enhance) -> String {
     for (name, v) in [
         ("sharpen", e.sharpen),
         ("recover", e.upscale.recover),
+        ("Sharpsight blend", e.upscale.blend),
         ("deband", e.deband),
         ("motion deblur", e.motion_deblur),
         ("skin", e.skin),
