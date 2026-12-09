@@ -1931,10 +1931,11 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             ui.label(RichText::new("mean ms").strong());
             ui.label(RichText::new("95% ms").strong());
             ui.end_row();
-            let rows: [(&str, Option<Timing>, &str); 12] = [
+            let rows: [(&str, Option<Timing>, &str); 13] = [
                 ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
                 ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
                 ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
+                ("Deblur", sm.deblur, "Motion deblur (a network, on the GPU)"),
                 ("Skin", sm.skin, "Skin texture (a small network, on the GPU)"),
                 ("Convert", sm.convert, "YUV to RGB on the GPU"),
                 ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
@@ -2071,6 +2072,12 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         // In the order the picture goes through them, each group saying whose it is.
         section(ui, "Before upscaling", "Sharpsight");
+        ui.add(egui::Slider::new(&mut e.motion_deblur, 0.0..=1.0).text("Motion deblur (BETA)")).on_hover_text(
+            "Beta: new, and still being tuned. Takes some of the smear off things that move in video \
+             shot with a slow shutter (phones in low light, mostly), from a network trained for it that \
+             looks at this frame and the two before. It brings back real detail, not made-up sharpness, \
+             but only some of it: long smears stay soft. Still parts are left alone. 0 is off.",
+        );
         ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture (BETA)")).on_hover_text(
             "Beta: new, and still being tuned. Puts a fine, natural texture back on skin that noise \
              reduction smoothed waxy (phone video's worst for it), from a small network trained for \
@@ -2285,6 +2292,7 @@ fn look_summary(e: &Enhance) -> String {
         ("sharpen", e.sharpen),
         ("recover", e.upscale.recover),
         ("deband", e.deband),
+        ("motion deblur", e.motion_deblur),
         ("skin", e.skin),
         ("grain", e.grain),
     ] {

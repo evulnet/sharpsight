@@ -42,6 +42,14 @@ best. Sharpsight is built around it.
   original's to 77%, with no loss in PSNR. It costs under 1 ms a frame at 1080p on an
   RTX 5070 Ti. It's off by default, and marked beta while it's tuned: other warm colours
   such as wood and sand get a little of the texture too.
+- **Motion deblur (beta).** A slow shutter (a phone's in low light, mostly) smears
+  anything that moves. RTX Video's own deblur only sharpens: on test clips it doubles
+  the detail's strength but takes the picture *further* from the sharp original, and
+  spoils still areas. Sharpsight's network looks at each frame and the two before it,
+  and puts back real detail, closer to the original by every measure, with still areas
+  left alone. It brings back only some of it, so long smears stay soft. It runs before
+  upscaling and costs under 2 ms a frame at 1080p on an RTX 5070 Ti. It's off by
+  default.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to
@@ -114,7 +122,12 @@ entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy p
 MIT or Apache-2.0, at your option. The third-party components shipped with it are listed
 in `THIRD-PARTY.txt` in the package.
 
-The deinterlacing networks were trained, with `scripts/deint-train/`, and the skin texture
-network, with `scripts/texture-train/`, on frames from the
+The deinterlacing networks were trained, with `scripts/deint-train/`, the skin texture
+network, with `scripts/texture-train/`, and the motion deblur network, with
+`scripts/blur-train/`, on frames from the
 Blender Foundation's open movies *Sintel*, *Tears of Steel* and *Big Buck Bunny*
 (CC BY 3.0, © Blender Foundation, www.blender.org), plus generated patterns.
+
+What we've tried and measured on the picture is written up in
+[docs/research.md](docs/research.md). That covers the networks above, and how RTX Video's
+deblur and upscaling compare with the originals.

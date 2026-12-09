@@ -28,6 +28,9 @@ pub struct Enhance {
     pub deband: f32,
     /// Skin texture put back (by a small trained network, before upscaling), 0 (off) to 1.
     pub skin: f32,
+    /// A long shutter's motion blur taken back off (by a trained network, from this frame
+    /// and the two before, before upscaling), 0 (off) to 1.
+    pub motion_deblur: f32,
     /// Film grain added as it's drawn, after upscaling, 0 (none) to 1.
     pub grain: f32,
     /// Frames made in between the video's, up to the display's refresh rate.
@@ -131,6 +134,7 @@ impl Default for Enhance {
             chroma_from_luma: true,
             deband: 0.0,
             skin: 0.0,
+            motion_deblur: 0.0,
             grain: 0.0,
             frame_gen: FrameGen::default(),
             auto: false,

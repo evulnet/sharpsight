@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Step};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvMatrix, YuvPicture};
 use sharpsight_cuda::skin::{Skin, SkinBuffers};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
@@ -227,6 +228,8 @@ pub struct Stages {
     /// Deinterlacing or inverse telecine (GPU work, timed with its waits).
     pub deint: Option<f32>,
     pub upload: Option<f32>,
+    /// Motion deblur.
+    pub deblur: Option<f32>,
     /// Skin texture.
     pub skin: Option<f32>,
     pub convert: f32,
@@ -243,6 +246,7 @@ impl Stages {
     pub fn gpu_total(&self) -> f32 {
         self.upload.unwrap_or(0.0)
             + self.deint.unwrap_or(0.0)
+            + self.deblur.unwrap_or(0.0)
             + self.skin.unwrap_or(0.0)
             + self.convert
             + self.restore.unwrap_or(0.0)
@@ -1395,16 +1399,42 @@ fn skin_texture(
     unsafe { skin.apply(stream, yuv, bufs.as_ref().expect("just made"), strength) }
 }
 
+/// Motion deblur on `yuv`'s luma, `strength` of it, into `bufs` (made for its size if they
+/// aren't, starting again): the new luma plane, and its pitch.
+fn motion_deblur(
+    cuda: &'static Cuda,
+    bufs: &mut Option<DeblurBuffers>,
+    stream: &Stream,
+    yuv: &YuvPicture,
+    strength: f32,
+    mut step: Step,
+) -> Result<(u64, usize)> {
+    let deblur = Deblur::get(cuda)?;
+    if !bufs.as_ref().is_some_and(|b| b.fits(yuv)) {
+        stream.sync()?;
+        *bufs = None;
+        *bufs = Some(DeblurBuffers::new(cuda, yuv.width, yuv.height, yuv.bytes)?);
+        step = Step::Restart;
+    }
+    // SAFETY: as skin_texture's; the frames kept are copies of ours.
+    unsafe { deblur.apply(stream, yuv, bufs.as_mut().expect("just made"), strength, step) }
+}
+
 struct GpuState {
     cuda: &'static Cuda,
     sdk: Result<&'static Sdk, String>,
     stream: Arc<Stream>,
-    events: [Event; 8],
+    events: [Event; 9],
     conv: Converter,
     /// Skin texture's memory, for the size it last ran at.
     skin: Option<SkinBuffers>,
     /// It couldn't run, so it's not tried again.
     skin_failed: bool,
+    /// Motion deblur's memory (with the last frames' luma), for the size it last ran at.
+    deblur: Option<DeblurBuffers>,
+    /// The time of the frame it last ran on.
+    deblur_last: Option<f64>,
+    deblur_failed: bool,
     chain: Option<Chain>,
     chain_error: Option<String>,
     /// RTX HDR, after the chain, while it's wanted.
@@ -1455,9 +1485,9 @@ impl GpuState {
             Some(s) => s,
             None => Arc::new(Stream::new(cuda)?),
         };
-        let events = [(); 8].map(|_| Event::new(cuda));
+        let events = [(); 9].map(|_| Event::new(cuda));
         let events = match events {
-            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h)] => [a, b, c, d, e, f, g, h],
+            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h), Ok(i)] => [a, b, c, d, e, f, g, h, i],
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
@@ -1465,6 +1495,9 @@ impl GpuState {
             measured_ready: None,
             skin: None,
             skin_failed: false,
+            deblur: None,
+            deblur_last: None,
+            deblur_failed: false,
             count: 0,
             pass_ms: [0.0; 3],
             frame_gen: None,
@@ -1612,6 +1645,36 @@ impl Gpu {
             offset_planes(&l, &mut ptrs, &pitches, x, y);
         }
         ev[1].record(&stream)?;
+
+        // Motion deblur, first (it was trained on the luma as it comes), into a plane of its
+        // own. From this frame and the two before: the next frame, a frame later (or up to
+        // half one more, for timestamps' rounding); anything else starts again.
+        let mut ran_deblur = false;
+        if enhance.enabled
+            && enhance.motion_deblur > 0.0
+            && l.colours.transfer != Transfer::Pq
+            && l.matrix != YuvMatrix::Gbr
+            && !g.deblur_failed
+        {
+            let step = match g.deblur_last {
+                Some(t) if (t - frame.pts).abs() < 1e-6 => Step::Same,
+                Some(t) if frame.pts > t && frame.pts - t < 1.5 * run.frame_time => Step::Next,
+                _ => Step::Restart,
+            };
+            let yuv = Converter::picture(&l, &ptrs, &pitches);
+            match motion_deblur(g.cuda, &mut g.deblur, &stream, &yuv, enhance.motion_deblur, step) {
+                Ok((p, pitch)) => {
+                    (ptrs[0], pitches[0]) = (p, pitch);
+                    ran_deblur = true;
+                }
+                Err(e) => {
+                    log::warn!("motion deblur: {e:#}");
+                    g.deblur_failed = true;
+                }
+            }
+        }
+        g.deblur_last = ran_deblur.then_some(frame.pts);
+        ev[8].record(&stream)?;
 
         // Skin texture, on the luma, before anything else reads it. It's written to a plane
         // of its own: the frame's kept as decoded (it can be shown again). Not on PQ, whose
@@ -2016,7 +2079,8 @@ impl Gpu {
             decode: decode_ms,
             deint: frame.deint_ms,
             upload: uploaded.then(|| ms(0, 1)),
-            skin: ran_skin.then(|| ms(1, 7)),
+            deblur: ran_deblur.then(|| ms(1, 8)),
+            skin: ran_skin.then(|| ms(8, 7)),
             convert: ms(7, 2),
             restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
             upscale: ran_upscale.then(|| ms(3, 4).max(upscale_cpu)),
