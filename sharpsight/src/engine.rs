@@ -12,12 +12,13 @@ use anyhow::{Context, Result};
 use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Step};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvMatrix, YuvPicture};
 use sharpsight_cuda::skin::{Skin, SkinBuffers};
+use sharpsight_cuda::upscale::{Net, Upscale, UpscaleBuffers};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
 use sharpsight_vfx::{FrameGen, FrameGenQuality, Image, Mode, Pixels, Sdk, SuperRes, TrueHdr};
 
 use crate::deint::{Fields, Frame, Src};
 use crate::interop::{SharedBuffer, Sharer};
-use crate::settings::{DeintMode, Deinterlace, Enhance, OutputSize};
+use crate::settings::{DeintMode, Deinterlace, Enhance, Family, OutputSize};
 use crate::source::{DecodePath, Layout, Next, Picture, Planes, Source};
 
 pub enum Command {
@@ -1420,6 +1421,54 @@ fn motion_deblur(
     unsafe { deblur.apply(stream, yuv, bufs.as_mut().expect("just made"), strength, step) }
 }
 
+/// Sharpsight's own upscaler's memory and output (twice the size it last ran at).
+struct OursPass {
+    bufs: UpscaleBuffers,
+    out: Plane,
+    /// The time of the frame it last ran on.
+    last: Option<f64>,
+}
+
+/// `src` upscaled by Sharpsight's own network into `pass`'s plane (made again for a new
+/// size or packing), from this frame and the two before (`pts` a frame after the last
+/// continues; anything else starts again).
+#[allow(clippy::too_many_arguments)]
+fn our_upscale(
+    cuda: &'static Cuda,
+    pass: &mut Option<OursPass>,
+    stream: &Stream,
+    net: Net,
+    src: &Plane,
+    strength: f32,
+    pts: f64,
+    frame_time: f64,
+) -> Result<()> {
+    anyhow::ensure!(src.pixel != Pixel::RgbaF16, "the upscaler takes 8- or 10-bit pictures");
+    let up = Upscale::get(cuda, net)?;
+    let fits = pass.as_ref().is_some_and(|p| {
+        p.bufs.fits(net, src.width, src.height) && p.out.pixel == src.pixel && p.out.width == src.width * 2
+    });
+    if !fits {
+        stream.sync()?;
+        *pass = None;
+        *pass = Some(OursPass {
+            bufs: UpscaleBuffers::new(cuda, net, src.width, src.height)?,
+            out: Plane::with_pixel(cuda, src.width * 2, src.height * 2, src.pixel)?,
+            last: None,
+        });
+    }
+    let p = pass.as_mut().expect("just made");
+    let step = match p.last {
+        Some(t) if (t - pts).abs() < 1e-6 => Step::Same,
+        Some(t) if pts > t && pts - t < 1.5 * frame_time => Step::Next,
+        _ => Step::Restart,
+    };
+    p.last = Some(pts);
+    // SAFETY: the planes and buffers are ours, the sizes given, and kept until the stream's
+    // past this (they're only dropped after a sync).
+    unsafe { up.apply(stream, &src.packed(), &p.out.packed(), &mut p.bufs, strength, step) }
+}
+
 struct GpuState {
     cuda: &'static Cuda,
     sdk: Result<&'static Sdk, String>,
@@ -1435,6 +1484,9 @@ struct GpuState {
     /// The time of the frame it last ran on.
     deblur_last: Option<f64>,
     deblur_failed: bool,
+    /// Sharpsight's own upscaler, while it's chosen; and if it couldn't run.
+    ours: Option<OursPass>,
+    ours_failed: bool,
     chain: Option<Chain>,
     chain_error: Option<String>,
     /// RTX HDR, after the chain, while it's wanted.
@@ -1498,6 +1550,8 @@ impl GpuState {
             deblur: None,
             deblur_last: None,
             deblur_failed: false,
+            ours: None,
+            ours_failed: false,
             count: 0,
             pass_ms: [0.0; 3],
             frame_gen: None,
@@ -1596,11 +1650,24 @@ impl Gpu {
 
         // Deep sources, and colours that are worked on, go to VSR in 10 bits (all it takes
         // beside 8), or without it to the display in half floats.
-        let key = ChainKey {
+        let mut key = ChainKey {
             source: (w, h),
             restore: enhance.restore.mode().is_some(),
             upscale: upscale_size(enhance, (w, h), target),
         };
+        // Sharpsight's own upscaler (beta) in VSR's upscaling's place: shown bigger than the
+        // video, SDR, to exactly twice its size (the display scales the rest). VSR's chain
+        // still restores first, if that's on.
+        let ours = enhance.enabled
+            && enhance.upscale.family == Family::Sharpsight
+            && !l.colours.transfer.is_hdr()
+            && !g.ours_failed
+            && key.upscale.is_some_and(|(uw, uh)| uw > w && uh > h);
+        if ours {
+            key.upscale = None;
+        } else {
+            g.ours = None;
+        }
         let vsr = enhance.enabled && g.sdk.is_ok() && (key.restore || key.upscale.is_some());
 
         // Auto: its choice of level and frame generation, in place of the ones set.
@@ -1742,7 +1809,7 @@ impl Gpu {
             && self.screen.hdr.is_some();
         // Debanded gradients have steps finer than 8 bits: they're kept, or dithered.
         let deep = l.bits > 8 || stage.is_some() || colour_target.deband > 0.0;
-        let pixel = match (deep && !sdr_to_hdr, vsr) {
+        let pixel = match (deep && !sdr_to_hdr, vsr || ours) {
             (false, _) => Pixel::Rgba8,
             (true, true) => Pixel::Rgb10a2,
             (true, false) => Pixel::RgbaF16,
@@ -1889,10 +1956,47 @@ impl Gpu {
         if !ran_restore {
             ev[3].record(&stream)?;
         }
+        let mut ran_ours = false;
+        if ours {
+            let src = match &g.chain {
+                Some(Chain { restore: Some((_, p)), .. }) if ran_restore => p,
+                _ => rgba,
+            };
+            if timed {
+                stream.sync()?;
+            }
+            let t = Instant::now();
+            let strength = enhance.upscale.strength.clamp(0.0, 1.0);
+            let ultra = Family::Sharpsight.step(enhance.upscale.level) == 1;
+            let net = if ultra { Net::Full } else { Net::Half };
+            match our_upscale(g.cuda, &mut g.ours, &stream, net, src, strength, frame.pts, run.frame_time) {
+                Ok(()) => {
+                    if timed {
+                        stream.sync()?;
+                        g.pass_ms[1] = t.elapsed().as_secs_f32() * 1000.0;
+                    }
+                    upscale_cpu = g.pass_ms[1];
+                    ran_upscale = true;
+                    ran_ours = true;
+                    let what = format!(
+                        "Sharpsight's upscaler (beta, {}) to twice the size ({:.0}%)",
+                        if ultra { "Ultra" } else { "Normal" },
+                        strength * 100.0
+                    );
+                    chain_desc = if ran_restore { format!("{chain_desc}, then {what}") } else { what };
+                }
+                Err(e) => {
+                    log::warn!("Sharpsight's upscaler: {e:#}");
+                    g.ours_failed = true;
+                    g.ours = None;
+                }
+            }
+        }
         ev[4].record(&stream)?;
 
         // What's shown: the chain's last output, or the converted picture, then RTX HDR's.
         let mut last: &Plane = match &g.chain {
+            _ if ran_ours => &g.ours.as_ref().expect("ran").out,
             Some(Chain { upscale: Some((_, p)), .. }) if ran_upscale => p,
             Some(Chain { restore: Some((_, p)), .. }) if ran_restore => p,
             _ => rgba,
@@ -2106,7 +2210,7 @@ impl Gpu {
         );
         let ran_hdr = hdr_cpu.is_some();
         if ran_hdr {
-            chain_desc = if g.chain.is_some() && (ran_restore || ran_upscale) {
+            chain_desc = if (g.chain.is_some() && (ran_restore || ran_upscale)) || ran_ours {
                 format!("{chain_desc}, then RTX HDR")
             } else {
                 "RTX HDR".to_string()

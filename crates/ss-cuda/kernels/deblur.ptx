@@ -771,8 +771,8 @@ $L__BB0_23:
 	or.b32  	%r118, %r117, %r116;
 	cvta.to.global.u64 	%rd2, %rd22;
 	add.s32 	%r119, %r118, -1;
-	cvta.to.global.u64 	%rd29, %rd21;
 	cvt.s64.s32 	%rd3, %r119;
+	cvta.to.global.u64 	%rd29, %rd21;
 	add.s32 	%r120, %r118, 7;
 	cvt.s64.s32 	%rd4, %r120;
 	shl.b32 	%r121, %r1, 2;
@@ -1623,8 +1623,8 @@ $L__BB1_80:
 	or.b32  	%r190, %r189, %r188;
 	cvta.to.global.u64 	%rd2, %rd23;
 	add.s32 	%r191, %r190, -1;
-	cvta.to.global.u64 	%rd29, %rd22;
 	cvt.s64.s32 	%rd3, %r191;
+	cvta.to.global.u64 	%rd29, %rd22;
 	add.s32 	%r192, %r190, 7;
 	cvt.s64.s32 	%rd4, %r192;
 	shl.b32 	%r193, %r1, 2;
@@ -2979,8 +2979,8 @@ $L__BB2_152:
 	cvt.s64.s32 	%rd2, %r172;
 	cvta.to.global.u64 	%rd3, %rd22;
 	add.s32 	%r184, %r183, -2;
-	cvta.to.global.u64 	%rd4, %rd23;
-	cvt.s64.s32 	%rd5, %r184;
+	cvt.s64.s32 	%rd4, %r184;
+	cvta.to.global.u64 	%rd5, %rd23;
 	add.s32 	%r185, %r183, 6;
 	cvt.s64.s32 	%rd6, %r185;
 	shl.b32 	%r186, %r1, 2;
@@ -3005,7 +3005,7 @@ $L__BB3_2:
 
 	cvt.u32.u64 	%r192, %rd6;
 	setp.gt.s32 	%p21, %r172, %r192;
-	cvt.u32.u64 	%r193, %rd5;
+	cvt.u32.u64 	%r193, %rd4;
 	setp.gt.s32 	%p22, %r172, %r193;
 	add.s32 	%r8, %r7, -2;
 	or.b32  	%r194, %r193, %r8;
@@ -3023,7 +3023,7 @@ $L__BB3_2:
 	shl.b64 	%rd35, %rd34, 5;
 	or.b64  	%rd36, %rd35, %rd1;
 	shl.b64 	%rd37, %rd36, 1;
-	add.s64 	%rd12, %rd4, %rd37;
+	add.s64 	%rd12, %rd5, %rd37;
 	mov.u32 	%r756, 0;
 	not.pred 	%p28, %p1;
 	mov.u32 	%r755, %r756;
@@ -3420,7 +3420,7 @@ $L__BB3_51:
 	shl.b64 	%rd14, %rd40, 5;
 	or.b64  	%rd41, %rd14, %rd1;
 	shl.b64 	%rd42, %rd41, 1;
-	add.s64 	%rd15, %rd4, %rd42;
+	add.s64 	%rd15, %rd5, %rd42;
 	mov.u32 	%r780, 0;
 	not.pred 	%p70, %p7;
 	mov.u32 	%r779, %r780;
@@ -3798,7 +3798,7 @@ $L__BB3_99:
 	shl.b64 	%rd46, %rd45, 5;
 	or.b64  	%rd47, %rd46, %rd1;
 	shl.b64 	%rd48, %rd47, 1;
-	add.s64 	%rd16, %rd4, %rd48;
+	add.s64 	%rd16, %rd5, %rd48;
 	mov.u32 	%r804, 0;
 	not.pred 	%p109, %p13;
 	mov.u32 	%r803, %r804;
@@ -4316,8 +4316,8 @@ $L__BB3_152:
 	cvt.s64.s32 	%rd2, %r172;
 	cvta.to.global.u64 	%rd3, %rd22;
 	add.s32 	%r184, %r183, -4;
-	cvta.to.global.u64 	%rd4, %rd21;
-	cvt.s64.s32 	%rd5, %r184;
+	cvt.s64.s32 	%rd4, %r184;
+	cvta.to.global.u64 	%rd5, %rd21;
 	add.s32 	%r185, %r183, 4;
 	cvt.s64.s32 	%rd6, %r185;
 	shl.b32 	%r186, %r1, 2;
@@ -4340,7 +4340,7 @@ $L__BB4_2:
 
 	cvt.u32.u64 	%r191, %rd6;
 	setp.gt.s32 	%p18, %r172, %r191;
-	cvt.u32.u64 	%r192, %rd5;
+	cvt.u32.u64 	%r192, %rd4;
 	setp.gt.s32 	%p19, %r172, %r192;
 	add.s32 	%r8, %r7, -4;
 	or.b32  	%r193, %r192, %r8;
@@ -4358,7 +4358,7 @@ $L__BB4_2:
 	shl.b64 	%rd34, %rd33, 5;
 	or.b64  	%rd35, %rd34, %rd1;
 	shl.b64 	%rd36, %rd35, 1;
-	add.s64 	%rd11, %rd4, %rd36;
+	add.s64 	%rd11, %rd5, %rd36;
 	mov.u32 	%r741, 0;
 	not.pred 	%p25, %p1;
 	mov.u32 	%r740, %r741;
@@ -4748,7 +4748,7 @@ $L__BB4_51:
 	shl.b64 	%rd13, %rd39, 5;
 	or.b64  	%rd40, %rd13, %rd1;
 	shl.b64 	%rd41, %rd40, 1;
-	add.s64 	%rd14, %rd4, %rd41;
+	add.s64 	%rd14, %rd5, %rd41;
 	mov.u32 	%r765, 0;
 	not.pred 	%p64, %p6;
 	mov.u32 	%r764, %r765;
@@ -5121,7 +5121,7 @@ $L__BB4_99:
 	shl.b64 	%rd45, %rd44, 5;
 	or.b64  	%rd46, %rd45, %rd1;
 	shl.b64 	%rd47, %rd46, 1;
-	add.s64 	%rd15, %rd4, %rd47;
+	add.s64 	%rd15, %rd5, %rd47;
 	mov.u32 	%r789, 0;
 	not.pred 	%p101, %p11;
 	mov.u32 	%r788, %r789;
@@ -5625,8 +5625,8 @@ $L__BB4_152:
 	cvt.s64.s32 	%rd2, %r172;
 	cvta.to.global.u64 	%rd3, %rd20;
 	add.s32 	%r184, %r183, -8;
-	cvta.to.global.u64 	%rd4, %rd21;
-	cvt.s64.s32 	%rd5, %r184;
+	cvt.s64.s32 	%rd4, %r184;
+	cvta.to.global.u64 	%rd5, %rd21;
 	cvt.s64.s32 	%rd6, %r183;
 	shl.b32 	%r185, %r1, 2;
 	cvt.u64.u32 	%rd27, %r185;
@@ -5645,7 +5645,7 @@ $L__BB5_2:
 	setp.ge.s32 	%p14, %r7, %r173;
 	@%p14 bra 	$L__BB5_152;
 
-	cvt.u32.u64 	%r190, %rd5;
+	cvt.u32.u64 	%r190, %rd4;
 	cvt.u32.u64 	%r191, %rd6;
 	setp.gt.s32 	%p15, %r172, %r191;
 	setp.gt.s32 	%p16, %r172, %r190;
@@ -5665,7 +5665,7 @@ $L__BB5_2:
 	shl.b64 	%rd33, %rd32, 5;
 	or.b64  	%rd34, %rd33, %rd1;
 	shl.b64 	%rd35, %rd34, 1;
-	add.s64 	%rd10, %rd4, %rd35;
+	add.s64 	%rd10, %rd5, %rd35;
 	mov.u32 	%r734, 0;
 	not.pred 	%p22, %p1;
 	mov.u32 	%r733, %r734;
@@ -6049,7 +6049,7 @@ $L__BB5_51:
 	shl.b64 	%rd12, %rd38, 5;
 	or.b64  	%rd39, %rd12, %rd1;
 	shl.b64 	%rd40, %rd39, 1;
-	add.s64 	%rd13, %rd4, %rd40;
+	add.s64 	%rd13, %rd5, %rd40;
 	mov.u32 	%r758, 0;
 	not.pred 	%p58, %p5;
 	mov.u32 	%r757, %r758;
@@ -6417,7 +6417,7 @@ $L__BB5_99:
 	shl.b64 	%rd44, %rd43, 5;
 	or.b64  	%rd45, %rd44, %rd1;
 	shl.b64 	%rd46, %rd45, 1;
-	add.s64 	%rd14, %rd4, %rd46;
+	add.s64 	%rd14, %rd5, %rd46;
 	mov.u32 	%r782, 0;
 	not.pred 	%p93, %p9;
 	mov.u32 	%r781, %r782;
@@ -6914,8 +6914,8 @@ $L__BB5_152:
 	cvt.s64.s32 	%rd2, %r172;
 	cvta.to.global.u64 	%rd3, %rd22;
 	add.s32 	%r184, %r183, -4;
-	cvta.to.global.u64 	%rd4, %rd21;
-	cvt.s64.s32 	%rd5, %r184;
+	cvt.s64.s32 	%rd4, %r184;
+	cvta.to.global.u64 	%rd5, %rd21;
 	add.s32 	%r185, %r183, 4;
 	cvt.s64.s32 	%rd6, %r185;
 	shl.b32 	%r186, %r1, 2;
@@ -6938,7 +6938,7 @@ $L__BB6_2:
 
 	cvt.u32.u64 	%r191, %rd6;
 	setp.gt.s32 	%p18, %r172, %r191;
-	cvt.u32.u64 	%r192, %rd5;
+	cvt.u32.u64 	%r192, %rd4;
 	setp.gt.s32 	%p19, %r172, %r192;
 	add.s32 	%r8, %r7, -4;
 	or.b32  	%r193, %r192, %r8;
@@ -6956,7 +6956,7 @@ $L__BB6_2:
 	shl.b64 	%rd34, %rd33, 5;
 	or.b64  	%rd35, %rd34, %rd1;
 	shl.b64 	%rd36, %rd35, 1;
-	add.s64 	%rd11, %rd4, %rd36;
+	add.s64 	%rd11, %rd5, %rd36;
 	mov.u32 	%r741, 0;
 	not.pred 	%p25, %p1;
 	mov.u32 	%r740, %r741;
@@ -7346,7 +7346,7 @@ $L__BB6_51:
 	shl.b64 	%rd13, %rd39, 5;
 	or.b64  	%rd40, %rd13, %rd1;
 	shl.b64 	%rd41, %rd40, 1;
-	add.s64 	%rd14, %rd4, %rd41;
+	add.s64 	%rd14, %rd5, %rd41;
 	mov.u32 	%r765, 0;
 	not.pred 	%p64, %p6;
 	mov.u32 	%r764, %r765;
@@ -7719,7 +7719,7 @@ $L__BB6_99:
 	shl.b64 	%rd45, %rd44, 5;
 	or.b64  	%rd46, %rd45, %rd1;
 	shl.b64 	%rd47, %rd46, 1;
-	add.s64 	%rd15, %rd4, %rd47;
+	add.s64 	%rd15, %rd5, %rd47;
 	mov.u32 	%r789, 0;
 	not.pred 	%p101, %p11;
 	mov.u32 	%r788, %r789;
@@ -8223,8 +8223,8 @@ $L__BB6_152:
 	cvt.s64.s32 	%rd2, %r172;
 	cvta.to.global.u64 	%rd3, %rd22;
 	add.s32 	%r184, %r183, -2;
-	cvta.to.global.u64 	%rd4, %rd23;
-	cvt.s64.s32 	%rd5, %r184;
+	cvt.s64.s32 	%rd4, %r184;
+	cvta.to.global.u64 	%rd5, %rd23;
 	add.s32 	%r185, %r183, 6;
 	cvt.s64.s32 	%rd6, %r185;
 	shl.b32 	%r186, %r1, 2;
@@ -8249,7 +8249,7 @@ $L__BB7_2:
 
 	cvt.u32.u64 	%r192, %rd6;
 	setp.gt.s32 	%p21, %r172, %r192;
-	cvt.u32.u64 	%r193, %rd5;
+	cvt.u32.u64 	%r193, %rd4;
 	setp.gt.s32 	%p22, %r172, %r193;
 	add.s32 	%r8, %r7, -2;
 	or.b32  	%r194, %r193, %r8;
@@ -8267,7 +8267,7 @@ $L__BB7_2:
 	shl.b64 	%rd35, %rd34, 5;
 	or.b64  	%rd36, %rd35, %rd1;
 	shl.b64 	%rd37, %rd36, 1;
-	add.s64 	%rd12, %rd4, %rd37;
+	add.s64 	%rd12, %rd5, %rd37;
 	mov.u32 	%r756, 0;
 	not.pred 	%p28, %p1;
 	mov.u32 	%r755, %r756;
@@ -8664,7 +8664,7 @@ $L__BB7_51:
 	shl.b64 	%rd14, %rd40, 5;
 	or.b64  	%rd41, %rd14, %rd1;
 	shl.b64 	%rd42, %rd41, 1;
-	add.s64 	%rd15, %rd4, %rd42;
+	add.s64 	%rd15, %rd5, %rd42;
 	mov.u32 	%r780, 0;
 	not.pred 	%p70, %p7;
 	mov.u32 	%r779, %r780;
@@ -9042,7 +9042,7 @@ $L__BB7_99:
 	shl.b64 	%rd46, %rd45, 5;
 	or.b64  	%rd47, %rd46, %rd1;
 	shl.b64 	%rd48, %rd47, 1;
-	add.s64 	%rd16, %rd4, %rd48;
+	add.s64 	%rd16, %rd5, %rd48;
 	mov.u32 	%r804, 0;
 	not.pred 	%p109, %p13;
 	mov.u32 	%r803, %r804;
@@ -9560,8 +9560,8 @@ $L__BB7_152:
 	or.b32  	%r190, %r189, %r188;
 	cvta.to.global.u64 	%rd2, %rd23;
 	add.s32 	%r191, %r190, -1;
-	cvta.to.global.u64 	%rd29, %rd22;
 	cvt.s64.s32 	%rd3, %r191;
+	cvta.to.global.u64 	%rd29, %rd22;
 	add.s32 	%r192, %r190, 7;
 	cvt.s64.s32 	%rd4, %r192;
 	shl.b32 	%r193, %r1, 2;
@@ -10910,8 +10910,8 @@ $L__BB8_152:
 	or.b32  	%r190, %r189, %r188;
 	cvta.to.global.u64 	%rd2, %rd23;
 	add.s32 	%r191, %r190, -1;
-	cvta.to.global.u64 	%rd28, %rd22;
 	cvt.s64.s32 	%rd3, %r191;
+	cvta.to.global.u64 	%rd28, %rd22;
 	add.s32 	%r192, %r190, 7;
 	cvt.s64.s32 	%rd4, %r192;
 	shl.b32 	%r193, %r1, 2;

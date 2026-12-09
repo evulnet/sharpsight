@@ -50,7 +50,7 @@ fn ladder(s: &Situation) -> Vec<Choice> {
         }
         // Streaming only has two (Low and High round to them).
         Family::Streaming => &[Level::Ultra, Level::Medium],
-        Family::Bicubic => &[Level::High],
+        Family::Bicubic | Family::Sharpsight => &[Level::High],
     };
     if s.multiplier < 2 {
         return levels.iter().map(|&level| Choice { level, frame_gen: None }).collect();

@@ -2153,12 +2153,17 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         );
         if family != Family::Bicubic {
             // Auto chooses the level (shown above).
-            if !e.auto {
+            if !e.auto && family.levels().len() > 1 {
                 level_slider(ui, &mut e.upscale.level, family)
                     .on_hover_text("Higher levels clean up more and cost more GPU time.");
             }
-            ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
-                .on_hover_text("How much of VSR's enhancement is applied.");
+            ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength")).on_hover_text(
+                if family == Family::Sharpsight {
+                    "How much of Sharpsight's upscaler's detail is added to plain bicubic."
+                } else {
+                    "How much of VSR's enhancement is applied."
+                },
+            );
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Output size");
@@ -2186,8 +2191,8 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         section(ui, "After upscaling", "Sharpsight");
         let recover = egui::Slider::new(&mut e.upscale.recover, 0.0..=1.0).text("Recover detail");
-        ui.add_enabled(family != Family::Bicubic, recover).on_hover_text(
-            "Needs VSR (a source type other than Bicubic). Puts back fine detail and texture VSR \
+        ui.add_enabled(!matches!(family, Family::Bicubic | Family::Sharpsight), recover).on_hover_text(
+            "Needs VSR (a source type other than Bicubic or Sharpsight). Puts back fine detail and texture VSR \
              smoothed away, taken from the video itself. Noise comes back with it, so a little (0.2 \
              to 0.4) is usually best. Where VSR kept the detail there's nothing to put back, so \
              edges aren't sharpened twice.",
@@ -2277,6 +2282,7 @@ fn look_summary(e: &Enhance) -> String {
     let level = if e.auto { "Auto".to_string() } else { e.upscale.family.level_name(e.upscale.level).to_string() };
     parts.push(match e.upscale.family {
         Family::Bicubic => "no VSR".to_string(),
+        Family::Sharpsight => "Sharpsight upscaler (beta)".to_string(),
         Family::Auto => format!("VSR {level}"),
         f => format!("VSR {} {level}", f.label()),
     });

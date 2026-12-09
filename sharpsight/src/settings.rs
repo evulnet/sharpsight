@@ -154,11 +154,14 @@ pub enum Family {
     Streaming,
     /// Plain bicubic (no AI), to compare against.
     Bicubic,
+    /// Sharpsight's own upscaler (beta, not chosen by Auto): to twice the size, in place of
+    /// VSR, with detail that stays steady from frame to frame. SDR only.
+    Sharpsight,
 }
 
 impl Family {
-    pub const ALL: [Family; 5] =
-        [Family::Auto, Family::Standard, Family::HighBitrate, Family::Streaming, Family::Bicubic];
+    pub const ALL: [Family; 6] =
+        [Family::Auto, Family::Standard, Family::HighBitrate, Family::Streaming, Family::Bicubic, Family::Sharpsight];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -167,6 +170,7 @@ impl Family {
             Family::HighBitrate => "High bitrate",
             Family::Streaming => "Streaming",
             Family::Bicubic => "Bicubic (no AI)",
+            Family::Sharpsight => "Sharpsight (beta)",
         }
     }
 
@@ -183,6 +187,12 @@ impl Family {
                  aggressively."
             }
             Family::Bicubic => "Plain bicubic scaling, with no AI: to compare against.",
+            Family::Sharpsight => {
+                "Sharpsight's own upscaler (beta), in place of VSR: to twice the video's size (the display \
+                 scales the rest), with detail that stays steady from frame to frame. SDR video only; VSR \
+                 Restore still runs first if it's on. Ultra (a network that works at the video's own size, \
+                 not half) gets more detail back for more GPU time. Strength sets how much it adds to plain bicubic."
+            }
         }
     }
 
@@ -191,6 +201,9 @@ impl Family {
     pub fn levels(self) -> &'static [(Level, &'static str)] {
         match self {
             Family::Streaming => &[(Level::Medium, "Low/Medium"), (Level::Ultra, "High/Ultra")],
+            // Ultra: a network working at the video's own size, not half (1.6 ms a frame at
+            // 960x400 on an RTX 5070 Ti, against 1.1).
+            Family::Sharpsight => &[(Level::High, "Normal"), (Level::Ultra, "Ultra")],
             _ => &[(Level::Low, "Low"), (Level::Medium, "Medium"), (Level::High, "High"), (Level::Ultra, "Ultra")],
         }
     }
@@ -275,7 +288,8 @@ impl Upscale {
             Family::Auto | Family::Standard => Mode::Standard(self.level),
             Family::HighBitrate => Mode::HighBitrate(self.level),
             Family::Streaming => Mode::Streaming(self.level),
-            Family::Bicubic => Mode::Bicubic,
+            // Ours runs instead of VSR's upscaling (see the engine).
+            Family::Bicubic | Family::Sharpsight => Mode::Bicubic,
         }
     }
 }
