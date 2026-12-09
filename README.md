@@ -50,6 +50,13 @@ best. Sharpsight is built around it.
   left alone. It brings back only some of it, so long smears stay soft. It runs before
   upscaling and costs under 2 ms a frame at 1080p on an RTX 5070 Ti. It's off by
   default.
+- **An upscaler of its own (beta).** Besides RTX Video's families, "Sharpsight (beta)"
+  is a 2× upscaler trained here, which looks at each frame and the two before it. On
+  test clips scored against their originals, its Ultra level is level with RTX Video's
+  best setting on clean video and just behind it on streamed, and its detail varies less
+  from frame to frame. A second option blends it into RTX Video's picture: the two go
+  wrong in different places, so the mix beats either alone and is steadier. That costs
+  about a millisecond more. Both are for SDR video, and the blend is off by default.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to
@@ -124,10 +131,11 @@ in `THIRD-PARTY.txt` in the package.
 
 The deinterlacing networks were trained, with `scripts/deint-train/`, the skin texture
 network, with `scripts/texture-train/`, and the motion deblur network, with
-`scripts/blur-train/`, on frames from the
+`scripts/blur-train/`, and the upscaler, with `scripts/upscale-train/`, on frames from the
 Blender Foundation's open movies *Sintel*, *Tears of Steel* and *Big Buck Bunny*
 (CC BY 3.0, © Blender Foundation, www.blender.org), plus generated patterns.
 
 What we've tried and measured on the picture is written up in
 [docs/research.md](docs/research.md). That covers the networks above, and how RTX Video's
-deblur and upscaling compare with the originals.
+deblur and upscaling compare with the originals. What we'd try next is in
+[docs/roadmap.md](docs/roadmap.md).
