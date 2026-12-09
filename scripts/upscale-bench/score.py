@@ -15,7 +15,7 @@
 #   black would otherwise swamp it.
 # - PSNR (dB).
 #
-#   python score.py KIND METHOD [METHOD...]
+#   python score.py KIND METHOD [METHOD...] [--every K]
 #
 # KIND is the low-res set ("clean" or "stream"). A METHOD is "dir:PATH" (PATH/<first>.mp4 or
 # .npy, 1920x800) or "ffmpeg:FILTERS" (FFmpeg's filters on ROOT/<KIND>/<first>.mp4, which
@@ -55,8 +55,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kind")
     ap.add_argument("methods", nargs="+")
+    ap.add_argument("--every", type=int, default=1, help="only every K-th run (as the bitrate ladder uses)")
     a = ap.parse_args()
-    runs = json.load(open(os.path.join(ROOT, "runs.json")))
+    runs = json.load(open(os.path.join(ROOT, "runs.json")))[::a.every]
     print(f"{len(runs)} runs, from {a.kind}")
     print(f"{'method':44} {'sharp fine':>10} {'mid':>6} {'coarse':>6} {'match':>6} {'flicker':>7} {'steady':>6} "
           f"{'PSNR':>6}")

@@ -1,8 +1,9 @@
 //! Runs the motion deblur kernels on three raw 8-bit luma frames in a row (limited range),
-//! to compare with the trained network: `deblur_check IN.y WIDTH HEIGHT OUT.y [STRENGTH]`.
+//! to compare with the trained network: `deblur_check IN.y WIDTH HEIGHT OUT.y [STRENGTH]
+//! [denoise]` (the denoiser's weights instead).
 //! Writes the third frame's new luma (from all three), and prints how long the kernels took.
 use anyhow::Result;
-use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Step};
+use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Net, Step};
 use sharpsight_cuda::kernels::{ChromaLocation, Colours, YuvMatrix, YuvPicture};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, PinnedBuffer, Stream};
 
@@ -33,8 +34,9 @@ fn main() -> Result<()> {
         colours: Colours::default(),
         proxy: 0,
     };
-    let deblur = Deblur::get(cuda)?;
-    let mut bufs = DeblurBuffers::new(cuda, w, h, 1)?;
+    let net = if a.get(6).is_some_and(|s| s == "denoise") { Net::Denoise } else { Net::Deblur };
+    let deblur = Deblur::get(cuda, net)?;
+    let mut bufs = DeblurBuffers::new(cuda, net, w, h, 1)?;
     let out_host = PinnedBuffer::new(cuda, ys)?;
     unsafe {
         Copy2d { src: host.mem(3 * ys), dst: dev.mem(3 * ys), row_bytes: 3 * ys, rows: 1 }.enqueue(&stream)?;

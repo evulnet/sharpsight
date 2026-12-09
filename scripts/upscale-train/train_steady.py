@@ -116,6 +116,10 @@ def train(a):
     ours = load_ours(a.ours, dev) if a.ours else None
     net = Steady(a.width, ours=bool(a.ours)).to(dev)
     print(f"{sum(p.numel() for p in net.parameters())} weights", flush=True)
+    # How much the network changes the picture (its last layer's output, as codes), for the
+    # dead check below.
+    added = [None]
+    net.last.register_forward_hook(lambda m, i, o: added.__setitem__(0, o.detach().abs().float().mean()))
     opt = torch.optim.Adam(net.parameters(), a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     run = np.zeros(3)
@@ -145,7 +149,13 @@ def train(a):
         run = 0.98 * run + 0.02 * np.array(parts)
         if step % 1000 == 0 or step in (100, 300):
             print(f"{step}: l1 {run[0]:.5f} detail {run[1]:.5f} temp {run[2]:.5f} "
-                  f"({(time.time() - t0) / step * 1000:.0f} ms a step)", flush=True)
+                  f"adds {added[0].item() / 8 * 255:.2f} codes ({(time.time() - t0) / step * 1000:.0f} ms a step)", flush=True)
+        # A network whose ReLUs have all gone quiet passes nothing to its last layer, which
+        # then barely moves: the output is the input, give or take a fraction of a code.
+        # Stop and say so (not before a quarter of the way: some start late).
+        if step in (a.steps // 4, a.steps) and (change := added[0].item() / 8 * 255) < 0.05:
+            sys.exit(f"{a.name}: the network has gone dead at step {step} (it changes the picture by "
+                     f"{change:.3f} of a code on average). Try a lower --lr, or fewer or shallower layers.")
     torch.save({"state": net.state_dict(), "width": a.width, "ours": a.ours, "args": vars(a)},
                os.path.join(ROOT, "out", f"{a.name}.pt"))
 

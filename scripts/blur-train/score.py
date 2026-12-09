@@ -68,10 +68,13 @@ def main():
         XC = np.zeros(3)  # detail: cross term, out and clean energy
         se = {"moving": [0.0, 0], "still": [0.0, 0]}
         mse_all = []
+        by_kind = {}
         for first, n, *_ in runs:
             d = np.load(os.path.join(ROOT, a.set, f"{first:05d}.npz"))
             mask = np.unpackbits(d["mask"], axis=-1)[..., :W].astype(bool)
-            still = d["blur"] == 0
+            # Still: no blur there (the blur set), or no motion (sets without a blur map).
+            still = d["blur"] == 0 if "blur" in d.files else ~mask
+            kind = str(d["kind"]) if "kind" in d.files else None
             out = method_y(method, d, first, a.set)
             for i in range(min(len(out), len(d["clean"]))):
                 c, o, m = d["clean"][i].astype(np.float32), out[i].astype(np.float32), mask[i]
@@ -86,6 +89,8 @@ def main():
                 se["still"][0] += e[still[i]].sum()
                 se["still"][1] += still[i].sum()
                 mse_all.append(e.mean())
+                if kind:
+                    by_kind.setdefault(kind, []).append(e.mean())
         sharp = np.sqrt(E[:, 0] / E[:, 1])
         match = XC[0] / np.sqrt(XC[1] * XC[2])
         psnr = lambda mse: 10 * np.log10(255 ** 2 / max(mse, 1e-9))
@@ -93,6 +98,9 @@ def main():
         ps = psnr(se["still"][0] / max(se["still"][1], 1))
         print(f"{method[:40]:40} {sharp[0]:10.3f} {sharp[1]:6.3f} {sharp[2]:6.3f} {match:6.3f} {pm:11.2f} "
               f"{ps:6.2f} {psnr(np.mean(mse_all)):6.2f}", flush=True)
+        if by_kind:
+            print(f"{'':40} PSNR by kind: " + ", ".join(f"{k} {psnr(np.mean(v)):.2f}" for k, v in sorted(by_kind.items())),
+                  flush=True)
 
 
 if __name__ == "__main__":

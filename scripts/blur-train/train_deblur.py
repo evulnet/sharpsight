@@ -12,11 +12,13 @@
 # Losses: L1, more where it moves; L1 on the fine detail alone (so the detail that's put
 # back is the right detail, not only as strong); and frame to frame change matching the
 # clean frames' (so what's put back doesn't flicker).
-import argparse, json, os, time
+import argparse, json, os, time, sys
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "upscale-train"))
 
 ROOT = os.environ.get("BLUR_TRAIN_DIR", "blur-train-data")
 W, H = 1920, 800
@@ -39,12 +41,16 @@ class Net(nn.Module):
             nn.init.zeros_(c.bias)
         nn.init.zeros_(self.last.weight)
         nn.init.zeros_(self.last.bias)
+        # Leaky ReLU's slope below zero, while training (--leaky): it eases to 0, a plain
+        # ReLU (as the kernel runs), by halfway. Until then, units that go quiet still learn
+        # and can come back.
+        self.slope = 0.0
 
     def forward(self, y):  # y: [N, frames, H, W], 0..1; the middle frame's sharpened, [N, 1, H, W]
         x = F.pixel_unshuffle(y - 0.5, 2)
-        x = F.relu(self.first(x))
+        x = F.leaky_relu(self.first(x), self.slope)
         for c in self.mids:
-            x = F.relu(c(x))
+            x = F.leaky_relu(c(x), self.slope)
         mid = y[:, self.target:self.target + 1]
         return mid + F.pixel_shuffle(self.last(x), 2) / 8
 
@@ -55,6 +61,15 @@ def blur(x, s):
     k = k / k.sum()
     x = F.conv2d(F.pad(x, (r, r, 0, 0), mode="replicate"), k.view(1, 1, 1, -1))
     return F.conv2d(F.pad(x, (0, 0, r, r), mode="replicate"), k.view(1, 1, -1, 1))
+
+
+def align(y, target):
+    # y: [N, 3, H, W] -> the other two frames lined up with frame `target` (flow.py's flow,
+    # from ../upscale-train, which a player could run the same way).
+    from flow import flow, warp
+    cur = y[:, target:target + 1].float()
+    out = [cur if i == target else warp(y[:, i:i + 1].float(), flow(y[:, i:i + 1].float(), cur)) for i in range(3)]
+    return torch.cat(out, 1).to(y.dtype)
 
 
 def runs(set_, test):
@@ -68,12 +83,15 @@ def load(set_, first):
     return d["clean"], d["phone"], mask
 
 
-def pool(set_, per_run, rng):
+def pool(set_, per_run, rng, kinds=None):
     # Patches of four frames in a row (two outputs, each from its three), mostly where it
     # moves; some anywhere, so still pictures are seen too. The clean frames and masks are
-    # kept for all four (which two are outputs depends on --causal).
+    # kept for all four (which two are outputs depends on --causal). With `kinds`, only
+    # runs of those kinds (sets that say, as the noise set does).
     C, B, M = [], [], []
     for first, n, *_ in runs(set_, False):
+        if kinds and str(np.load(os.path.join(ROOT, set_, f"{first:05d}.npz"))["kind"]) not in kinds:
+            continue
         clean, blurred, mask = load(set_, first)
         for _ in range(per_run):
             t = int(rng.integers(0, len(clean) - 3))
@@ -96,6 +114,8 @@ def losses(net, clean, blurred, mask, a):
     # t + 1 and t + 2 (or with --causal, t + 2 and t + 3), each from its three.
     N = clean.shape[0]
     inp = torch.cat([blurred[:, 0:3], blurred[:, 1:4]])
+    if a.align:
+        inp = align(inp, net.target)
     o = net(inp)[:, 0]  # [2N, P, P]
     k = net.target
     c = torch.cat([clean[:, k], clean[:, k + 1]])
@@ -114,18 +134,23 @@ def train(a):
     torch.manual_seed(0)
     dev = "cuda"
     t0 = time.time()
-    C, B, M = pool(a.set, a.per_run, rng)
+    C, B, M = pool(a.set, a.per_run, rng, a.kinds.split(",") if a.kinds else None)
     print(f"{len(C)} patches in {time.time() - t0:.0f} s", flush=True)
     dil = tuple(int(d) for d in a.dilations.split(","))
     net = Net(a.width, dil, causal=a.causal).to(dev)
     if a.init:
         net.load_state_dict(torch.load(os.path.join(ROOT, "out", f"{a.init}.pt"))["state"])
     print(f"{sum(p.numel() for p in net.parameters())} weights", flush=True)
+    # How much the network changes the picture (its last layer's output, as codes), for the
+    # dead check below.
+    added = [None]
+    net.last.register_forward_hook(lambda m, i, o: added.__setitem__(0, o.detach().abs().float().mean()))
     opt = torch.optim.Adam(net.parameters(), a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     run = np.zeros(3)
     t0 = time.time()
     for step in range(1, a.steps + 1):
+        net.slope = a.leaky * max(0.0, 1 - step / (a.steps / 2))
         idx = torch.from_numpy(rng.integers(0, len(C), a.batch))
         c = C[idx].to(dev).float() / 255
         b = B[idx].to(dev).float() / 255
@@ -147,9 +172,16 @@ def train(a):
         run = 0.98 * run + 0.02 * np.array(parts)
         if step % 1000 == 0 or step in (100, 300):
             print(f"{step}: l1 {run[0]:.5f} detail {run[1]:.5f} temp {run[2]:.5f} "
-                  f"({(time.time() - t0) / step * 1000:.0f} ms a step)", flush=True)
+                  f"adds {added[0].item() / 8 * 255:.2f} codes ({(time.time() - t0) / step * 1000:.0f} ms a step)", flush=True)
+        # A network whose ReLUs have all gone quiet passes nothing to its last layer, which
+        # then barely moves: the output is the input, give or take a fraction of a code.
+        # Stop and say so (not before a quarter of the way: some start late).
+        if step in (a.steps // 4, a.steps) and (change := added[0].item() / 8 * 255) < 0.05:
+            sys.exit(f"{a.name}: the network has gone dead at step {step} (it changes the picture by "
+                     f"{change:.3f} of a code on average). Try a lower --lr, or fewer or shallower layers.")
     os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
-    torch.save({"state": net.state_dict(), "width": a.width, "dilations": dil, "causal": a.causal, "args": vars(a)},
+    torch.save({"state": net.state_dict(), "width": a.width, "dilations": dil, "causal": a.causal, "align": a.align,
+                "args": vars(a)},
                os.path.join(ROOT, "out", f"{a.name}.pt"))
 
 
@@ -168,7 +200,8 @@ def apply(a):
         res = []
         with torch.no_grad():
             for t in range(len(blurred)):
-                o = net(b[t:t + 3][None])[0, 0]
+                x = b[t:t + 3][None]
+                o = net(align(x, net.target) if ck.get("align") else x)[0, 0]
                 res.append((o * 255 + 0.5).clamp(0, 255).byte().cpu().numpy())
         np.save(os.path.join(out, f"{first:05d}.npy"), np.stack(res))
     print(f"wrote {out}")
@@ -233,7 +266,11 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--per-run", type=int, default=300)
     ap.add_argument("--init")
+    ap.add_argument("--kinds", help="only training runs of these kinds, comma separated (the noise set: none, sensor, grain)")
+    ap.add_argument("--leaky", type=float, default=0.0,
+                    help="leaky ReLU's slope at first, easing to a plain ReLU by halfway (units that die can come back)")
     ap.add_argument("--causal", action="store_true", help="the frame and the two before it, not one either side")
+    ap.add_argument("--align", action="store_true", help="the other frames lined up with the one fixed (flow.py)")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--header", action="store_true", help="the weights for kernels/deblur.cu")
     a = ap.parse_args()

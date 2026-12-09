@@ -1,6 +1,7 @@
 //! Motion deblur (`kernels/deblur.cu`): a trained network that takes some of a long
 //! shutter's smear back off what moves, from the luma of the frame and the two before it.
-//! It writes a new luma plane; chroma's left as it is.
+//! It writes a new luma plane; chroma's left as it is. The same network, trained to take
+//! noise and grain off instead, is the denoiser (`Net::Denoise`).
 
 use std::sync::OnceLock;
 
@@ -9,14 +10,44 @@ use anyhow::{Context, Result};
 use crate::kernels::{Function, Module, YuvPicture, arg};
 use crate::{Copy2d, Cuda, DeviceBuffer, DevicePtr, Mem, Stream};
 
-const HEADER: &str = include_str!("../kernels/deblur_nn.h");
+/// Which network: the same layers, trained for different jobs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Net {
+    /// Motion deblur.
+    Deblur,
+    /// Noise and grain.
+    Denoise,
+}
 
-/// A number the weights' header defines.
-fn defined(name: &str) -> usize {
-    HEADER
-        .lines()
-        .find_map(|l| l.strip_prefix("#define ")?.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
-        .unwrap_or_else(|| panic!("deblur_nn.h defines {name}"))
+impl Net {
+    fn header(self) -> &'static str {
+        match self {
+            Net::Deblur => include_str!("../kernels/deblur_nn.h"),
+            Net::Denoise => include_str!("../kernels/denoise_nn.h"),
+        }
+    }
+
+    fn ptx(self) -> &'static str {
+        match self {
+            Net::Deblur => include_str!("../kernels/deblur.ptx"),
+            Net::Denoise => include_str!("../kernels/denoise.ptx"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Net::Deblur => "the motion deblur kernels",
+            Net::Denoise => "the denoising kernels",
+        }
+    }
+
+    /// A number the weights' header defines.
+    fn defined(self, name: &str) -> usize {
+        self.header()
+            .lines()
+            .find_map(|l| l.strip_prefix("#define ")?.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{self:?}'s weights define {name}"))
+    }
 }
 
 #[repr(C)]
@@ -58,6 +89,7 @@ pub enum Step {
 /// The memory a picture's size needs: the frames before (their luma), the layers' channels,
 /// and the luma written.
 pub struct DeblurBuffers {
+    net: Net,
     width: u32,
     height: u32,
     bytes: u32,
@@ -74,7 +106,7 @@ pub struct DeblurBuffers {
 }
 
 impl DeblurBuffers {
-    pub fn new(cuda: &'static Cuda, width: u32, height: u32, bytes: u32) -> Result<Self> {
+    pub fn new(cuda: &'static Cuda, net: Net, width: u32, height: u32, bytes: u32) -> Result<Self> {
         let half = width.div_ceil(2) as usize * height.div_ceil(2) as usize;
         let row = (width * bytes) as usize;
         let history = [
@@ -82,9 +114,10 @@ impl DeblurBuffers {
             DeviceBuffer::rows(cuda, row, height as usize)?,
             DeviceBuffer::rows(cuda, row, height as usize)?,
         ];
-        let channels = half * defined("DEBLUR_WIDTH") * 2;
+        let channels = half * net.defined("DEBLUR_WIDTH") * 2;
         let (out, pitch) = DeviceBuffer::rows(cuda, row, height as usize)?;
         Ok(Self {
+            net,
             width,
             height,
             bytes,
@@ -101,8 +134,8 @@ impl DeblurBuffers {
     }
 
     /// Made for pictures like this.
-    pub fn fits(&self, yuv: &YuvPicture) -> bool {
-        (self.width, self.height, self.bytes) == (yuv.width, yuv.height, yuv.bytes)
+    pub fn fits(&self, net: Net, yuv: &YuvPicture) -> bool {
+        (self.net, self.width, self.height, self.bytes) == (net, yuv.width, yuv.height, yuv.bytes)
     }
 
     /// GPU memory in use.
@@ -128,6 +161,7 @@ impl DeblurBuffers {
 }
 
 pub struct Deblur {
+    net: Net,
     pack: Function,
     first: Function,
     mids: Vec<Function>,
@@ -137,18 +171,26 @@ pub struct Deblur {
 }
 
 impl Deblur {
-    pub fn get(cuda: &'static Cuda) -> Result<&'static Deblur> {
-        static D: OnceLock<Result<Deblur, String>> = OnceLock::new();
-        D.get_or_init(|| Self::load(cuda).map_err(|e| format!("{e:#}"))).as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+    pub fn get(cuda: &'static Cuda, net: Net) -> Result<&'static Deblur> {
+        static DEBLUR: OnceLock<Result<Deblur, String>> = OnceLock::new();
+        static DENOISE: OnceLock<Result<Deblur, String>> = OnceLock::new();
+        let cell = match net {
+            Net::Deblur => &DEBLUR,
+            Net::Denoise => &DENOISE,
+        };
+        cell.get_or_init(|| Self::load(cuda, net).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    fn load(cuda: &'static Cuda) -> Result<Self> {
-        let m = Module::load(cuda, include_str!("../kernels/deblur.ptx"), "the motion deblur kernels")
+    fn load(cuda: &'static Cuda, net: Net) -> Result<Self> {
+        let m = Module::load(cuda, net.ptx(), net.name())
             .context("Sharpsight's GPU code wouldn't load (is the driver too old?)")?;
         Ok(Self {
+            net,
             pack: m.function("deblur_pack")?,
             first: m.function("deblur_first")?,
-            mids: (0..defined("DEBLUR_MID_COUNT"))
+            mids: (0..net.defined("DEBLUR_MID_COUNT"))
                 .map(|i| m.function(&format!("deblur_m{i}")))
                 .collect::<Result<_>>()?,
             last: m.function("deblur_last")?,
@@ -171,7 +213,11 @@ impl Deblur {
         strength: f32,
         step: Step,
     ) -> Result<(DevicePtr, usize)> {
-        anyhow::ensure!(bufs.fits(yuv), "the motion deblur's buffers are for another size");
+        anyhow::ensure!(
+            bufs.fits(self.net, yuv),
+            "the {:?} network's buffers are for another size or network",
+            self.net
+        );
         let (w, h) = (yuv.width, yuv.height);
         if step != Step::Same || bufs.held == 0 {
             if step == Step::Next && bufs.held > 0 {
@@ -244,8 +290,12 @@ mod tests {
     }
 
     #[test]
-    fn header_has_the_layers() {
-        assert!(defined("DEBLUR_WIDTH").is_multiple_of(8));
-        assert!(defined("DEBLUR_MID_COUNT") > 0);
+    fn headers_have_the_layers() {
+        for net in [Net::Deblur, Net::Denoise] {
+            assert!(net.defined("DEBLUR_WIDTH").is_multiple_of(8));
+            assert!(net.defined("DEBLUR_MID_COUNT") > 0);
+            // Both see the frame and the two before it (the player has no frame after).
+            assert_eq!(net.defined("DEBLUR_CAUSAL"), 1);
+        }
     }
 }

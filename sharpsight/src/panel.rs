@@ -1931,10 +1931,11 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             ui.label(RichText::new("mean ms").strong());
             ui.label(RichText::new("95% ms").strong());
             ui.end_row();
-            let rows: [(&str, Option<Timing>, &str); 13] = [
+            let rows: [(&str, Option<Timing>, &str); 14] = [
                 ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
                 ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
                 ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
+                ("Denoise", sm.denoise, "Denoising (a network, on the GPU)"),
                 ("Deblur", sm.deblur, "Motion deblur (a network, on the GPU)"),
                 ("Skin", sm.skin, "Skin texture (a small network, on the GPU)"),
                 ("Convert", sm.convert, "YUV to RGB on the GPU"),
@@ -2072,6 +2073,14 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         // In the order the picture goes through them, each group saying whose it is.
         section(ui, "Before upscaling", "Sharpsight");
+        ui.add(egui::Slider::new(&mut e.denoise, 0.0..=1.0).text("Denoise (BETA)")).on_hover_text(
+            "Beta: new, and still being tuned. Takes off the noise a small sensor makes in low light \
+             (phones, mostly), from a network trained for it that looks at this frame and the two \
+             before: noise changes from frame to frame and detail doesn't. On test clips it brings \
+             noisy video 4 dB closer to the clean original, twice what RTX Video's Denoise does. \
+             It's meant for sensor noise: it takes some film grain off too, and softens clean video \
+             a little, so leave it off for those. Comes before everything else. 0 is off.",
+        );
         ui.add(egui::Slider::new(&mut e.motion_deblur, 0.0..=1.0).text("Motion deblur (BETA)")).on_hover_text(
             "Beta: new, and still being tuned. Takes some of the smear off things that move in video \
              shot with a slow shutter (phones in low light, mostly), from a network trained for it that \
@@ -2084,6 +2093,13 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              it. It's made up, not recovered: an even grain that moves with the face, not pores. It \
              follows skin tones, so wood, sand and the like in those colours get a little too. Best \
              on 1080p; costs under a millisecond a frame there on recent GPUs. 0 is off.",
+        );
+        ui.add(egui::Slider::new(&mut e.steady, 0.0..=1.0).text("Steady shaky video (BETA)")).on_hover_text(
+            "Beta: new, and still being tuned. Holds a handheld or phone video's picture still \
+             against the shake, keeping the camera's own moves such as pans. It crops the edges a \
+             little to make room (2% each side at the lowest setting, 8% at the highest: higher \
+             takes out bigger shakes). Takes out shifts, not turns. While playing only; exports \
+             and screenshots aren't steadied. 0 is off.",
         );
         ui.add(egui::Slider::new(&mut e.deband, 0.0..=1.0).text("Debanding")).on_hover_text(
             "Smooths the steps compression leaves in skies, shadows and other soft gradients, \
@@ -2308,6 +2324,8 @@ fn look_summary(e: &Enhance) -> String {
         ("recover", e.upscale.recover),
         ("Sharpsight blend", e.upscale.blend),
         ("deband", e.deband),
+        ("denoise", e.denoise),
+        ("steady", e.steady),
         ("motion deblur", e.motion_deblur),
         ("skin", e.skin),
         ("grain", e.grain),

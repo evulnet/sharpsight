@@ -342,6 +342,7 @@ mod tests {
                 rebuilt: false,
                 enhanced: false,
                 bars: None,
+                steady: None,
                 shown_rate: None,
                 framegen: None,
                 auto: None,

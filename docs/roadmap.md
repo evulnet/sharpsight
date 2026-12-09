@@ -36,6 +36,35 @@ settle on the cautious average (L1 on the deblur).
   steadier), though by less than the PyTorch mix. It stays beta and off by default until
   people have judged it on real video (A1).
 
+## Progress, 9 December 2026
+
+- **A3, training that doesn't die:** every training script now prints how much the
+  network changes the picture and stops if it's under 0.05 of a code at step 2000 (the
+  first check, on the last layer's weights, missed a network that was nearly dead). The
+  deblur trainer has `--leaky`, a leaky ReLU that eases to a plain one by halfway, so
+  units that go quiet early can come back. With both, the denoiser (B1) learned after dying twice.
+- **B1, denoising:** shipped as a beta slider. On sensor noise it's +4.3 dB in the player,
+  twice VSR's Denoise, and 1.3 dB over the best FFmpeg denoiser overall: past the bar.
+  The frames aren't lined up yet (next to try), and it takes some film grain off and
+  softens clean video a little, so a grain mode and a noise-level guess are still to do.
+- **A1 / B4, the bitrate ladder and Auto:** done. Streaming never beat Standard, down
+  to 0.04 bits a pixel, so Auto no longer picks it; the Standard to HighBitrate line
+  moved from 0.3 to 0.5 (as H.264), and HEVC counts 1.4 times H.264, not 1.6.
+  Estimating damage from the picture is still to do.
+- **B2, upscaler at 4K and in HDR:** 4K was never too slow: 1080p in takes 6.1 ms Normal
+  and 9.7 ms Ultra, within a 60 fps frame. HDR is done: it upscales PQ as it is, and
+  still beats VSR in PQ (45.88 Ultra, 45.45 Normal, 45.35 VSR). The kernel's speed-up
+  (loads, not products) and a learned blend are still to do.
+- **B5, stabilisation:** shipped as a beta slider, without flow: block matching on a
+  small copy of each frame, on the CPU. It takes out about three quarters of a test
+  shake. Turns aren't corrected.
+- **B3, deblur v2:** stopped for now. Lined-up frames gave nothing where it moves
+  (29.16 against 29.19) and cost 0.9 dB on still parts; the leaky start gained 0.03 dB.
+  Both are under the bar (+0.3 dB). A longer window and a perceptual loss are left.
+- **B6, frame interpolation:** not started; it needs good flow on the GPU (A2) first.
+
+Details and numbers for all of these are in [research.md](research.md).
+
 ## Phase 1: shared foundations
 
 ### A1. Better scoring (M)
@@ -105,11 +134,10 @@ non-local means).
 
 Round 3 showed aligned frames don't help it, so the open questions are speed and HDR.
 
-- **4K output:** 1080p to 4K is about 5.4 times the pixels of the test runs, which would
-  be about 6 ms for Normal and 9 ms for Ultra at today's speed: too slow for 60 fps.
-  Needs the tensor-core layout the skin texture and deblur use, fewer layers at full
-  size, or doing only the luma at full size.
-- **HDR**, so Ultra and the blend aren't SDR only.
+- **4K output:** measured at 6.1 ms Normal and 9.7 ms Ultra for 1080p in: it fits 60 fps.
+  Faster would still help next to VSR; the kernel is bound by its loads, so tiles in
+  shared memory and larger tensor-core products are the next step.
+- **HDR:** done (PQ as it is); a network trained on HDR video would gain more.
 - **Learn the blend instead of fixing it:** a per-pixel mix chosen by our network from
   the source alone (it may not learn from VSR's output, so the mix has to be predicted
   from the input, then scored against the ground truth).

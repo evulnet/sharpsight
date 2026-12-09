@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Step};
+use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Net as LumaNet, Step};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvMatrix, YuvPicture};
 use sharpsight_cuda::skin::{Skin, SkinBuffers};
 use sharpsight_cuda::upscale::{Net, Upscale, UpscaleBuffers};
@@ -229,6 +229,8 @@ pub struct Stages {
     /// Deinterlacing or inverse telecine (GPU work, timed with its waits).
     pub deint: Option<f32>,
     pub upload: Option<f32>,
+    /// Denoising (Sharpsight's network).
+    pub denoise: Option<f32>,
     /// Motion deblur.
     pub deblur: Option<f32>,
     /// Skin texture.
@@ -247,6 +249,7 @@ impl Stages {
     pub fn gpu_total(&self) -> f32 {
         self.upload.unwrap_or(0.0)
             + self.deint.unwrap_or(0.0)
+            + self.denoise.unwrap_or(0.0)
             + self.deblur.unwrap_or(0.0)
             + self.skin.unwrap_or(0.0)
             + self.convert
@@ -300,6 +303,9 @@ pub struct FrameInfo {
     pub enhanced: bool,
     /// Black bars found, when they're looked for.
     pub bars: Option<crate::crop::Bars>,
+    /// Steadying: the crop window's offset from the middle (fractions of the picture's
+    /// width and height) and its margin (each side).
+    pub steady: Option<[f32; 3]>,
     /// With frame generation: pictures shown a second, as played.
     pub shown_rate: Option<f64>,
     /// What frame generation's doing, or why it isn't, when it's on.
@@ -1246,6 +1252,16 @@ struct FrameGenPass {
     variable: bool,
 }
 
+/// Steadying shaky video: a small picture of each frame (made on the GPU, copied back), the
+/// motion found in it, and the crop window's place for the frame it last ran on.
+struct SteadyPass {
+    size: (u32, u32),
+    small: DeviceBuffer,
+    host: PinnedBuffer,
+    steady: crate::steady::Steady,
+    last: Option<(f64, (f32, f32))>,
+}
+
 /// A small picture of each frame, for finding cuts: made on the GPU, copied back, and the
 /// last frame's, to compare.
 struct CutFinder {
@@ -1400,21 +1416,22 @@ fn skin_texture(
     unsafe { skin.apply(stream, yuv, bufs.as_ref().expect("just made"), strength) }
 }
 
-/// Motion deblur on `yuv`'s luma, `strength` of it, into `bufs` (made for its size if they
-/// aren't, starting again): the new luma plane, and its pitch.
-fn motion_deblur(
+/// Motion deblur or denoising (`net`) on `yuv`'s luma, `strength` of it, into `bufs` (made
+/// for its size if they aren't, starting again): the new luma plane, and its pitch.
+fn luma_net(
     cuda: &'static Cuda,
+    net: LumaNet,
     bufs: &mut Option<DeblurBuffers>,
     stream: &Stream,
     yuv: &YuvPicture,
     strength: f32,
     mut step: Step,
 ) -> Result<(u64, usize)> {
-    let deblur = Deblur::get(cuda)?;
-    if !bufs.as_ref().is_some_and(|b| b.fits(yuv)) {
+    let deblur = Deblur::get(cuda, net)?;
+    if !bufs.as_ref().is_some_and(|b| b.fits(net, yuv)) {
         stream.sync()?;
         *bufs = None;
-        *bufs = Some(DeblurBuffers::new(cuda, yuv.width, yuv.height, yuv.bytes)?);
+        *bufs = Some(DeblurBuffers::new(cuda, net, yuv.width, yuv.height, yuv.bytes)?);
         step = Step::Restart;
     }
     // SAFETY: as skin_texture's; the frames kept are copies of ours.
@@ -1474,12 +1491,17 @@ struct GpuState {
     cuda: &'static Cuda,
     sdk: Result<&'static Sdk, String>,
     stream: Arc<Stream>,
-    events: [Event; 9],
+    events: [Event; 10],
     conv: Converter,
     /// Skin texture's memory, for the size it last ran at.
     skin: Option<SkinBuffers>,
     /// It couldn't run, so it's not tried again.
     skin_failed: bool,
+    /// Denoising's memory (with the last frames' luma), for the size it last ran at; the
+    /// time of the frame it last ran on; and if it couldn't run.
+    denoise: Option<DeblurBuffers>,
+    denoise_last: Option<f64>,
+    denoise_failed: bool,
     /// Motion deblur's memory (with the last frames' luma), for the size it last ran at.
     deblur: Option<DeblurBuffers>,
     /// The time of the frame it last ran on.
@@ -1494,6 +1516,8 @@ struct GpuState {
     true_hdr: Option<TrueHdrPass>,
     true_hdr_error: Option<String>,
     cuts: CutFinder,
+    /// Steadying, while it's on.
+    steady: Option<SteadyPass>,
     /// Where HDR brightness is measured: on the GPU, and copied back.
     measured: DeviceBuffer,
     measured_host: PinnedBuffer,
@@ -1538,9 +1562,9 @@ impl GpuState {
             Some(s) => s,
             None => Arc::new(Stream::new(cuda)?),
         };
-        let events = [(); 9].map(|_| Event::new(cuda));
+        let events = [(); 10].map(|_| Event::new(cuda));
         let events = match events {
-            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h), Ok(i)] => [a, b, c, d, e, f, g, h, i],
+            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h), Ok(i), Ok(j)] => [a, b, c, d, e, f, g, h, i, j],
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
@@ -1548,6 +1572,9 @@ impl GpuState {
             measured_ready: None,
             skin: None,
             skin_failed: false,
+            denoise: None,
+            denoise_last: None,
+            denoise_failed: false,
             deblur: None,
             deblur_last: None,
             deblur_failed: false,
@@ -1566,6 +1593,7 @@ impl GpuState {
             chain_error: None,
             true_hdr: None,
             true_hdr_error: None,
+            steady: None,
             cuts: CutFinder {
                 small: DeviceBuffer::new(cuda, (CUT_W * CUT_H * 4) as usize)?,
                 host: PinnedBuffer::new(cuda, (CUT_W * CUT_H * 4) as usize)?,
@@ -1657,18 +1685,18 @@ impl Gpu {
             upscale: upscale_size(enhance, (w, h), target),
         };
         // Sharpsight's own upscaler (beta) in VSR's upscaling's place: shown bigger than the
-        // video, SDR, to exactly twice its size (the display scales the rest). VSR's chain
-        // still restores first, if that's on.
+        // video, to exactly twice its size (the display scales the rest). VSR's chain still
+        // restores first, if that's on. HDR goes to it as VSR's does: PQ in 10 bits for an
+        // HDR display (trained on SDR, it still beats bicubic there: docs/research.md), or
+        // made SDR first for an SDR one.
         let ours = enhance.enabled
             && enhance.upscale.family == Family::Sharpsight
-            && !l.colours.transfer.is_hdr()
             && !g.ours_failed
             && key.upscale.is_some_and(|(uw, uh)| uw > w && uh > h);
         // Or blended into VSR's upscale: both exactly twice the size.
         let blend = enhance.enabled
             && enhance.upscale.blend > 0.0
             && !matches!(enhance.upscale.family, Family::Bicubic | Family::Sharpsight)
-            && !l.colours.transfer.is_hdr()
             && !g.ours_failed
             && w * 2 <= 8192
             && h * 2 <= 8192
@@ -1725,9 +1753,43 @@ impl Gpu {
         }
         ev[1].record(&stream)?;
 
-        // Motion deblur, first (it was trained on the luma as it comes), into a plane of its
-        // own. From this frame and the two before: the next frame, a frame later (or up to
-        // half one more, for timestamps' rounding); anything else starts again.
+        // How this frame follows the one a pass last ran on: the same again, the next (a
+        // frame later, or up to half one more, for timestamps' rounding), or anything else,
+        // which starts again.
+        let step_from = |last: Option<f64>| match last {
+            Some(t) if (t - frame.pts).abs() < 1e-6 => Step::Same,
+            Some(t) if frame.pts > t && frame.pts - t < 1.5 * run.frame_time => Step::Next,
+            _ => Step::Restart,
+        };
+
+        // Denoising, first of all (it was trained on the luma as it comes, noise and
+        // compression together), into a plane of its own, from this frame and the two
+        // before. Not on PQ or RGB, as the deblur.
+        let mut ran_denoise = false;
+        if enhance.enabled
+            && enhance.denoise > 0.0
+            && l.colours.transfer != Transfer::Pq
+            && l.matrix != YuvMatrix::Gbr
+            && !g.denoise_failed
+        {
+            let step = step_from(g.denoise_last);
+            let yuv = Converter::picture(&l, &ptrs, &pitches);
+            match luma_net(g.cuda, LumaNet::Denoise, &mut g.denoise, &stream, &yuv, enhance.denoise, step) {
+                Ok((p, pitch)) => {
+                    (ptrs[0], pitches[0]) = (p, pitch);
+                    ran_denoise = true;
+                }
+                Err(e) => {
+                    log::warn!("denoising: {e:#}");
+                    g.denoise_failed = true;
+                }
+            }
+        }
+        g.denoise_last = ran_denoise.then_some(frame.pts);
+        ev[9].record(&stream)?;
+
+        // Motion deblur (it was trained on the luma as it comes), into a plane of its own,
+        // from this frame and the two before.
         let mut ran_deblur = false;
         if enhance.enabled
             && enhance.motion_deblur > 0.0
@@ -1735,13 +1797,9 @@ impl Gpu {
             && l.matrix != YuvMatrix::Gbr
             && !g.deblur_failed
         {
-            let step = match g.deblur_last {
-                Some(t) if (t - frame.pts).abs() < 1e-6 => Step::Same,
-                Some(t) if frame.pts > t && frame.pts - t < 1.5 * run.frame_time => Step::Next,
-                _ => Step::Restart,
-            };
+            let step = step_from(g.deblur_last);
             let yuv = Converter::picture(&l, &ptrs, &pitches);
-            match motion_deblur(g.cuda, &mut g.deblur, &stream, &yuv, enhance.motion_deblur, step) {
+            match luma_net(g.cuda, LumaNet::Deblur, &mut g.deblur, &stream, &yuv, enhance.motion_deblur, step) {
                 Ok((p, pitch)) => {
                     (ptrs[0], pitches[0]) = (p, pitch);
                     ran_deblur = true;
@@ -1805,7 +1863,7 @@ impl Gpu {
         } else {
             g.measured_ready = None;
         }
-        let (mut colour_target, encoding) = self.screen.target(&colours, vsr);
+        let (mut colour_target, encoding) = self.screen.target(&colours, vsr || ours);
         // Colour brought to full size is part of showing the video at all; debanding
         // changes it, so it's an enhancement.
         colour_target.chroma_from_luma = if enhance.chroma_from_luma { 1.0 } else { 0.0 };
@@ -1833,6 +1891,33 @@ impl Gpu {
         }
         let rgba = g.conv.rgba.as_ref().expect("converted");
         ev[2].record(&stream)?;
+        // Steadying: a small picture of it, to find the camera's motion in (after the sync).
+        let steadying = enhance.enabled && enhance.steady > 0.0 && w >= 64 && h >= 64;
+        if steadying {
+            let size = (crate::steady::SMALL_W, ((crate::steady::SMALL_W * h) as f32 / w as f32).round() as u32);
+            if g.steady.as_ref().is_none_or(|p| p.size != size) {
+                let bytes = (size.0 * size.1 * 4) as usize;
+                g.steady = Some(SteadyPass {
+                    size,
+                    small: DeviceBuffer::new(g.cuda, bytes)?,
+                    host: PinnedBuffer::new(g.cuda, bytes)?,
+                    steady: Default::default(),
+                    last: None,
+                });
+            }
+            let p = g.steady.as_mut().expect("just made");
+            let yuv = YuvPicture { colours, ..Converter::picture(&l, &ptrs, &pitches) };
+            let row = (p.size.0 * 4) as usize;
+            // SAFETY: as the cuts' picture: the planes stay valid till the stream's synced;
+            // the buffers are ours, of this size, and read after that.
+            unsafe {
+                g.conv.kernels.thumbnail(&stream, &yuv, &Target::SDR, p.small.ptr(), row, p.size.0, p.size.1)?;
+                Copy2d { src: p.small.mem(row), dst: p.host.mem(row), row_bytes: row, rows: p.size.1 as usize }
+                    .enqueue(&stream)?;
+            }
+        } else {
+            g.steady = None;
+        }
         // With frame generation, a small picture of it, to find cuts in.
         let find_cuts = enhance.enabled && enhance.frame_gen.enabled;
         if find_cuts {
@@ -2091,6 +2176,25 @@ impl Gpu {
         stream.sync()?;
         // Its luma, roughly (green's most of it).
         let small = find_cuts.then(|| g.cuts.host.bytes().as_chunks::<4>().0.iter().map(|p| p[1]).collect::<Vec<u8>>());
+        // The crop window's place: the same as last time for the same frame again, from the
+        // motion since the last for the next one, and from the middle otherwise.
+        let steady = g.steady.as_mut().map(|p| {
+            let margin = crate::steady::margin(enhance.steady);
+            let offset = match p.last {
+                Some((t, o)) if (t - frame.pts).abs() < 1e-6 => o,
+                last => {
+                    if !last.is_some_and(|(t, _)| frame.pts > t && frame.pts - t < 1.5 * run.frame_time) {
+                        p.steady.reset();
+                    }
+                    let luma: Vec<u8> = p.host.bytes().as_chunks::<4>().0.iter().map(|c| c[1]).collect();
+                    let small =
+                        crate::steady::Small { width: p.size.0 as usize, height: p.size.1 as usize, luma: &luma };
+                    p.steady.next(&small, run.frame_time, margin)
+                }
+            };
+            p.last = Some((frame.pts, offset));
+            [offset.0, offset.1, margin]
+        });
 
         // Frame generation, after everything else: in-betweens of the last frame and this.
         let fps = 1.0 / run.frame_time;
@@ -2212,7 +2316,8 @@ impl Gpu {
             decode: decode_ms,
             deint: frame.deint_ms,
             upload: uploaded.then(|| ms(0, 1)),
-            deblur: ran_deblur.then(|| ms(1, 8)),
+            denoise: ran_denoise.then(|| ms(1, 9)),
+            deblur: ran_deblur.then(|| ms(9, 8)),
             skin: ran_skin.then(|| ms(8, 7)),
             convert: ms(7, 2),
             restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
@@ -2285,6 +2390,7 @@ impl Gpu {
             rebuilt,
             enhanced: !shown_is_source,
             bars: None,
+            steady,
             shown_rate,
             framegen,
             auto: auto.then(|| self.auto.summary(vsr || ours)).flatten(),

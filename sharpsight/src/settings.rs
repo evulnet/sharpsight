@@ -28,11 +28,17 @@ pub struct Enhance {
     pub deband: f32,
     /// Skin texture put back (by a small trained network, before upscaling), 0 (off) to 1.
     pub skin: f32,
+    /// Noise and grain taken off (by a trained network, from this frame and the two
+    /// before, before anything else), 0 (off) to 1.
+    pub denoise: f32,
     /// A long shutter's motion blur taken back off (by a trained network, from this frame
     /// and the two before, before upscaling), 0 (off) to 1.
     pub motion_deblur: f32,
     /// Film grain added as it's drawn, after upscaling, 0 (none) to 1.
     pub grain: f32,
+    /// Shaky video steadied (the picture cropped a little and moved against the shake), 0
+    /// (off) to 1 (the most cropped, for the worst shake).
+    pub steady: f32,
     /// Frames made in between the video's, up to the display's refresh rate.
     pub frame_gen: FrameGen,
     /// The best VSR level (and frame generation quality) the GPU keeps up with, chosen as
@@ -134,8 +140,10 @@ impl Default for Enhance {
             chroma_from_luma: true,
             deband: 0.0,
             skin: 0.0,
+            denoise: 0.0,
             motion_deblur: 0.0,
             grain: 0.0,
+            steady: 0.0,
             frame_gen: FrameGen::default(),
             auto: false,
         }
@@ -155,7 +163,7 @@ pub enum Family {
     /// Plain bicubic (no AI), to compare against.
     Bicubic,
     /// Sharpsight's own upscaler (beta, not chosen by Auto): to twice the size, in place of
-    /// VSR, with detail that stays steady from frame to frame. SDR only.
+    /// VSR, with detail that stays steady from frame to frame. HDR goes to it as PQ.
     Sharpsight,
 }
 
@@ -178,7 +186,8 @@ impl Family {
         match self {
             Family::Auto => {
                 "Chosen for each video from how much data it has for its size, frame rate and codec: \
-                 Streaming for heavily compressed video, High bitrate for clean sources, Standard between."
+                 High bitrate for clean sources, Standard for the rest. (Streaming sharpens hard; on test \
+                 video it scored below Standard at every bitrate, so Auto leaves it to you.)"
             }
             Family::Standard => "VSR's default: upscales and cleans up compression artefacts.",
             Family::HighBitrate => "For clean sources (Blu-ray, high-bitrate files): keeps fine detail and film grain.",
@@ -210,8 +219,10 @@ impl Family {
 
     /// The source type for a video, and why: from its bits per pixel per frame, made
     /// comparable across codecs by how much more each packs in than H.264.
-    /// For example, 1080p24 H.264 at 25 Mb/s (a Blu-ray) is 0.5; a 5 Mb/s stream of the same
+    /// For example, 1080p24 H.264 at 30 Mb/s (a Blu-ray) is 0.6; a 5 Mb/s stream of the same
     /// is 0.1; 1080p30 AV1 at 2 Mb/s is 0.03 by bits, 0.06 as H.264 would need.
+    /// Streaming isn't guessed: on test video it scored below Standard at every bitrate
+    /// tried, down to 0.04 bits a pixel (docs/research.md).
     pub fn guess(codec: &str, bits_per_pixel: Option<f64>) -> (Family, String) {
         // Mastering, intra-only and lossless codecs: clean, whatever the rate.
         const CLEAN: [&str; 14] = [
@@ -224,10 +235,11 @@ impl Family {
         let Some(bpp) = bits_per_pixel.filter(|b| b.is_finite() && *b > 0.0) else {
             return (Family::Standard, "the file doesn't say its bitrate".into());
         };
-        // How many times H.264's efficiency each has, roughly.
+        // How many times H.264's efficiency each has, roughly (AV1's and HEVC's as measured:
+        // where HighBitrate starts to beat Standard, against H.264's).
         let k = match codec {
             "av1" => 1.9,
-            "hevc" | "vvc" => 1.6,
+            "hevc" | "vvc" => 1.4,
             "vp9" => 1.5,
             "h264" => 1.0,
             "vc1" | "wmv3" | "vp8" => 0.8,
@@ -237,13 +249,7 @@ impl Family {
             _ => 1.0,
         };
         let h264 = bpp * k;
-        let family = if h264 < STREAMING_BELOW {
-            Family::Streaming
-        } else if h264 >= HIGH_BITRATE_FROM {
-            Family::HighBitrate
-        } else {
-            Family::Standard
-        };
+        let family = if h264 >= HIGH_BITRATE_FROM { Family::HighBitrate } else { Family::Standard };
         (family, format!("{h264:.2} bits a pixel, as H.264 would need"))
     }
 
@@ -258,11 +264,10 @@ impl Family {
     }
 }
 
-/// Bits per pixel per frame, as H.264, below which video counts as heavily compressed
-/// (a 5 Mb/s stream of 1080p24 is about 0.1; YouTube's 1080p30 about 0.06), and from which as
-/// clean (a Blu-ray is about 0.5; a 10 Mb/s web copy 0.2).
-const STREAMING_BELOW: f64 = 0.12;
-const HIGH_BITRATE_FROM: f64 = 0.3;
+/// Bits per pixel per frame, as H.264, from which video counts as clean (a Blu-ray is about
+/// 0.6; a 10 Mb/s web copy 0.2): where HighBitrate's upscale starts to score above
+/// Standard's, measured over a ladder of bitrates in three codecs (docs/research.md).
+const HIGH_BITRATE_FROM: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1033,16 +1038,18 @@ mod tests {
 
     #[test]
     fn source_type_is_guessed_from_the_bitrate() {
-        // A Blu-ray: about 25 Mb/s of H.264.
-        assert_eq!(Family::guess("h264", bpp_1080p24(25.0)).0, Family::HighBitrate);
-        // A typical stream: 5 Mb/s, or 2 of AV1 (worth about 3.8 of H.264).
-        assert_eq!(Family::guess("h264", bpp_1080p24(5.0)).0, Family::Streaming);
-        assert_eq!(Family::guess("av1", bpp_1080p24(2.0)).0, Family::Streaming);
+        // A Blu-ray: about 30 Mb/s of H.264.
+        assert_eq!(Family::guess("h264", bpp_1080p24(30.0)).0, Family::HighBitrate);
+        // A typical stream: 5 Mb/s, or 2 of AV1 (worth about 3.8 of H.264): Standard, which
+        // scored better than Streaming even on far fewer bits.
+        assert_eq!(Family::guess("h264", bpp_1080p24(5.0)).0, Family::Standard);
+        assert_eq!(Family::guess("av1", bpp_1080p24(2.0)).0, Family::Standard);
+        assert_eq!(Family::guess("h264", bpp_1080p24(0.5)).0, Family::Standard);
         // Between: 10 Mb/s of H.264, or 8 of HEVC.
         assert_eq!(Family::guess("h264", bpp_1080p24(10.0)).0, Family::Standard);
         assert_eq!(Family::guess("hevc", bpp_1080p24(8.0)).0, Family::Standard);
-        // A UHD Blu-ray: 4K24 HEVC at 60 Mb/s.
-        let uhd = 60e6 / (3840.0 * 2160.0 * 24.0);
+        // A UHD Blu-ray at its top rate: 4K24 HEVC at 100 Mb/s.
+        let uhd = 100e6 / (3840.0 * 2160.0 * 24.0);
         assert_eq!(Family::guess("hevc", Some(uhd)).0, Family::HighBitrate);
         // A DVD: 720x480 MPEG-2 at 6 Mb/s, 30 fps; plenty of bits, but MPEG-2's.
         assert_eq!(Family::guess("mpeg2video", Some(6e6 / (720.0 * 480.0 * 29.97))).0, Family::Standard);

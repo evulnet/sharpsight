@@ -28,6 +28,7 @@ mod shortcuts;
 mod shot;
 mod source;
 mod stats;
+mod steady;
 mod subs;
 mod thumbs;
 mod tracks;

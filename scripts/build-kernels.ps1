@@ -10,9 +10,14 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
 $dir = Join-Path $PSScriptRoot "..\crates\ss-cuda\kernels"
-foreach ($cu in Get-ChildItem $dir -Filter *.cu) {
-    $ptx = [IO.Path]::ChangeExtension($cu.FullName, ".ptx")
-    cmd /c "`"$vcvars`" >nul && `"$nvcc`" -ptx -arch=compute_75 -O3 -allow-unsupported-compiler -o `"$ptx`" `"$($cu.FullName)`""
-    if ($LASTEXITCODE -ne 0) { throw "nvcc failed on $($cu.Name)" }
-    "built $($cu.Name)"
+# Each .cu as it is, then the ones built again with other weights: (source, define, PTX).
+$jobs = @(Get-ChildItem $dir -Filter *.cu | ForEach-Object { , @($_.Name, "", [IO.Path]::ChangeExtension($_.Name, ".ptx")) })
+$jobs += , @("upscale.cu", "-DUPSCALE_FULL", "upscale_full.ptx")
+$jobs += , @("deblur.cu", "-DDENOISE", "denoise.ptx")
+foreach ($j in $jobs) {
+    $cu = Join-Path $dir $j[0]
+    $ptx = Join-Path $dir $j[2]
+    cmd /c "`"$vcvars`" >nul && `"$nvcc`" -ptx -arch=compute_75 -O3 -allow-unsupported-compiler $($j[1]) -o `"$ptx`" `"$cu`""
+    if ($LASTEXITCODE -ne 0) { throw "nvcc failed on $($j[0]) $($j[1])" }
+    "built $($j[2])"
 }

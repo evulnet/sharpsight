@@ -197,10 +197,23 @@ have been there.
 - Large early steps killed the ReLUs. A learning rate of 3e-4 with the gradients clipped
   at 0.5 fixed it.
 
+**v2, tried (9 December 2026), neither shipped** (blur test runs, PyTorch):
+
+| | Sharp fine | Match | PSNR moving | Still | All |
+|---|---|---|---|---|---|
+| Blurred input | 0.350 | 0.671 | 28.84 | 45.97 | 29.73 |
+| c32 (shipped) | 0.392 | 0.687 | 29.19 | 45.66 | 30.08 |
+| Earlier frames lined up first (`--align`) | 0.381 | 0.686 | 29.16 | 44.78 | 30.05 |
+| Leaky start (`--leaky 0.1`) | 0.392 | 0.687 | 29.22 | 45.67 | 30.11 |
+
+Lining the frames up (with `flow.py`) made no difference where it moves and cost 0.9 dB
+on still parts, as with the upscaler: the network finds the motion itself at this
+reach, and the warp's own small errors show where nothing moves. The leaky start, which
+rescued the denoiser, keeps more units alive here too but gains only 0.03 dB. Both are
+under the roadmap's bar (+0.3 dB where it moves), so the shipped network stays.
+
 **Next, for whoever picks this up:**
 
-- Align the neighbouring frames by optical flow before the network sees them, rather than
-  making it find the motion.
 - Take a longer window of frames.
 - Use a perceptual or adversarial loss, as the skin texture's discriminator does, to get
   past the cautious average. Watch match, so it doesn't just become a sharpener.
@@ -356,6 +369,156 @@ output, the others exported through the player as 10-bit HEVC):
   frames, at this reach. So the player has no flow kernel yet; that waits for a use that
   needs it (motion-compensated denoising, in [roadmap.md](roadmap.md)).
 
+## Denoising: our own network (shipped, beta)
+
+`scripts/denoise-train/noise.py` makes the data, and the deblur's trainer and kernel
+(`train_deblur.py --set noise`, `deblur.cu` built with `-DDENOISE`) do the rest: the
+same network shape (causal, width 32, this frame and the two before), trained for noise.
+
+**Data**: each of the Tears of Steel runs gets one kind of noise, then is encoded as HEVC
+at 0.15 to 0.6 bits a pixel. A tenth are left clean, most get sensor noise (in linear
+light, each colour's own, rising with the light over a floor, slightly blurred as
+demosaicing does), and the rest film grain (mostly the same on all three colours,
+strongest in the middle tones).
+
+**Training died twice, then didn't.** The first network ended up adding nothing; the
+check on the last layer's weights (under a millionth) didn't catch it, as they were
+small but not zero. What happened: the last hidden layer's units switched off within the
+first hundred steps (49% alive to 2%), in the deblur's training as well, which recovers
+through the few left and this one didn't. Even a single linear filter couldn't beat
+doing nothing on the full mix, though a plain blur gets 40% closer on the sensor-noise
+runs: blurring makes the grain and clean runs worse, so at first, averaged over a batch,
+there's no direction to go. Trained on sensor noise and clean runs only (`--kinds
+sensor,none`), with a leaky ReLU at first (`--leaky 0.1`, easing to a plain ReLU by
+halfway so the kernel's unchanged), it starts adding at about step 3000 and learns. The
+dead check now looks at how much the network changes the picture, a quarter of the way
+in and at the end.
+
+**Results** (the 32 held-out runs, all kinds; PSNR by kind as well):
+
+| | PSNR, all | Sensor noise | Grain | Clean | Match |
+|---|---|---|---|---|---|
+| Noisy input | 37.06 | 35.36 | 37.88 | 47.54 | 0.915 |
+| Ours, PyTorch | 40.08 | 40.16 | 39.19 | 46.83 | 0.943 |
+| FFmpeg nlmeans (s=2.5) | 38.76 | 37.25 | 39.52 | 44.88 | 0.938 |
+| FFmpeg fftdnoiz (sigma 5) | 38.53 | 37.39 | 38.87 | 43.69 | 0.928 |
+| FFmpeg atadenoise | 37.08 | 35.43 | 37.86 | 45.95 | 0.913 |
+| Ours, in the player | 39.63 | 39.65 | 38.83 | 45.41 | 0.929 |
+| Ours at 0.5, in the player | 38.96 | 38.41 | 38.57 | 45.69 | 0.921 |
+| VSR Denoise, High, in the player | 38.43 | 37.45 | 38.49 | 44.87 | 0.916 |
+
+(The player's rows are exported as 10-bit HEVC, which costs a little on its own; the
+input row isn't.)
+
+**Findings:**
+
+- **+4.3 dB on sensor noise in the player**, twice VSR's Denoise (+2.1), and 1.3 dB over
+  the best FFmpeg denoiser overall in PyTorch, so it passes the roadmap's bar (1 dB). Match
+  rises too (0.915 to 0.929): it's taking noise off, not detail.
+- **It isn't for film grain or clean video.** It takes some grain off (it was never shown
+  grain, and grain looks like noise), and costs clean video about 0.7 dB (in PyTorch).
+  The slider says so; a grain mode would need grain in training, with the grain kept as
+  part of the target.
+- **The kernel matches PyTorch** (2% of samples a code apart, none more) and takes about
+  1.8 ms a frame at 1920×800 on an RTX 5070 Ti.
+- **Not tried yet: lining the frames up first.** The lined-up version takes about ten
+  times as long to train, and lining up made no difference to the upscaler; it's the next
+  thing to try here, along with a version that judges the noise level and backs off on
+  clean video.
+
+## Upscaling: our network at 4K and in HDR (measured)
+
+**At 4K.** With 1080p in (4K out), Normal takes 6.1 ms a frame and Ultra 9.7 ms on an
+RTX 5070 Ti (720p in: 2.8 and 4.4), timed while a training run shared the GPU. That fits
+a 60 fps frame (16.7 ms), though Ultra with VSR as well at 4K leaves little room. The
+kernel spends more on reading its inputs and weights than on the tensor-core work (six
+loads to every four products), so the next speed-up would be a rework of how it loads
+them (tiles in shared memory, larger products), not a smaller network.
+
+**In HDR.** The network was trained on SDR video only. HDR goes to it as VSR's does: as
+PQ in 10 bits, for an HDR display (an SDR display gets it tone mapped first, which is
+what it was trained on). Two checks (`scripts/upscale-train/hdr_check.py` in PyTorch,
+and exports through the player), with HDR made from the test runs: their light (BT.1886,
+white at 203 nits, as HDR video puts SDR white) in BT.2020, coded as PQ.
+
+| PyTorch, gain over bicubic (dB) | SDR | PQ |
+|---|---|---|
+| Normal, clean | +1.42 | +0.95 |
+| Ultra, clean | +1.82 | +1.15 |
+| Normal, streamed | +0.35 | +0.16 |
+| Ultra, streamed | +0.44 | +0.20 |
+
+| Through the player, HDR10 out (4 runs, near-lossless in) | PSNR (PQ luma) |
+|---|---|
+| Bicubic | 44.46 |
+| VSR Standard, High | 45.35 |
+| Normal | 45.45 |
+| Ultra | 45.88 |
+
+It still beats bicubic, and VSR, in PQ, by less than in SDR. Stretching PQ so SDR white
+lands where it does in SDR, before the network and back after, changed almost nothing
+(+0.97 against +0.95 Normal), so the player gives it PQ as it is. A network trained on
+HDR video would likely do better; there's no HDR training data yet.
+
+## Choosing VSR's family: a bitrate ladder (measured)
+
+Auto's guess of the source type (Standard, HighBitrate or Streaming, from the video's
+bits per pixel and codec) was set by hand. To set it from data: 11 of the test runs
+encoded at half size with NVENC in H.264, HEVC and AV1, at six bitrates each (0.04 to 0.8
+bits a pixel as they came out), each upscaled by VSR's three families at High through the
+player, and scored against the originals. PSNR:
+
+| H.264, bits a pixel | 0.041 | 0.078 | 0.152 | 0.326 | 0.565 | 0.804 |
+|---|---|---|---|---|---|---|
+| Lanczos | 29.99 | 32.31 | 34.39 | 36.36 | 37.44 | 37.86 |
+| Standard | **30.15** | **32.57** | **34.79** | **36.98** | 38.23 | 38.64 |
+| HighBitrate | 29.98 | 32.34 | 34.55 | 36.85 | **38.26** | **38.74** |
+| Streaming | 28.40 | 29.64 | 30.45 | 30.95 | 31.07 | 31.09 |
+
+HEVC and AV1 run the same way. HighBitrate starts to beat Standard at about 0.53 bits a
+pixel in H.264, 0.39 in HEVC and 0.28 in AV1: AV1 needs about 1.9 times fewer bits than
+H.264 for the same result, as assumed, and HEVC about 1.4 (1.6 was assumed).
+
+**Findings:**
+
+- **Streaming never wins.** It sharpens hard (fine detail at 1.0 to 1.3 times the
+  original's strength, where the others are at 0.65 to 0.97) and scores 1.7 to 7.6 dB
+  below Standard, even at 0.04 bits a pixel, and the gap was still wide at the lowest bitrate
+  tried. Auto no longer picks it; it's still there to choose, for those who like the look.
+- **The Standard to HighBitrate line** is now 0.5 bits a pixel as H.264 (it was 0.3), with
+  HEVC counted at 1.4 times H.264. The two are close around the line (under 0.15 dB), and
+  HighBitrate is steadier at every bitrate.
+- These are clean encodes of one film; real streams' damage (several encodes, scaling,
+  noise) may differ, so the numbers are a starting point.
+
+## Stabilisation (shipped, beta)
+
+`sharpsight/src/steady.rs`. Each frame, the GPU makes a small copy (480 wide) of the
+picture; the CPU finds the camera's motion from the last one, by matching 12×7 blocks
+(at half that size within 6 samples, then at 480 wide within 2, with a sub-sample step),
+and taking the average of the blocks that agree with their median. Too few agreeing
+blocks (things moving on their own, or a flat picture) means no motion is known; a
+poor match everywhere is a cut. The pan is the motion's average over about a second; the
+shake (the rest) moves a crop window to follow it, drifting back to the middle over about
+two seconds, within a margin of 2% to 8% each side (the slider). Shifts only, not turns.
+It costs under 1.5 ms of CPU a frame. The crop is applied as the picture's drawn, so
+exports and screenshots aren't steadied.
+
+**Test**: Tears of Steel frames shaken by a known handheld-like motion (smooth random
+shifts of about 14 and 10 samples, plus a slow pan), made small as the player does.
+Shake is the frame-to-frame change in where the picture's seen, less its half-second
+average:
+
+| | Shake (samples a frame, 1920 wide) |
+|---|---|
+| As shaken | 5.04 |
+| Steadied, first version (pan over 0.4 s, back over 1 s, median) | 1.93 |
+| Steadied, as shipped (pan over 1 s, back over 2 s, average of agreeing) | 1.31 |
+
+About three quarters of the shake goes. In a simulation fed the true sideways motion,
+the same smoothing leaves about 12% of the shake, so roughly half of what's left comes
+from measuring at a quarter of the picture's size.
+
 ## Open questions
 
 The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
@@ -364,8 +527,8 @@ The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
   so fine detail can be there in one frame and gone in the next. Blending in our
   upscaler makes it steadier; a steadier on VSR's output, even with the frames lined
   up, didn't (above).
-- **Our upscaler at 4K.** It's level with VSR at 1920×800 out, but 1080p to 4K is about
-  5.4 times the work, beyond a 60 fps budget at today's speed.
+- **Our upscaler trained on HDR.** It works on PQ as it is, but gains less than on SDR
+  (above).
 - **Real footage for scoring.** Everything here is made from clean frames, so there's
   ground truth. Checking on real phone and streaming video would need a different kind of
   scoring, such as no-reference measures or people's judgement.

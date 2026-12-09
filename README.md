@@ -51,13 +51,25 @@ best. Sharpsight is built around it.
   left alone. It brings back only some of it, so long smears stay soft. It runs before
   upscaling and costs under 2 ms a frame at 1080p on an RTX 5070 Ti. It's off by
   default.
+- **Denoising (beta).** For the noise a phone's small sensor makes in low light. Like
+  the deblur, a network looks at each frame and the two before it, so it can tell noise
+  (which changes from frame to frame) from detail (which doesn't). On test clips it
+  brings noisy video 4.3 dB closer to the clean original, twice what RTX Video's own
+  Denoise manages, and keeps more of the real detail. It's for sensor noise, not film
+  grain, which it softens too. About 2 ms a frame at 1080p on an RTX 5070 Ti (the same
+  network shape as the deblur); off by default.
 - **An upscaler of its own (beta).** Besides RTX Video's families, "Sharpsight (beta)"
   is a 2× upscaler trained here, which looks at each frame and the two before it. On
   test clips scored against their originals, its Ultra level is level with RTX Video's
   best setting on clean video and just behind it on streamed, and its detail varies less
   from frame to frame. A second option blends it into RTX Video's picture: the two go
   wrong in different places, so the mix beats either alone and is steadier. That costs
-  about a millisecond more. Both are for SDR video, and the blend is off by default.
+  about a millisecond more. Both work on HDR video too, and 1080p to 4K fits a 60 fps
+  frame (6 ms Normal, 10 ms Ultra on an RTX 5070 Ti). The blend is off by default.
+- **Steady shaky video (beta).** For handheld and phone video: the camera's shake is
+  measured each frame and the picture held still against it, while pans are kept. It
+  crops 2% to 8% off each side to make room, and takes out about three quarters of the
+  shake on a test clip. Shifts only, not turns, and off by default.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to

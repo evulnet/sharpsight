@@ -1,5 +1,7 @@
 // Motion deblur: a trained network (weights in deblur_nn.h, from scripts/blur-train) that
-// takes some of a long shutter's smear back off what moves. It sees the luma of the frame
+// takes some of a long shutter's smear back off what moves. Built again with DENOISE
+// defined (denoise.ptx, weights in denoise_nn.h, from scripts/denoise-train), the same
+// network trained to take noise and grain off instead. It sees the luma of the frame
 // and the two before it, at half size (each 2x2 of samples as four channels), so a few
 // dilated 3x3 layers reach far enough for long smears. Its output, back at full size, is
 // added to the frame's luma; chroma's left as it is.
@@ -8,7 +10,11 @@
 // 12 input channels (padded to 16), each layer is on the tensor cores (nnconv.cuh), and
 // `deblur_out` puts the change on the frame.
 #include <cuda_fp16.h>
+#ifdef DENOISE
+#include "denoise_nn.h"
+#else
 #include "deblur_nn.h"
+#endif
 #include "nnconv.cuh"
 
 struct Deblur {

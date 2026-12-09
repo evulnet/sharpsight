@@ -2517,6 +2517,12 @@ impl Ui {
             }
             _ => [0.0, 0.0, 1.0, 1.0],
         };
+        // Steadying: a window inside that, moved with the shake (the offset's a fraction of
+        // the whole picture).
+        if let Some([ox, oy, margin]) = m.frame.as_ref().and_then(|f| f.steady).filter(|_| made_from.is_none()) {
+            let [l, t, w, h] = self.crop;
+            self.crop = [l + w * margin + ox, t + h * margin + oy, w * (1.0 - 2.0 * margin), h * (1.0 - 2.0 * margin)];
+        }
         let c = self.crop;
         // The crop and the aspect are the file's way up; the rectangle's as shown.
         let side = m.info.turns % 2 == 1;
@@ -2736,6 +2742,9 @@ pub struct Screenshot {
     /// Skin texture, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     skin: f32,
+    /// Denoising (Sharpsight's network), 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    denoise: f32,
     /// Motion deblur, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     motion_deblur: f32,
@@ -2851,6 +2860,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.sharpen = a.sharpen;
     settings.enhance.deband = a.deband;
     settings.enhance.skin = a.skin;
+    settings.enhance.denoise = a.denoise;
     settings.enhance.motion_deblur = a.motion_deblur;
     settings.enhance.grain = a.grain;
     settings.enhance.upscale.recover = a.recover;
