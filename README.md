@@ -62,10 +62,10 @@ best. Sharpsight is built around it.
   is a 2× upscaler trained here, which looks at each frame and the two before it. On
   test clips scored against their originals, its Ultra level is level with RTX Video's
   best setting on clean video and just behind it on streamed, and its detail varies less
-  from frame to frame. A second option blends it into RTX Video's picture: the two go
-  wrong in different places, so the mix beats either alone and is steadier. That costs
-  about a millisecond more. Both work on HDR video too, and 1080p to 4K fits a 60 fps
-  frame (6 ms Normal, 10 ms Ultra on an RTX 5070 Ti). The blend is off by default.
+  from frame to frame. A checkbox blends it half and half into RTX Video's picture: the
+  two go wrong in different places, so the mix beats either alone and is steadier. That
+  costs a few milliseconds more. Both work on HDR video too, and 1080p to 4K fits a 60 fps
+  frame easily (about 3 ms Normal, 5 ms Ultra on an RTX 5070 Ti). The blend is off by default.
 - **Steady shaky video (beta).** For handheld and phone video: the camera's shake is
   measured each frame and the picture held still against it, while pans are kept. It
   crops 2% to 8% off each side to make room, and takes out about three quarters of the

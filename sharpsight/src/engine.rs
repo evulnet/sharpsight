@@ -235,6 +235,8 @@ pub struct Stages {
     pub deblur: Option<f32>,
     /// Skin texture.
     pub skin: Option<f32>,
+    /// Steadying: finding the camera's motion (CPU time).
+    pub steady: Option<f32>,
     pub convert: f32,
     pub restore: Option<f32>,
     pub upscale: Option<f32>,
@@ -2075,7 +2077,7 @@ impl Gpu {
                 (1.0, false)
             };
             let net = if ultra { Net::Full } else { Net::Half };
-            let mix = vsr_out.as_ref().map(|v| (v, enhance.upscale.blend.clamp(0.0, 1.0)));
+            let mix = vsr_out.as_ref().map(|v| (v, crate::settings::BLEND));
             match our_upscale(g.cuda, &mut g.ours, &stream, net, src, mix, strength, frame.pts, run.frame_time) {
                 Ok(()) => {
                     if timed {
@@ -2090,7 +2092,7 @@ impl Gpu {
                     ran_upscale = true;
                     ran_ours = true;
                     let what = match mix {
-                        Some((_, k)) => format!("blended with Sharpsight's upscaler (beta, {:.0}%)", k * 100.0),
+                        Some(_) => "blended with Sharpsight's upscaler (beta)".to_string(),
                         None => format!(
                             "Sharpsight's upscaler (beta, {}) to twice the size ({:.0}%)",
                             if ultra { "Ultra" } else { "Normal" },
@@ -2178,6 +2180,7 @@ impl Gpu {
         let small = find_cuts.then(|| g.cuts.host.bytes().as_chunks::<4>().0.iter().map(|p| p[1]).collect::<Vec<u8>>());
         // The crop window's place: the same as last time for the same frame again, from the
         // motion since the last for the next one, and from the middle otherwise.
+        let steady_started = Instant::now();
         let steady = g.steady.as_mut().map(|p| {
             let margin = crate::steady::margin(enhance.steady);
             let offset = match p.last {
@@ -2195,6 +2198,7 @@ impl Gpu {
             p.last = Some((frame.pts, offset));
             [offset.0, offset.1, margin]
         });
+        let steady_ms = steady.map(|_| steady_started.elapsed().as_secs_f32() * 1000.0);
 
         // Frame generation, after everything else: in-betweens of the last frame and this.
         let fps = 1.0 / run.frame_time;
@@ -2319,6 +2323,7 @@ impl Gpu {
             denoise: ran_denoise.then(|| ms(1, 9)),
             deblur: ran_deblur.then(|| ms(9, 8)),
             skin: ran_skin.then(|| ms(8, 7)),
+            steady: steady_ms,
             convert: ms(7, 2),
             restore: ran_restore.then(|| ms(2, 3).max(restore_cpu)),
             upscale: ran_upscale.then(|| ms(3, 4).max(upscale_cpu)),

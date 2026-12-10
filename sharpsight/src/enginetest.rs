@@ -74,6 +74,9 @@ pub struct EngineTest {
     /// Half-way through, show it this much narrower (as opening the panel does), pixels.
     #[arg(long, default_value_t = 0)]
     narrow: u32,
+    /// Start from the saved settings' enhancement (settings.toml) instead of the defaults.
+    #[arg(long)]
+    saved: bool,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
@@ -100,7 +103,8 @@ fn run_once(a: &EngineTest) -> Result<()> {
     let (source, _demuxer) = FfmpegSource::open(&a.file)?;
     let info = source.info();
     println!("video {}x{} {:.3} fps {} aspect {:.3}", info.width, info.height, info.fps, info.codec, info.aspect);
-    let mut enhance = Enhance { enabled: !a.off, output: OutputSize::Fit, ..Enhance::default() };
+    let base = if a.saved { crate::settings::Settings::load().enhance } else { Enhance::default() };
+    let mut enhance = Enhance { enabled: !a.off, output: OutputSize::Fit, ..base };
     if let Some(m) = a.upscale {
         use crate::settings::Family;
         use sharpsight_vfx::Mode;
@@ -264,12 +268,16 @@ fn run_once(a: &EngineTest) -> Result<()> {
             let f =
                 |t: Option<crate::stats::Timing>| t.map_or("-".to_string(), |t| format!("{:.2}/{:.2}", t.mean, t.p95));
             println!(
-                "pos {:7.3} behind {:5.0} ms fps {:5.1} | decode {} upload {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
+                "pos {:7.3} behind {:5.0} ms fps {:5.1} | decode {} upload {} denoise {} deblur {} skin {} steady {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
                 player.position(),
                 (player.clock.now() - player.position()) * 1000.0,
                 s.fps,
                 f(s.decode),
                 f(s.upload),
+                f(s.denoise),
+                f(s.deblur),
+                f(s.skin),
+                f(s.steady),
                 f(s.convert),
                 f(s.restore),
                 f(s.upscale),

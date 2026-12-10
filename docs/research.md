@@ -519,6 +519,33 @@ About three quarters of the shake goes. In a simulation fed the true sideways mo
 the same smoothing leaves about 12% of the shake, so roughly half of what's left comes
 from measuring at a quarter of the picture's size.
 
+## Speed: half-float sums in the networks (shipped)
+
+The denoiser, the deblur and the upscaler share their layer code (`nnconv.cuh`): 3×3
+convolutions on the tensor cores. GeForce cards sum half-float products into half floats
+at twice the rate they sum them into floats, from RTX 20 on (RTX 30, 40 and 50 the same);
+workstation and data-centre cards run both at full rate, so there it's no faster, and no
+worse. Timed with the checkers (`crates/ss-cuda/examples`) on an RTX 5070 Ti:
+
+| ms a frame | Float sums | Half sums | Half, 16 channels a product |
+|---|---|---|---|
+| Denoise, 3840×1600 | 4.75 | 2.76 | 2.69 |
+| Upscaler Normal, 1920×800 ×2 | 3.16 | 2.04 | 1.78 |
+| Upscaler Ultra, 1920×800 ×2 | 5.39 | 3.46 | 3.15 |
+
+What it costs: the denoised luma differs from the float-sum kernel's by one 8-bit step
+on 1.5% of pixels (none by more), the upscaled colour by one 10-bit step at most, so
+no score moves. Half sums are on for all of them, with no setting: there's nothing to
+see either way. The larger product (m16n8k16) needs compute 8.0 and the PTX is for 7.5
+(RTX 20 on), so it's left off: 5 to 15% wasn't worth a second set of PTX.
+
+In the player, a 4K video at 60 fps with denoise, deblur, skin and steady on took 22 ms
+a frame with VSR Ultra (26 before), so it still can't keep up: VSR's own pass at the
+video's size is 12 ms of it. With Sharpsight as the source type it's 10 ms. 1080p at
+60 fps to a 4K screen, all on, with the blend: 8.7 ms (11 before). Skin texture keeps
+float sums: most of its time is its first and last layers, which aren't on the tensor
+cores.
+
 ## Open questions
 
 The plan for what to try next, in order, is in [roadmap.md](roadmap.md).

@@ -278,10 +278,15 @@ pub struct Upscale {
     pub strength: f32,
     /// How much of the detail VSR smoothed away is put back, 0 (none) to 1 (all of it).
     pub recover: f32,
-    /// How much of Sharpsight's own upscaler is mixed into VSR's, 0 (none) to 1 (all ours).
-    /// VSR then makes exactly twice the video's size, as ours does.
+    /// Sharpsight's own upscaler mixed into VSR's when above 0, always as `BLEND` (it was a
+    /// slider, so it's kept as a number: saved files still read). VSR then makes exactly
+    /// twice the video's size, as ours does.
     pub blend: f32,
 }
+
+/// How much of Sharpsight's upscaler goes into the mix with VSR's: half scored best
+/// (docs/research.md), and the differences either side were too small to see.
+pub const BLEND: f32 = 0.5;
 
 impl Default for Upscale {
     fn default() -> Self {

@@ -1931,13 +1931,14 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             ui.label(RichText::new("mean ms").strong());
             ui.label(RichText::new("95% ms").strong());
             ui.end_row();
-            let rows: [(&str, Option<Timing>, &str); 14] = [
+            let rows: [(&str, Option<Timing>, &str); 15] = [
                 ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
                 ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
                 ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
                 ("Denoise", sm.denoise, "Denoising (a network, on the GPU)"),
                 ("Deblur", sm.deblur, "Motion deblur (a network, on the GPU)"),
                 ("Skin", sm.skin, "Skin texture (a small network, on the GPU)"),
+                ("Steady", sm.steady, "Finding the camera's motion, to steady it (CPU time)"),
                 ("Convert", sm.convert, "YUV to RGB on the GPU"),
                 ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
                 ("Upscale", sm.upscale, "VSR upscaling"),
@@ -2182,13 +2183,20 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             );
         }
         if !matches!(family, Family::Bicubic | Family::Sharpsight) {
-            ui.add(egui::Slider::new(&mut e.upscale.blend, 0.0..=1.0).text("Blend in Sharpsight's upscaler"))
+            let mut on = e.upscale.blend > 0.0;
+            if ui
+                .checkbox(&mut on, "Blend in Sharpsight's upscaler")
                 .on_hover_text(
-                    "Beta. Mixes Sharpsight's own upscaler into VSR's: the two make different mistakes, so \
-                     the mix is closer to the real detail and steadier than either (about half is best). \
-                     VSR then makes exactly twice the video's size, and the display scales the rest. SDR \
-                     video only; costs about a millisecond more.",
-                );
+                    "Beta. Mixes Sharpsight's own upscaler half and half into VSR's: the two make \
+                     different mistakes, so the mix is closer to the real detail and steadier than either. \
+                     VSR then makes exactly twice the video's size, and the display scales the rest. Costs \
+                     a few milliseconds more (about 4 to a 4K screen). For Sharpsight's look alone, choose \
+                     Sharpsight as the source type instead: it's cheaper than VSR.",
+                )
+                .changed()
+            {
+                e.upscale.blend = if on { crate::settings::BLEND } else { 0.0 };
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Output size");
@@ -2319,10 +2327,12 @@ fn look_summary(e: &Enhance) -> String {
             Family::Standard.level_name(e.restore.level)
         )),
     }
+    if e.upscale.blend > 0.0 && !matches!(e.upscale.family, Family::Bicubic | Family::Sharpsight) {
+        parts.push("Sharpsight blend".into());
+    }
     for (name, v) in [
         ("sharpen", e.sharpen),
         ("recover", e.upscale.recover),
-        ("Sharpsight blend", e.upscale.blend),
         ("deband", e.deband),
         ("denoise", e.denoise),
         ("steady", e.steady),
