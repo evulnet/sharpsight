@@ -115,6 +115,7 @@ fn run_once(a: &EngineTest) -> Result<()> {
             Mode::Bicubic => (Family::Bicubic, None),
             Mode::Denoise(_) | Mode::Deblur(_) => anyhow::bail!("--upscale takes an upscaling mode"),
         };
+        enhance.upscale.upscaler = crate::settings::Upscaler::Vsr;
         enhance.upscale.family = family;
         if let Some(l) = level {
             enhance.upscale.level = l;
@@ -130,6 +131,7 @@ fn run_once(a: &EngineTest) -> Result<()> {
         enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
             .ok_or_else(|| anyhow::anyhow!("--frame-gen takes low, medium or high"))?;
     }
+    enhance.upscale.for_engine();
     let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), None, || {});
     engine.send(Command::Compare(a.compare));
     engine.send(Command::Screen(engine::Screen { refresh_hz: a.hz, ..Default::default() }));

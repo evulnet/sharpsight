@@ -6,8 +6,8 @@ use sharpsight_vfx::Level;
 
 use crate::engine::FrameInfo;
 use crate::settings::{
-    ASPECTS, Enhance, Family, FrameGenTarget, OutputSize, RestoreKind, SPEEDS, Settings, ZOOM, builtin_presets,
-    delay_label, speed_label,
+    ASPECTS, Enhance, Family, FrameGenTarget, OutputSize, RestoreKind, SPEEDS, Settings, Upscaler, ZOOM,
+    builtin_presets, delay_label, speed_label,
 };
 use crate::shortcuts::{Act, KeyPreset};
 use crate::shot::ShotKind;
@@ -380,7 +380,7 @@ pub fn controls(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, ac
                 }
             }
             Item::Open => text(ui, "Open…") + pad,
-            Item::Vsr => text(ui, "VSR off") + pad + spacing * 2.0,
+            Item::Vsr => text(ui, "Enhance") + pad + spacing * 2.0,
             Item::Tracks => v.tracks.map_or(0.0, |t| {
                 let n = [!t.chapters.is_empty(), !t.subtitles.is_empty(), !t.audio.is_empty()]
                     .iter()
@@ -567,8 +567,7 @@ fn draw_item(ui: &mut Ui, item: Item, v: &View, s: &mut Settings, actions: &mut 
         }
         Item::Vsr => {
             let mut on = s.enhance.enabled;
-            let label = if on { "VSR on" } else { "VSR off" };
-            if ui.toggle_value(&mut on, label).on_hover_text("Turn enhancement on or off (E)").changed() {
+            if ui.toggle_value(&mut on, "Enhance").on_hover_text("Turn enhancement on or off (E)").changed() {
                 s.enhance.enabled = on;
             }
             if ui.layout().main_dir() == egui::Direction::RightToLeft {
@@ -1996,6 +1995,18 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
 /// What VSR makes with the output size chosen, for the video open as it's shown: so a
 /// choice that changes nothing here (Supersample at a whole multiple) or costs a lot (past
 /// 4K) says so.
+/// What Sharpsight's upscaler makes of the open video at the size it's shown.
+fn ours_note(ui: &mut Ui, v: &View) {
+    let (Some(video), Some(target)) = (v.video, v.target.filter(|t| t.0 > 0 && t.1 > 0)) else { return };
+    let (w, h) = v.frame.map_or((video.width, video.height), |f| f.source_size);
+    let text = if target.0 > w && target.1 > h {
+        format!("Sharpsight makes {} × {}, then it's scaled to {} × {}", w * 2, h * 2, target.0, target.1)
+    } else {
+        format!("Shown no bigger than the video ({w} × {h}), so it's scaled plainly")
+    };
+    ui.label(RichText::new(text).weak().small());
+}
+
 fn output_note(ui: &mut Ui, v: &View, e: &Enhance) {
     let (Some(video), Some(target)) = (v.video, v.target.filter(|t| t.0 > 0 && t.1 > 0)) else { return };
     let source = v.frame.map_or((video.width, video.height), |f| f.source_size);
@@ -2082,8 +2093,8 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              It's meant for sensor noise: it takes some film grain off too, and softens clean video \
              a little, so leave it off for those. Comes before everything else. 0 is off.",
         );
-        ui.add(egui::Slider::new(&mut e.motion_deblur, 0.0..=1.0).text("Motion deblur (BETA)")).on_hover_text(
-            "Beta: new, and still being tuned. Takes some of the smear off things that move in video \
+        ui.add(egui::Slider::new(&mut e.motion_deblur, 0.0..=1.0).text("Motion deblur")).on_hover_text(
+            "Takes some of the smear off things that move in video \
              shot with a slow shutter (phones in low light, mostly), from a network trained for it that \
              looks at this frame and the two before. It brings back real detail, not made-up sharpness, \
              but only some of it: long smears stay soft. Still parts are left alone. 0 is off.",
@@ -2113,7 +2124,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              coloured outline is as sharp as the rest. Off, it's smoothly scaled.",
         );
 
-        section(ui, "RTX Video", "NVIDIA");
+        section(ui, "RTX Video clean-up", "NVIDIA");
         ui.horizontal(|ui| {
             ui.label("Clean-up").on_hover_text("A same-size pass before upscaling");
             ui.radio_value(&mut e.restore.kind, RestoreKind::Off, "Off");
@@ -2140,92 +2151,116 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             (Some(src), _) => src.guess.0,
             _ => Family::Standard,
         };
+        let ours = e.upscale.upscaler == Upscaler::Sharpsight;
+        section(ui, "Upscaling", if ours { "Sharpsight" } else { "NVIDIA" });
         ui.horizontal(|ui| {
-            ui.label("Source type").on_hover_text(
-                "What the video is like, so VSR is tuned for it: compressed, clean (high bitrate) or \
-                 streamed. Or no AI at all, to compare against.",
+            ui.label("Upscaler");
+            ui.radio_value(&mut e.upscale.upscaler, Upscaler::Sharpsight, "Sharpsight").on_hover_text(
+                "Sharpsight's own upscaler, trained here: to twice the video's size (the display scales \
+                 the rest), with detail that stays steady from frame to frame. Ultra is as good as RTX \
+                 Video's best on test video, for about the same GPU time: from 1080p to 4K, about 2.5 ms a \
+                 frame at Normal and 4.5 at Ultra on an RTX 5070 Ti.",
             );
-            let text = match shown {
-                Some(f) => f.label().to_string(),
-                None => format!("Auto ({})", family.label()),
-            };
-            egui::ComboBox::from_id_salt("family").selected_text(text).show_ui(ui, |ui| {
-                for f in Family::ALL {
-                    let on = shown.unwrap_or(Family::Auto) == f;
-                    if ui.selectable_label(on, f.label()).on_hover_text(f.hint()).clicked() && !on {
-                        if per_video {
-                            actions.push(Action::SourceType((f != Family::Auto).then_some(f)));
-                        } else {
-                            e.upscale.family = f;
+            ui.radio_value(&mut e.upscale.upscaler, Upscaler::Vsr, "RTX Video").on_hover_text(
+                "NVIDIA's RTX Video Super Resolution: tuned to the source type, to any size, and with \
+                 Sharpsight's upscaler blended in if you like.",
+            );
+        });
+        if ours {
+            // Auto chooses the level.
+            if !e.auto {
+                level_slider(ui, &mut e.upscale.ours_level, Family::Sharpsight).on_hover_text(
+                    "Ultra is a network that works at the video's own size, not half: more detail back, for \
+                     about 1.5 times the GPU time.",
+                );
+            }
+            ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
+                .on_hover_text("How much of Sharpsight's upscaler's detail is added to plain bicubic.");
+            ours_note(ui, v);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Source type").on_hover_text(
+                    "What the video is like, so VSR is tuned for it: compressed, clean (high bitrate) or \
+                     streamed. Or no AI at all, to compare against.",
+                );
+                let text = match shown {
+                    Some(f) => f.label().to_string(),
+                    None => format!("Auto ({})", family.label()),
+                };
+                egui::ComboBox::from_id_salt("family").selected_text(text).show_ui(ui, |ui| {
+                    for f in Family::ALL {
+                        let on = shown.unwrap_or(Family::Auto) == f;
+                        if ui.selectable_label(on, f.label()).on_hover_text(f.hint()).clicked() && !on {
+                            if per_video {
+                                actions.push(Action::SourceType((f != Family::Auto).then_some(f)));
+                            } else {
+                                e.upscale.family = f;
+                            }
                         }
                     }
+                });
+            });
+            ui.label(RichText::new(hint).weak().small());
+            ui.checkbox(&mut s.source_carries_on, "Keep a type I choose for the next videos").on_hover_text(
+                "Off: a source type chosen by hand is for that video only, and the rest get Auto. On: it \
+                 carries on to every video after it (a playlist or a folder of the same kind), until Auto is \
+                 chosen again.",
+            );
+            if family != Family::Bicubic {
+                // Auto chooses the level (shown above).
+                if !e.auto && family.levels().len() > 1 {
+                    level_slider(ui, &mut e.upscale.level, family)
+                        .on_hover_text("Higher levels clean up more and cost more GPU time.");
+                }
+                ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength")).on_hover_text(
+                    "How much of VSR's enhancement is applied.",
+                );
+            }
+            if family != Family::Bicubic {
+                let mut on = e.upscale.blend > 0.0;
+                if ui
+                    .checkbox(&mut on, "Blend in Sharpsight's upscaler")
+                    .on_hover_text(
+                        "Mixes Sharpsight's own upscaler half and half into VSR's: the two make \
+                         different mistakes, so the mix is closer to the real detail and steadier than either. \
+                         VSR then makes exactly twice the video's size, and the display scales the rest. Costs \
+                         a couple of milliseconds more. For Sharpsight's look alone, choose Sharpsight as the \
+                         upscaler.",
+                    )
+                    .changed()
+                {
+                    e.upscale.blend = if on { crate::settings::BLEND } else { 0.0 };
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Output size");
+                let scale = matches!(e.output, OutputSize::Scale(_));
+                ui.radio_value(&mut e.output, OutputSize::Fit, "Fit the window")
+                    .on_hover_text("VSR makes frames exactly the size shown");
+                ui.radio_value(&mut e.output, OutputSize::Supersample, "Supersample").on_hover_text(
+                    "Shown at an in-between size (1080p on a 1440p screen), VSR makes the next whole multiple \
+                     (4K), which is then shrunk to fit with a filter that keeps it clean. Often crisper than \
+                     VSR at the in-between size; costs more GPU time. Up to 4K; otherwise as Fit.",
+                );
+                if ui
+                    .radio(scale, "Multiple")
+                    .on_hover_text("VSR makes a fixed multiple of the video's size; the display scales it to fit")
+                    .clicked()
+                    && !scale
+                {
+                    e.output = OutputSize::Scale(2.0);
                 }
             });
-        });
-        ui.label(RichText::new(hint).weak().small());
-        ui.checkbox(&mut s.source_carries_on, "Keep a type I choose for the next videos").on_hover_text(
-            "Off: a source type chosen by hand is for that video only, and the rest get Auto. On: it \
-             carries on to every video after it (a playlist or a folder of the same kind), until Auto is \
-             chosen again.",
-        );
-        if family != Family::Bicubic {
-            // Auto chooses the level (shown above).
-            if !e.auto && family.levels().len() > 1 {
-                level_slider(ui, &mut e.upscale.level, family)
-                    .on_hover_text("Higher levels clean up more and cost more GPU time.");
+            if let OutputSize::Scale(k) = &mut e.output {
+                ui.add(egui::Slider::new(k, 1.0..=4.0).step_by(0.25).text("× the video's size"));
             }
-            ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength")).on_hover_text(
-                if family == Family::Sharpsight {
-                    "How much of Sharpsight's upscaler's detail is added to plain bicubic."
-                } else {
-                    "How much of VSR's enhancement is applied."
-                },
-            );
+            output_note(ui, v, e);
         }
-        if !matches!(family, Family::Bicubic | Family::Sharpsight) {
-            let mut on = e.upscale.blend > 0.0;
-            if ui
-                .checkbox(&mut on, "Blend in Sharpsight's upscaler")
-                .on_hover_text(
-                    "Beta. Mixes Sharpsight's own upscaler half and half into VSR's: the two make \
-                     different mistakes, so the mix is closer to the real detail and steadier than either. \
-                     VSR then makes exactly twice the video's size, and the display scales the rest. Costs \
-                     a few milliseconds more (about 4 to a 4K screen). For Sharpsight's look alone, choose \
-                     Sharpsight as the source type instead: it's cheaper than VSR.",
-                )
-                .changed()
-            {
-                e.upscale.blend = if on { crate::settings::BLEND } else { 0.0 };
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Output size");
-            let scale = matches!(e.output, OutputSize::Scale(_));
-            ui.radio_value(&mut e.output, OutputSize::Fit, "Fit the window")
-                .on_hover_text("VSR makes frames exactly the size shown");
-            ui.radio_value(&mut e.output, OutputSize::Supersample, "Supersample").on_hover_text(
-                "Shown at an in-between size (1080p on a 1440p screen), VSR makes the next whole multiple \
-                 (4K), which is then shrunk to fit with a filter that keeps it clean. Often crisper than \
-                 VSR at the in-between size; costs more GPU time. Up to 4K; otherwise as Fit.",
-            );
-            if ui
-                .radio(scale, "Multiple")
-                .on_hover_text("VSR makes a fixed multiple of the video's size; the display scales it to fit")
-                .clicked()
-                && !scale
-            {
-                e.output = OutputSize::Scale(2.0);
-            }
-        });
-        if let OutputSize::Scale(k) = &mut e.output {
-            ui.add(egui::Slider::new(k, 1.0..=4.0).step_by(0.25).text("× the video's size"));
-        }
-        output_note(ui, v, e);
 
         section(ui, "After upscaling", "Sharpsight");
         let recover = egui::Slider::new(&mut e.upscale.recover, 0.0..=1.0).text("Recover detail");
-        ui.add_enabled(!matches!(family, Family::Bicubic | Family::Sharpsight), recover).on_hover_text(
-            "Needs VSR (a source type other than Bicubic or Sharpsight). Puts back fine detail and texture VSR \
+        ui.add_enabled(!ours && family != Family::Bicubic, recover).on_hover_text(
+            "Needs RTX Video as the upscaler, on a source type other than Bicubic. Puts back fine detail and texture VSR \
              smoothed away, taken from the video itself. Noise comes back with it, so a little (0.2 \
              to 0.4) is usually best. Where VSR kept the detail there's nothing to put back, so \
              edges aren't sharpened twice.",
@@ -2312,10 +2347,12 @@ fn look_summary(e: &Enhance) -> String {
         return "Enhancement off".into();
     }
     let mut parts = Vec::new();
-    let level = if e.auto { "Auto".to_string() } else { e.upscale.family.level_name(e.upscale.level).to_string() };
-    parts.push(match e.upscale.family {
+    let mut u = e.upscale;
+    u.for_engine();
+    let level = if e.auto { "Auto".to_string() } else { u.family.level_name(u.level).to_string() };
+    parts.push(match u.family {
         Family::Bicubic => "no VSR".to_string(),
-        Family::Sharpsight => "Sharpsight upscaler (beta)".to_string(),
+        Family::Sharpsight => format!("Sharpsight upscaler {level}"),
         Family::Auto => format!("VSR {level}"),
         f => format!("VSR {} {level}", f.label()),
     });
@@ -2327,7 +2364,7 @@ fn look_summary(e: &Enhance) -> String {
             Family::Standard.level_name(e.restore.level)
         )),
     }
-    if e.upscale.blend > 0.0 && !matches!(e.upscale.family, Family::Bicubic | Family::Sharpsight) {
+    if e.upscale.blend > 0.0 && !matches!(u.family, Family::Bicubic | Family::Sharpsight) {
         parts.push("Sharpsight blend".into());
     }
     for (name, v) in [
@@ -2344,11 +2381,13 @@ fn look_summary(e: &Enhance) -> String {
             parts.push(format!("{name} {v:.2}"));
         }
     }
-    parts.push(match e.output {
-        OutputSize::Fit => "fit".into(),
-        OutputSize::Supersample => "supersample".into(),
-        OutputSize::Scale(k) => format!("{k}×"),
-    });
+    if u.family != Family::Sharpsight {
+        parts.push(match e.output {
+            OutputSize::Fit => "fit".into(),
+            OutputSize::Supersample => "supersample".into(),
+            OutputSize::Scale(k) => format!("{k}×"),
+        });
+    }
     if e.frame_gen.enabled {
         parts.push(format!("frame generation {}", e.frame_gen.quality.name()));
     }

@@ -546,6 +546,20 @@ video's size is 12 ms of it. With Sharpsight as the source type it's 10 ms. 1080
 float sums: most of its time is its first and last layers, which aren't on the tensor
 cores.
 
+Against VSR, the upscale stage alone in the player (a 4K screen, the GPU otherwise idle):
+
+| ms a frame | 1920×800 in | 1280×534 in |
+|---|---|---|
+| VSR Low | 1.2 | 2.0 |
+| VSR High | 3.6 | 1.9 |
+| VSR Ultra | 3.5 | 1.9 |
+| Sharpsight Normal | 2.4 | 1.4 |
+| Sharpsight Ultra | 4.6 | 2.4 |
+
+About the same: ours makes twice the size where VSR makes the screen's, and VSR's times
+swing more from run to run. Anything else on the GPU (a game, another player) doubles
+these readings, so they're taken with nothing else running.
+
 ## Open questions
 
 The plan for what to try next, in order, is in [roadmap.md](roadmap.md).

@@ -1686,7 +1686,7 @@ impl Gpu {
             restore: enhance.restore.mode().is_some(),
             upscale: upscale_size(enhance, (w, h), target),
         };
-        // Sharpsight's own upscaler (beta) in VSR's upscaling's place: shown bigger than the
+        // Sharpsight's own upscaler in VSR's upscaling's place: shown bigger than the
         // video, to exactly twice its size (the display scales the rest). VSR's chain still
         // restores first, if that's on. HDR goes to it as VSR's does: PQ in 10 bits for an
         // HDR display (trained on SDR, it still beats bicubic there: docs/research.md), or
@@ -2092,9 +2092,9 @@ impl Gpu {
                     ran_upscale = true;
                     ran_ours = true;
                     let what = match mix {
-                        Some(_) => "blended with Sharpsight's upscaler (beta)".to_string(),
+                        Some(_) => "blended with Sharpsight's upscaler".to_string(),
                         None => format!(
-                            "Sharpsight's upscaler (beta, {}) to twice the size ({:.0}%)",
+                            "Sharpsight's upscaler ({}) to twice the size ({:.0}%)",
                             if ultra { "Ultra" } else { "Normal" },
                             strength * 100.0
                         ),

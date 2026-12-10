@@ -1,80 +1,99 @@
 # Sharpsight
 
-A video player for Windows and Linux that makes video look better as it plays, using
-NVIDIA RTX Video Super Resolution and small networks of its own, and shows you exactly
-what it's doing.
+A video player for Windows and Linux with neural networks of its own. They upscale,
+deinterlace, deblur, denoise and put texture back on skin. Each was trained here on open
+films and runs in real time on the GPU's tensor cores, inside the player. NVIDIA's RTX
+Video is built in as well, as a second upscaler. Sharpsight shows you exactly what each
+stage is doing and what it costs.
 
-NVIDIA RTX GPUs only. Any RTX card plays with VSR, and Auto picks the most it can keep up
-with. The full settings on 4K60 video (VSR's top levels with frame generation) need an
-RTX 4080 or 5070 Ti, or faster; lower frame rates and sizes ask much less.
+NVIDIA RTX GPUs only: the networks run on the tensor cores every RTX card has. From
+1080p to 4K, Sharpsight's upscaler takes about 2.5 ms a frame at Normal and 4.5 ms at
+Ultra on an RTX 5070 Ti. A 4K 60 fps video with denoise, deblur, skin texture and
+steadying all on takes about 10 ms of its 16.7 ms frame. RTX Video's top levels with
+frame generation on 4K60 video need an RTX 4080 or 5070 Ti, or faster. Auto picks the
+most your card can keep up with.
 
-## What's different
+## A player with its own networks
 
-Most desktop players treat AI upscaling as a driver switch you turn on and hope for the
-best. Sharpsight is built around it.
+Most desktop players hand the picture to the driver's upscaler and hope for the best.
+Sharpsight does the work itself. Its networks are small convolutional networks, written
+straight to the tensor cores (half-float products and sums, which GeForce cards run at
+twice the rate). Each is trained for one job on the Blender Foundation's open films and
+scored against the originals. Most of them look at each frame and the two before it, so
+they can tell detail, which stays, from noise and shimmer, which don't.
 
-- **Better video even when it isn't upscaled.** VSR isn't only for small video on a big
-  screen. Video shown at its own size, such as 4K on a 4K screen or 1080p in a 1080p
-  window, still goes through VSR at native resolution, which cleans up compression
-  artefacts without changing the size. A same-size denoise or deblur pass can go on top.
-  Where VSR only switches on when a picture is being scaled up, a 4K file on a 4K screen
-  gets nothing; here it gets the full treatment.
-- **Upscaling you can steer.** The quality level, strength, a denoise or deblur pass
-  before upscaling, and TrueHDR are sliders, not a buried on/off toggle. Profiles keep
-  whole sets of settings: switch between them from a drop-down, and each video remembers
-  the profile it was played with (a new one gets the last one used). A before/after wipe,
-  and a key you hold to see the original, show what each setting changes.
+- **An upscaler of its own, on by default.** It makes the video twice its size, and the
+  display scales the rest. On test clips scored against their originals, its Ultra level
+  is level with RTX Video's best setting on clean video and just behind it on streamed.
+  Its detail varies less from frame to frame, so fine texture doesn't shimmer. It works
+  on HDR video too, and costs about what RTX Video does.
 - **Deinterlacing by a neural network of its own.** Interlaced video (TV recordings,
   DVDs, camcorder footage) is deinterlaced on the GPU, automatically, by a small network
   trained for the job. Where the picture moves, it rebuilds each missing line from the
   field itself and from the fields either side, lined up along the motion. So hair, hands
   and moving edges stay clean instead of breaking into staircases, and fences, blinds and
-  stripes don't break up. Still areas keep their full detail. It comes before VSR, so the
-  upscaler starts from a clean picture. On test clips scored against their progressive
-  originals, it beats FFmpeg's bwdif by 0.8 to 7 dB, the most on moving diagonal stripes.
-  Film sent as interlaced video is put back together frame by frame (inverse telecine).
+  stripes don't break up. Still areas keep their full detail. It comes before upscaling,
+  so the upscaler starts from a clean picture. On test clips scored against their
+  progressive originals, it beats FFmpeg's bwdif by 0.8 to 7 dB, the most on moving
+  diagonal stripes. Film sent as interlaced video is put back together frame by frame
+  (inverse telecine).
+- **Motion deblur.** A slow shutter (a phone's in low light, mostly) smears anything that
+  moves. RTX Video's own deblur only sharpens: on test clips it doubles the detail's
+  strength but takes the picture *further* from the sharp original, and spoils still
+  areas. Sharpsight's network puts back real detail, closer to the original by every
+  measure, with still areas left alone. It brings back only some of it, so long smears
+  stay soft. It costs about 1 ms a frame at 1080p on an RTX 5070 Ti. It's off by default.
+- **Denoising (beta).** For the noise a phone's small sensor makes in low light. Because
+  noise changes from frame to frame and detail doesn't, the network can tell the two
+  apart. On test clips it brings noisy video 4.3 dB closer to the clean original, twice
+  what RTX Video's own Denoise manages, and keeps more of the real detail. It's for
+  sensor noise, not film grain, which it softens too. About 1 ms a frame at 1080p on an
+  RTX 5070 Ti; off by default.
 - **Skin texture (beta).** Phone cameras' noise reduction smooths skin until faces look
-  waxy, and VSR can't put back what was never encoded. An optional slider runs a second
-  small network of Sharpsight's own on the video before upscaling. It adds a fine, even
-  texture to skin, guided by skin-tone colour so the rest of the picture is left alone.
-  The texture is made up, not recovered (it won't invent pores), but it comes from the
-  picture itself, so it moves with the face instead of crawling like added grain. On test
-  clips degraded the way phones do, it brings skin's fine detail from 43% of the
-  original's to 77%, with no loss in PSNR. It costs under 1 ms a frame at 1080p on an
-  RTX 5070 Ti. It's off by default, and marked beta while it's tuned: other warm colours
-  such as wood and sand get a little of the texture too.
-- **Motion deblur (beta).** A slow shutter (a phone's in low light, mostly) smears
-  anything that moves. RTX Video's own deblur only sharpens: on test clips it doubles
-  the detail's strength but takes the picture *further* from the sharp original, and
-  spoils still areas. Sharpsight's network looks at each frame and the two before it,
-  and puts back real detail, closer to the original by every measure, with still areas
-  left alone. It brings back only some of it, so long smears stay soft. It runs before
-  upscaling and costs under 2 ms a frame at 1080p on an RTX 5070 Ti. It's off by
-  default.
-- **Denoising (beta).** For the noise a phone's small sensor makes in low light. Like
-  the deblur, a network looks at each frame and the two before it, so it can tell noise
-  (which changes from frame to frame) from detail (which doesn't). On test clips it
-  brings noisy video 4.3 dB closer to the clean original, twice what RTX Video's own
-  Denoise manages, and keeps more of the real detail. It's for sensor noise, not film
-  grain, which it softens too. About 2 ms a frame at 1080p on an RTX 5070 Ti (the same
-  network shape as the deblur); off by default.
-- **An upscaler of its own (beta).** Besides RTX Video's families, "Sharpsight (beta)"
-  is a 2× upscaler trained here, which looks at each frame and the two before it. On
-  test clips scored against their originals, its Ultra level is level with RTX Video's
-  best setting on clean video and just behind it on streamed, and its detail varies less
-  from frame to frame. A checkbox blends it half and half into RTX Video's picture: the
-  two go wrong in different places, so the mix beats either alone and is steadier. That
-  costs a few milliseconds more. Both work on HDR video too, and 1080p to 4K fits a 60 fps
-  frame easily (about 3 ms Normal, 5 ms Ultra on an RTX 5070 Ti). The blend is off by default.
+  waxy, and no upscaler can put back what was never encoded. This network adds a fine,
+  even texture to skin, guided by skin-tone colour so the rest of the picture is left
+  alone. The texture is made up, not recovered (it won't invent pores), but it comes from
+  the picture itself, so it moves with the face instead of crawling like added grain. On
+  test clips degraded the way phones do, it brings skin's fine detail from 43% of the
+  original's to 77%, with no loss in PSNR. Under 1 ms a frame at 1080p on an RTX 5070 Ti.
+  It's off by default, and marked beta while it's tuned: other warm colours such as wood
+  and sand get a little of the texture too.
 - **Steady shaky video (beta).** For handheld and phone video: the camera's shake is
   measured each frame and the picture held still against it, while pans are kept. It
   crops 2% to 8% off each side to make room, and takes out about three quarters of the
   shake on a test clip. Shifts only, not turns, and off by default.
+
+## RTX Video, as a backstop
+
+NVIDIA's RTX Video Super Resolution is one click away, for what Sharpsight's own upscaler
+doesn't do, or to compare against.
+
+- **Tuned to the source.** VSR's source types (Standard, High bitrate, Streaming) are
+  picked for each video from how much data it has for its size and codec. The thresholds
+  come from a ladder of bitrates measured in three codecs, not guesswork. VSR scales to
+  any size, not just twice.
+- **Better video even when it isn't upscaled.** Video shown at its own size, such as 4K
+  on a 4K screen, can still go through VSR at native resolution. That cleans up
+  compression artefacts without changing the size, and a same-size denoise or deblur
+  pass can go on top.
+- **Both at once.** A checkbox blends Sharpsight's upscaler half and half into VSR's
+  picture. The two go wrong in different places, so the mix scored better than either
+  alone, and it's steadier. It costs a couple of milliseconds more.
+- **TrueHDR and frame generation** come from NVIDIA too: SDR made HDR for an HDR display,
+  and in-between frames for high-refresh screens.
+
+## Everything else
+
+- **Settings you can steer.** The level and strength of each stage are sliders, not a
+  buried on/off toggle. Profiles keep whole sets of settings: switch between them from a
+  drop-down, and each video remembers the profile it was played with (a new one gets the
+  last one used). A before/after wipe, and a key you hold to see the original, show what
+  each setting changes.
 - **Auto: the best your GPU can keep up with.** Sharpsight measures every frame on the GPU
   and picks the highest quality (and frame generation) that fits the frame budget. It
   steps down before frames drop, and steps up again when there's room. There's no need to
   guess whether High or Ultra will stutter on a 4K60 file.
-- **Readouts timed on the GPU.** Frame time is broken down per stage (decode, convert,
+- **Readouts timed on the GPU.** Frame time is broken down per stage (decode, each network, convert,
   restore, upscale, display), with means and 95th percentiles. You also see the share of
   the frame budget used, and dropped and late frames. These figures come from CUDA events,
   not the CPU's clock.
@@ -142,11 +161,12 @@ entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy p
 MIT or Apache-2.0, at your option. The third-party components shipped with it are listed
 in `THIRD-PARTY.txt` in the package.
 
-Sharpsight's own networks (the deinterlacer, skin texture, motion deblur and upscaler)
-were trained on frames from the Blender Foundation's open movies *Sintel*, *Tears of
+Sharpsight's own networks (the upscaler, deinterlacer, motion deblur, denoiser and skin
+texture) were trained on frames from the Blender Foundation's open movies *Sintel*, *Tears of
 Steel* and *Big Buck Bunny* (CC BY 3.0, © Blender Foundation, www.blender.org), plus
 generated patterns. The training scripts are in `scripts/deint-train/`,
-`scripts/texture-train/`, `scripts/blur-train/` and `scripts/upscale-train/`.
+`scripts/texture-train/`, `scripts/blur-train/`, `scripts/denoise-train/` and
+`scripts/upscale-train/`.
 
 What we've tried and measured on the picture is written up in
 [docs/research.md](docs/research.md). That covers the networks above, and how RTX Video's

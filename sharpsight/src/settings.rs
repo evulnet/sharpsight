@@ -162,14 +162,27 @@ pub enum Family {
     Streaming,
     /// Plain bicubic (no AI), to compare against.
     Bicubic,
-    /// Sharpsight's own upscaler (beta, not chosen by Auto): to twice the size, in place of
-    /// VSR, with detail that stays steady from frame to frame. HDR goes to it as PQ.
+    /// Sharpsight's own upscaler, in place of VSR: what the engine is given when the
+    /// upscaler is Sharpsight (`Upscale::for_engine`), and how earlier versions saved that
+    /// choice (`Upscale::settle`). Not a source type: never offered as one.
     Sharpsight,
 }
 
+/// Whose upscaler makes the picture bigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Upscaler {
+    /// Sharpsight's own: to twice the size, with detail that stays steady from frame to
+    /// frame; Ultra scores level with VSR's best for about the same GPU time
+    /// (docs/research.md). HDR goes to it as PQ.
+    #[default]
+    Sharpsight,
+    /// NVIDIA's RTX Video Super Resolution, with its source types and levels.
+    Vsr,
+}
+
 impl Family {
-    pub const ALL: [Family; 6] =
-        [Family::Auto, Family::Standard, Family::HighBitrate, Family::Streaming, Family::Bicubic, Family::Sharpsight];
+    pub const ALL: [Family; 5] =
+        [Family::Auto, Family::Standard, Family::HighBitrate, Family::Streaming, Family::Bicubic];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -178,7 +191,7 @@ impl Family {
             Family::HighBitrate => "High bitrate",
             Family::Streaming => "Streaming",
             Family::Bicubic => "Bicubic (no AI)",
-            Family::Sharpsight => "Sharpsight (beta)",
+            Family::Sharpsight => "Sharpsight",
         }
     }
 
@@ -197,10 +210,11 @@ impl Family {
             }
             Family::Bicubic => "Plain bicubic scaling, with no AI: to compare against.",
             Family::Sharpsight => {
-                "Sharpsight's own upscaler (beta), in place of VSR: to twice the video's size (the display \
-                 scales the rest), with detail that stays steady from frame to frame. SDR video only; VSR \
-                 Restore still runs first if it's on. Ultra (a network that works at the video's own size, \
-                 not half) gets more detail back for more GPU time. Strength sets how much it adds to plain bicubic."
+                "Sharpsight's own upscaler, in place of VSR: to twice the video's size (the display \
+                 scales the rest), with detail that stays steady from frame to frame. \
+                 RTX Video's clean-up still runs first if it's on. Ultra (a network that works at the \
+                 video's own size, not half) gets more detail back for more GPU time. Strength sets how \
+                 much it adds to plain bicubic."
             }
         }
     }
@@ -272,8 +286,12 @@ const HIGH_BITRATE_FROM: f64 = 0.5;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Upscale {
+    pub upscaler: Upscaler,
+    /// VSR's source type and level.
     pub family: Family,
     pub level: Level,
+    /// Sharpsight's upscaler's level: High (shown as Normal) or Ultra.
+    pub ours_level: Level,
     /// How strongly VSR's enhancement is applied, 0 to 1.
     pub strength: f32,
     /// How much of the detail VSR smoothed away is put back, 0 (none) to 1 (all of it).
@@ -290,11 +308,39 @@ pub const BLEND: f32 = 0.5;
 
 impl Default for Upscale {
     fn default() -> Self {
-        Self { family: Family::Auto, level: Level::High, strength: 1.0, recover: 0.0, blend: 0.0 }
+        Self {
+            upscaler: Upscaler::Sharpsight,
+            family: Family::Auto,
+            level: Level::High,
+            ours_level: Level::Ultra,
+            strength: 1.0,
+            recover: 0.0,
+            blend: 0.0,
+        }
     }
 }
 
 impl Upscale {
+    /// Sharpsight's upscaler saved as a source type (as earlier versions did) made the
+    /// upscaler, with VSR back on Auto.
+    pub fn settle(&mut self) {
+        if self.family == Family::Sharpsight {
+            self.upscaler = Upscaler::Sharpsight;
+            self.ours_level = self.level;
+            self.family = Family::Auto;
+            self.level = Level::High;
+        }
+    }
+
+    /// As the engine takes it: Sharpsight's upscaler as the family it runs instead of VSR's,
+    /// at its own level. (After Auto's resolved, which this replaces.)
+    pub fn for_engine(&mut self) {
+        if self.upscaler == Upscaler::Sharpsight {
+            self.family = Family::Sharpsight;
+            self.level = self.ours_level;
+        }
+    }
+
     pub fn mode(&self) -> Mode {
         match self.family {
             // Resolved before it gets this far (see `Family::guess`).
@@ -422,24 +468,30 @@ pub fn builtin_presets() -> Vec<Preset> {
     };
     vec![
         p("Balanced", &|_| {}),
-        p("Maximum quality", &|e| e.upscale.level = Level::Ultra),
+        // The best scored: VSR's best level with ours blended in (docs/research.md).
+        p("Maximum quality", &|e| {
+            e.upscale.upscaler = Upscaler::Vsr;
+            e.upscale.level = Level::Ultra;
+            e.upscale.blend = BLEND;
+        }),
         p("Clean source (Blu-ray)", &|e| {
+            e.upscale.upscaler = Upscaler::Vsr;
             e.upscale.family = Family::HighBitrate;
             e.upscale.level = Level::High;
         }),
         p("Low-bitrate stream", &|e| {
+            e.upscale.upscaler = Upscaler::Vsr;
             e.upscale.family = Family::Streaming;
             e.upscale.level = Level::Ultra;
         }),
         p("Old, noisy video", &|e| {
             e.restore = Restore { kind: RestoreKind::Denoise, level: Level::High, strength: 1.0 };
-            e.upscale.level = Level::High;
         }),
         p("Soft video", &|e| {
             e.restore = Restore { kind: RestoreKind::Deblur, level: Level::Medium, strength: 0.7 };
         }),
         p("Light (laptop)", &|e| {
-            e.upscale.level = Level::Low;
+            e.upscale.ours_level = Level::High;
         }),
     ]
 }
@@ -879,7 +931,8 @@ impl Settings {
     /// Remembers `video` is played with the profile in use.
     /// The source type chosen by hand for `video`, if one was.
     pub fn file_source(&self, video: &Path) -> Option<Family> {
-        self.file_profiles.get(&*video.to_string_lossy())?.source
+        // (Sharpsight's upscaler, chosen as a source type in earlier versions, isn't one.)
+        self.file_profiles.get(&*video.to_string_lossy())?.source.filter(|f| *f != Family::Sharpsight)
     }
 
     /// Remembers (or with None, forgets) the source type chosen by hand for `video`.
@@ -1013,6 +1066,10 @@ impl Settings {
             Err(_) => Self::default(),
         };
         settings.settle_profiles();
+        settings.enhance.upscale.settle();
+        for p in &mut settings.profiles {
+            p.look.enhance.upscale.settle();
+        }
         settings
     }
 
@@ -1062,6 +1119,26 @@ mod tests {
         assert_eq!(Family::guess("prores", None).0, Family::HighBitrate);
         assert_eq!(Family::guess("h264", None).0, Family::Standard);
         assert_eq!(Family::guess("h264", Some(f64::NAN)).0, Family::Standard);
+    }
+
+    #[test]
+    fn sharpsight_saved_as_a_source_type_becomes_the_upscaler() {
+        let old = "[enhance.upscale]\nfamily = \"Sharpsight\"\nlevel = \"High\"\n";
+        let mut s: Settings = toml::from_str(old).unwrap();
+        s.enhance.upscale.upscaler = Upscaler::Vsr;
+        s.enhance.upscale.settle();
+        let u = s.enhance.upscale;
+        assert_eq!((u.upscaler, u.family, u.ours_level), (Upscaler::Sharpsight, Family::Auto, Level::High));
+        let mut e = u;
+        e.for_engine();
+        assert_eq!((e.family, e.level), (Family::Sharpsight, Level::High));
+        // VSR as the upscaler: left as it is.
+        let mut v = Upscale { upscaler: Upscaler::Vsr, family: Family::HighBitrate, ..Upscale::default() };
+        v.for_engine();
+        assert_eq!(v.family, Family::HighBitrate);
+        // Sharpsight's the default, at Ultra.
+        let d = Upscale::default();
+        assert_eq!((d.upscaler, d.ours_level), (Upscaler::Sharpsight, Level::Ultra));
     }
 
     #[test]

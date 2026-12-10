@@ -785,6 +785,7 @@ impl Ui {
             {
                 e.upscale.family = f;
             }
+            e.upscale.for_engine();
             (e, None)
         });
         let s = self.settings.export.clone();
@@ -907,7 +908,9 @@ impl Ui {
         // The size it's shown at is sent once it's laid out, on the next redraw.
         let share = self.display.sharer.clone();
         let enhance = resolved(&self.settings, path, &info);
-        if self.settings.enhance.upscale.family == Family::Auto || self.settings.file_source(path).is_some() {
+        if self.settings.enhance.upscale.upscaler == crate::settings::Upscaler::Vsr
+            && (self.settings.enhance.upscale.family == Family::Auto || self.settings.file_source(path).is_some())
+        {
             log::info!(
                 "source type: {} ({})",
                 enhance.upscale.family.label(),
@@ -1521,7 +1524,7 @@ impl Ui {
             }
             Act::Vsr => {
                 s.enhance.enabled = !s.enhance.enabled;
-                let text = if s.enhance.enabled { "VSR on" } else { "VSR off" };
+                let text = if s.enhance.enabled { "Enhancement on" } else { "Enhancement off" };
                 self.say(text);
             }
             Act::Compare => s.compare = !s.compare,
@@ -2767,6 +2770,9 @@ pub struct Screenshot {
     /// VSR's level: low, medium, high or ultra.
     #[arg(long)]
     level: Option<String>,
+    /// RTX Video as the upscaler (Sharpsight's is the default); --level is VSR's.
+    #[arg(long)]
+    vsr: bool,
     /// Let Auto choose the level and frame generation quality.
     #[arg(long)]
     auto: bool,
@@ -2872,6 +2878,9 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
         settings.enhance.frame_gen.enabled = true;
         settings.enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
             .ok_or_else(|| anyhow::anyhow!("--frame-gen takes low, medium or high"))?;
+    }
+    if a.vsr {
+        settings.enhance.upscale.upscaler = crate::settings::Upscaler::Vsr;
     }
     if let Some(l) = &a.level {
         settings.enhance.upscale.level = crate::bench::parse_mode(&format!("standard-{l}"))
@@ -3012,6 +3021,7 @@ fn resolved(settings: &Settings, path: &Path, info: &VideoInfo) -> Enhance {
         e.upscale.family =
             settings.file_source(path).unwrap_or_else(|| Family::guess(&info.codec_name, info.bits_per_pixel).0);
     }
+    e.upscale.for_engine();
     e
 }
 

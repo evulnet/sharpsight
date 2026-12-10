@@ -150,7 +150,7 @@ impl Act {
             Act::Fullscreen => "Full screen",
             Act::LeaveFullscreen => "Leave full screen",
             Act::Panel => "Show / hide the panel",
-            Act::Vsr => "VSR on / off",
+            Act::Vsr => "Enhancement on / off",
             Act::Compare => "Before / after wipe",
             Act::HoldOriginal => "Original while held",
             Act::Open => "Open a file",

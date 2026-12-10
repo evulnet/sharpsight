@@ -573,6 +573,7 @@ fn run(job: &Job, progress: &Mutex<Progress>, cancel: &AtomicBool, wake: &dyn Fn
     if enhance.upscale.family == Family::Auto {
         enhance.upscale.family = Family::guess(&info.codec_name, info.bits_per_pixel).0;
     }
+    enhance.upscale.for_engine();
     // Auto's for keeping up with a display; an export takes as long as it takes.
     enhance.auto = false;
     enhance.output = OutputSize::Fit;
