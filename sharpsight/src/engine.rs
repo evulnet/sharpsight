@@ -3005,6 +3005,17 @@ mod tests {
         let mut b = e.clone();
         b.upscale.family = crate::settings::Family::Bicubic;
         assert_eq!(upscale_size(&b, (1920, 1080), (1280, 720)), None);
+        // Sharpsight's upscaler, not upscaling: VSR still cleans up at the video's own size
+        // (as it did before ours was the default), with the source type set for VSR.
+        let mut o = Enhance::default();
+        o.upscale.family = crate::settings::Family::HighBitrate;
+        o.upscale.for_engine();
+        assert_eq!(o.upscale.mode(), Mode::HighBitrate(sharpsight_vfx::Level::High));
+        assert_eq!(upscale_size(&o, (1080, 1920), (1019, 1811)), Some((1080, 1920)));
+        let mut n = Enhance::default();
+        n.upscale.family = crate::settings::Family::Bicubic;
+        n.upscale.for_engine();
+        assert_eq!(upscale_size(&n, (1080, 1920), (1019, 1811)), None);
         let e = Enhance { output: OutputSize::Scale(2.0), ..Enhance::default() };
         assert_eq!(upscale_size(&e, (960, 540), (100, 100)), Some((1920, 1080)));
     }

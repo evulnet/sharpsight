@@ -314,6 +314,11 @@ pub struct Upscale {
     /// closer to the original than the video itself, and costs four times as much as 1080p
     /// does (docs/research.md); some may like its finer detail.
     pub ours_supersample: bool,
+    /// With Sharpsight's upscaler, the VSR mode (the source type and level set for VSR)
+    /// that cleans the video up at its own size when ours isn't making it bigger, as VSR
+    /// does when it's the upscaler. Set by `for_engine`; not saved.
+    #[serde(skip)]
+    pub own_size: Option<Mode>,
 }
 
 /// How much of Sharpsight's upscaler goes into the mix with VSR's: half scored best
@@ -331,6 +336,7 @@ impl Default for Upscale {
             recover: 0.0,
             blend: 0.0,
             ours_supersample: false,
+            own_size: None,
         }
     }
 }
@@ -348,9 +354,14 @@ impl Upscale {
     }
 
     /// As the engine takes it: Sharpsight's upscaler as the family it runs instead of VSR's,
-    /// at its own level. (After Auto's resolved, which this replaces.)
+    /// at its own level, with VSR's mode kept for the own-size clean-up. (After Auto's
+    /// resolved, which this replaces.)
     pub fn for_engine(&mut self) {
-        if self.upscaler == Upscaler::Sharpsight {
+        if self.upscaler == Upscaler::Sharpsight && self.family != Family::Sharpsight {
+            self.own_size = match self.family {
+                Family::Bicubic => None,
+                _ => Some(self.mode()),
+            };
             self.family = Family::Sharpsight;
             self.level = self.ours_level;
         }
@@ -362,8 +373,10 @@ impl Upscale {
             Family::Auto | Family::Standard => Mode::Standard(self.level),
             Family::HighBitrate => Mode::HighBitrate(self.level),
             Family::Streaming => Mode::Streaming(self.level),
-            // Ours runs instead of VSR's upscaling (see the engine).
-            Family::Bicubic | Family::Sharpsight => Mode::Bicubic,
+            // Ours runs instead of VSR's upscaling (see the engine); VSR only cleans up at
+            // the video's own size, when ours doesn't run.
+            Family::Sharpsight => self.own_size.unwrap_or(Mode::Bicubic),
+            Family::Bicubic => Mode::Bicubic,
         }
     }
 }

@@ -644,8 +644,26 @@ texture 0.42 on, GPU ms a frame:
 | 30 fps, NVIDIA's frame generation to 60 | 8.6 | 15.7, peaks 17.9 | |
 
 The upscaler is 4.3 ms (Ultra) or 2.6 (Normal), reading back 2160x3840 1.2 more, and frame
-generation at 2160x3840 7.8 against 5.9 at the clip's size. 60 fps fits easily; 30 fps
-with frame generation fills a 60 Hz frame, which is the dropping seen with it on.
+generation at 2160x3840 7.8 against 5.9 at the clip's size. 60 fps fits easily. 30 fps
+with frame generation took 15.7 ms of the 33 ms a source frame has, and dropped nothing
+headless; the drops seen in the player weren't reproduced.
+
+The cause was a regression in v1.0.10: making Sharpsight's upscaler the default also
+stopped VSR's clean-up at the video's own size (the engine took ours as the family, whose
+VSR mode is bicubic, so nothing ran when ours didn't upscale). Up to 1.0.9, VSR Standard
+High deblocked such video before the display sharpened it. Measured on a blockier made
+clip (the upright Bunny at 2.5 Mb/s) at 1019x1811, the block grid's strength after
+sharpening (steps across 8-pixel block edges over steps elsewhere; 1.0 is no grid):
+
+| | Block grid | GPU ms (upscale) |
+|---|---|---|
+| Nothing (1.0.10) | 1.12-1.14 | 2.3 |
+| Supersample, Ultra | 1.07-1.08 | 5.9 |
+| VSR Standard High at the clip's size | 0.99-1.00 | 3.8 (3.1) |
+
+So VSR's own-size clean-up is back with Sharpsight's upscaler, with the source type and
+level set for VSR (`Upscale::own_size`); ours still runs whenever the picture's shown
+bigger, or supersampled. Macs have no VSR, so there it's still scaled plainly.
 
 That clip also decoded on the CPU: FFmpeg asked NVDEC for 36 surfaces (its references
 and reordering, 2, the 8 extra frames and one per frame thread), over NVDEC's 32, so

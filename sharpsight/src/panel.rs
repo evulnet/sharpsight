@@ -2052,8 +2052,10 @@ fn ours_note(ui: &mut Ui, v: &View, supersample: bool) {
     let (w, h) = v.frame.map_or((video.width, video.height), |f| f.source_size);
     let text = if (target.0 > w && target.1 > h) || supersample {
         format!("Sharpsight makes {} × {}, then it's scaled to {} × {}", w * 2, h * 2, target.0, target.1)
-    } else {
+    } else if cfg!(target_os = "macos") {
         format!("Shown no bigger than the video ({w} × {h}), so it's scaled plainly")
+    } else {
+        format!("Shown no bigger than the video ({w} × {h}): VSR cleans it up at that size")
     };
     ui.label(RichText::new(text).weak().small());
 }
