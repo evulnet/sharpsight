@@ -1,24 +1,46 @@
-# Builds and tests Sharpsight for Macs (Apple silicon) on every push and pull request, and
-# packages the app (scripts/package-mac.sh). A tag v* adds the Mac zip to the draft
-# release the Windows workflow makes.
+# Builds and tests Sharpsight for Macs (Apple silicon) and packages the app
+# (scripts/package-mac.sh): for tags, pull requests, nightly when main's changed, and by
+# hand. Not on every push to main: GitHub's macOS runners are often short (jobs queued for
+# a quarter of an hour, then dropped), and each push cancelled the run before. A tag v*
+# adds the Mac zip to the draft release the Windows workflow makes; the Windows release
+# doesn't wait for it.
 name: macOS
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: macos-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Nightly, only when main has a commit the last night's run didn't build.
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "${{ github.event_name }}" != schedule ]; then echo build=true >> "$GITHUB_OUTPUT"; exit 0; fi
+          built=$(gh run list --workflow macOS --event schedule --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
+          [ "$built" = "${{ github.sha }}" ] && echo build=false >> "$GITHUB_OUTPUT" || echo build=true >> "$GITHUB_OUTPUT"
+
   build:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
     runs-on: macos-15
     env:
       # As scripts/package-mac.sh builds, so the tests' build is reused.
