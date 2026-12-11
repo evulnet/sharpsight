@@ -2376,7 +2376,8 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
                 ui.label("Made by");
                 ui.radio_value(&mut f.ours, false, "NVIDIA").on_hover_text(
                     "NVIDIA's Video Frame Generation (a neural network). RTX 40 series and newer; needs \
-                     NVIDIA's SDK; 8- and 10-bit frames.",
+                     NVIDIA's SDK; 8- and 10-bit frames. Where it can't run, Sharpsight's is used instead, \
+                     and the note below says why.",
                 );
                 ui.radio_value(&mut f.ours, true, "Sharpsight").on_hover_text(
                     "Sharpsight's own: the motion each way between two frames from the GPU's optical flow \

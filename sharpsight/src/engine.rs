@@ -1593,6 +1593,9 @@ struct GpuState {
     frame_gen: Option<FrameGenPass>,
     /// Frame generation couldn't be started like this, and why.
     frame_gen_failed: Option<(FrameGenKey, String)>,
+    /// NVIDIA's couldn't be started like this (its card's too old, say), and why: ours
+    /// runs instead, without NVIDIA's being tried again each frame.
+    nvidia_failed: Option<(FrameGenKey, String)>,
 }
 
 /// Streams engines are done with, for the next. The SDK's effects are kept loaded to be
@@ -1650,6 +1653,7 @@ impl GpuState {
             pass_ms: [0.0; 3],
             frame_gen: None,
             frame_gen_failed: None,
+            nvidia_failed: None,
             cuda,
             sdk,
             stream,
@@ -2398,14 +2402,36 @@ impl Gpu {
                 fps * speed,
                 self.screen.refresh_hz * speed
             ))
-        } else if last.pixel == Pixel::RgbaF16 && !enhance.frame_gen.ours {
-            g.frame_gen = None;
-            Some("off: NVIDIA's takes 8- or 10-bit frames, and these are 16-bit float (Sharpsight's takes them)".into())
-        } else if let Some(rate) = rate
-            && (enhance.frame_gen.ours || g.sdk.is_ok())
-        {
+        } else if let Some(rate) = rate {
             let sdk = g.sdk.as_ref().ok().copied();
-            let ours = enhance.frame_gen.ours;
+            // NVIDIA's unless Sharpsight's is chosen; Sharpsight's too where NVIDIA's can't
+            // run (no SDK, 16-bit float frames, a card it doesn't start on), saying why.
+            let nvidia = (last.width, last.height, last.pixel, enhance.frame_gen.quality, false);
+            let instead = if enhance.frame_gen.ours {
+                None
+            } else if last.pixel == Pixel::RgbaF16 {
+                Some("NVIDIA's takes 8- or 10-bit frames, and these are 16-bit float".to_string())
+            } else if sdk.is_none() {
+                Some("NVIDIA's needs its SDK (run setup)".to_string())
+            } else if let Some((_, e)) = g.nvidia_failed.as_ref().filter(|(k, _)| *k == nvidia) {
+                Some(format!("NVIDIA's couldn't start: {e}"))
+            } else {
+                if g.frame_gen.as_ref().is_none_or(|f| f.key != nvidia) {
+                    g.frame_gen = None;
+                    match build_frame_gen(g.cuda, sdk, &stream, nvidia) {
+                        Ok(f) => {
+                            g.frame_gen = Some(f);
+                            g.nvidia_failed = None;
+                        }
+                        Err(e) => {
+                            log::warn!("NVIDIA's frame generation, so Sharpsight's instead: {e:#}");
+                            g.nvidia_failed = Some((nvidia, format!("{e:#}")));
+                        }
+                    }
+                }
+                g.nvidia_failed.as_ref().map(|(_, e)| format!("NVIDIA's couldn't start: {e}"))
+            };
+            let ours = enhance.frame_gen.ours || instead.is_some();
             let key = (last.width, last.height, last.pixel, enhance.frame_gen.quality, ours);
             if g.frame_gen.as_ref().is_none_or(|f| f.key != key)
                 && g.frame_gen_failed.as_ref().is_none_or(|(k, _)| *k != key)
@@ -2498,14 +2524,20 @@ impl Gpu {
                     if run.playing && !compare {
                         shown_rate = Some(rate * self.screen.speed);
                     }
-                    Some(describe_frame_gen(fps, rate, self.screen.speed, enhance.frame_gen.quality, g.cuts.cuts, ours))
+                    let note =
+                        describe_frame_gen(fps, rate, self.screen.speed, enhance.frame_gen.quality, g.cuts.cuts, ours);
+                    Some(match &instead {
+                        Some(why) => format!("{note} ({why})"),
+                        None => note,
+                    })
                 }
                 None => {
                     Some(format!("couldn't start: {}", g.frame_gen_failed.as_ref().map_or("?", |(_, e)| e.as_str())))
                 }
             }
         } else {
-            Some("needs NVIDIA's SDK: run setup".into())
+            // There's always a rate here: no rate is answered above.
+            None
         };
 
         let ms = |a: usize, b: usize| ev[b].since(&ev[a]).unwrap_or(0.0);
