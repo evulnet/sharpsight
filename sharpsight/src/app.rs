@@ -2543,7 +2543,19 @@ impl Ui {
         let (sw, sh) = if side { (h, w) } else { (w, h) };
         let (fw, fh) = (sw / c[2], sh / c[3]);
         let k = (2.0 * area.w / w).min(2.0 * area.h / h).min(1.0);
-        self.target = ((fw * k).round() as u32, (fh * k).round() as u32);
+        let target = ((fw * k).round() as u32, (fh * k).round() as u32);
+        if target != self.target {
+            log::debug!(
+                "video area {:.0}x{:.0} points at {ppp} pixels a point; shown {:.0}x{:.0} pixels; target {}x{}",
+                central.width(),
+                central.height(),
+                w,
+                h,
+                target.0,
+                target.1
+            );
+        }
+        self.target = target;
     }
 
     /// Looks at the display (every couple of seconds, or `now`): whether it's in HDR mode,

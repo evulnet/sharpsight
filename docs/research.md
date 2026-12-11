@@ -665,6 +665,16 @@ So VSR's own-size clean-up is back with Sharpsight's upscaler, with the source t
 level set for VSR (`Upscale::own_size`); ours still runs whenever the picture's shown
 bigger, or supersampled. Macs have no VSR, so there it's still scaled plainly.
 
+That wasn't all of it: the player's window (751x1335 pixels at 125% scaling) was below
+the clip's size, so the picture was first shrunk to 3/4 (810x1440, shrinking first is
+also new in 1.0.10) and VSR cleaned that up. Shrunk, the 8-pixel blocks fall between
+pixels and VSR clears less of them. Block grid before sharpening, the same clip at
+751x1335: shrunk then VSR 1.045, VSR then shrunk by the display 1.015 (VSR at full size
+1.01). So video up to 1080p, either way up, isn't shrunk by the 3/4 step when VSR cleans
+it up (the half and smaller steps stay): VSR on the whole 1080x1920 picture took the
+frame from 3.6 to 5.2 GPU ms, nothing dropped. Clearly better in the player, though still
+not as clean as full screen.
+
 That clip also decoded on the CPU: FFmpeg asked NVDEC for 36 surfaces (its references
 and reordering, 2, the 8 extra frames and one per frame thread), over NVDEC's 32, so
 cuvidCreateDecoder failed. The decoder now tries the GPU once more with one thread (no

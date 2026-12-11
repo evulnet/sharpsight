@@ -1686,12 +1686,22 @@ const SHRINK_STEPS: [(u32, u32); 4] = [(1, 4), (3, 8), (1, 2), (3, 4)];
 /// The size to shrink a `source` picture shown at `target` to before working on it, if
 /// it's shown well below its size; not when Sharpsight's upscaler's asked to supersample
 /// (it wants the picture as it is), nor with SHARPSIGHT_NO_SHRINK set (to compare).
+///
+/// Nor by the last step (3/4) for video up to 1080p (either way up) that VSR cleans up at
+/// its own size: shrunk first, its 8-pixel compression blocks land between pixels and VSR
+/// clears less of them, which sharpening then shows (docs/research.md); at that size VSR
+/// on the whole picture costs little more.
 pub fn shrink_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
     let supersample = e.enabled && e.upscale.family == Family::Sharpsight && e.upscale.ours_supersample;
     if supersample || target.0 == 0 || target.1 == 0 || std::env::var_os("SHARPSIGHT_NO_SHRINK").is_some() {
         return None;
     }
-    SHRINK_STEPS.iter().find_map(|&(n, d)| {
+    let cleaned = cfg!(not(target_os = "macos"))
+        && e.enabled
+        && e.upscale.mode() != Mode::Bicubic
+        && source.0.min(source.1) <= 1080
+        && source.0.max(source.1) <= 1920;
+    SHRINK_STEPS.iter().filter(|&&step| !(cleaned && step == (3, 4))).find_map(|&(n, d)| {
         let size = (source.0 * n / d / 2 * 2, source.1 * n / d / 2 * 2);
         (size.0 >= target.0 && size.1 >= target.1 && size.0 >= 64 && size.1 >= 64).then_some(size)
     })
@@ -2988,6 +2998,13 @@ mod tests {
         // A small window over 1080p: a quarter, never below 64.
         assert_eq!(shrink_size(&e, (1920, 1080), (300, 170)), Some((480, 270)));
         assert_eq!(shrink_size(&e, (200, 150), (40, 30)), Some((100, 74)));
+        // Up to 1080p, either way up, VSR cleans up the whole picture rather than one shrunk
+        // to 3/4 (on Windows); a half and smaller are still shrunk.
+        if cfg!(not(target_os = "macos")) {
+            assert_eq!(shrink_size(&e, (1080, 1920), (751, 1335)), None);
+            assert_eq!(shrink_size(&e, (1920, 1080), (1335, 751)), None);
+            assert_eq!(shrink_size(&e, (1080, 1920), (500, 900)), Some((540, 960)));
+        }
         // Supersampling with Sharpsight's upscaler keeps the picture as it is.
         let mut s = Enhance::default();
         s.upscale.ours_supersample = true;
