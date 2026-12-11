@@ -681,9 +681,19 @@ Auto (the default, Windows for now) supersamples video up to 1080p either way up
 it up at a size if the frame's GPU time averages over 80% of the frame's (after a second
 of warming up). At 751x1335: 7.2 GPU ms at 60 fps, 15.4 of 33 at 30 fps with frame
 generation, nothing dropped past the start. In the player it looked as clean as full
-screen. Left: when the display shrinks, the sharpening's neighbours are bilinear taps of
-the unshrunk picture, which lets a little of its full-size detail back (small in a
-simulation); a pass shrinking to the screen first, then sharpening 1:1, would fix it.
+screen.
+
+The display's sharpening when it shrinks the picture: the centre pixel was the widened
+Catmull-Rom shrink, but its four neighbours were bilinear taps of the unshrunk picture a
+screen pixel away, so sharpening mixed the full-size picture's finer detail (and blocks)
+back in. Now the display shrinks into a picture the size shown first (render.rs, the
+shader's `fs_shrink`), then sharpens that 1:1, only when it's both shrinking and
+sharpening. The difference is small (in a simulation and in screenshots: a little crisper
+at edges, mean 0.3 of 255 over the picture), and it costs nothing measurable: drawing a
+2160x3840 picture sharpened, RTX 5070 Ti, a frame's draw and wait (`render::tests::
+shrink_pass_cost`): full screen at 1215x2160, 0.93 ms against 0.95 before; at 751x1335,
+0.78 against 0.81 (the one-pass version's neighbour taps across the big picture cost
+about what the extra pass does).
 
 That clip also decoded on the CPU: FFmpeg asked NVDEC for 36 surfaces (its references
 and reordering, 2, the 8 extra frames and one per frame thread), over NVDEC's 32, so

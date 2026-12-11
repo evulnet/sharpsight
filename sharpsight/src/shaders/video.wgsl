@@ -334,6 +334,19 @@ fn dither(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     return clamp(round(c * steps + d) / steps, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// The first of two passes when the enhanced picture's shrunk and sharpened: it shrunk to
+// the size it's shown (its own way up, cropped), into a picture the second pass sharpens
+// 1:1 (see render.rs).
+@fragment
+fn fs_shrink(in: Out) -> @location(0) vec4<f32> {
+    var shown = view.rect.zw;
+    if ((view.turn.x & 1u) == 1u) {
+        shown = view.rect.wz;
+    }
+    let uv = view.crop.xy + in.pos.xy / shown * view.crop.zw;
+    return scaled(enhanced, uv, u32(view.decode.x));
+}
+
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
     let px = in.pos.xy;

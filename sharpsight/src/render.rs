@@ -89,6 +89,15 @@ struct Video {
     bind: Option<wgpu::BindGroup>,
     /// A 1x1 black texture standing in for a missing source.
     blank: wgpu::Texture,
+    /// Shrinking first: the enhanced picture shrunk to the size it's shown (its own way
+    /// up, cropped), so it's sharpened 1:1, with neighbours a pixel apart in the picture
+    /// as shown rather than taps of the unshrunk one (which let its finer detail, and
+    /// compression blocks, back in). The pipeline drawing it (for its format), the
+    /// picture, and the uniform and bind group the second pass reads it with.
+    shrink_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    shrunk: Option<wgpu::Texture>,
+    shrunk_uniform: wgpu::Buffer,
+    shrunk_bind: Option<wgpu::BindGroup>,
     /// Counts draws, to vary the dither.
     frame: u32,
     /// What the pictures' values mean.
@@ -320,6 +329,7 @@ impl Display {
         };
         if changed_a || changed_b {
             v.bind = None;
+            v.shrunk_bind = None;
         }
         let Some(enc) = enc else { return false };
         self.queue.submit([enc.finish()]);
@@ -352,6 +362,7 @@ impl Display {
         self.video.enhanced = None;
         self.video.source = None;
         self.video.bind = None;
+        self.video.shrunk_bind = None;
     }
 
     /// Size of the picture last uploaded.
@@ -443,10 +454,62 @@ impl Display {
         if v.bind.is_none() && v.enhanced.is_some() {
             v.bind = Some(v.bind_group(&self.device));
         }
+        // Shrunk and sharpened: shrunk first, into a picture the size it's shown.
+        let shown = if frame.turns % 2 == 1 { (frame.rect.h, frame.rect.w) } else { (frame.rect.w, frame.rect.h) };
+        let most = self.device.limits().max_texture_dimension_2d as f32;
+        let shrink_first = v.enhanced.as_ref().filter(|t| {
+            let (w, h) = (t.width() as f32 * frame.crop[2], t.height() as f32 * frame.crop[3]);
+            uniform.flags[0] == 0
+                && uniform.wipe[3] > 0.0
+                && (w > shown.0 * 1.01 || h > shown.1 * 1.01)
+                && shown.0 >= 1.0
+                && shown.1 >= 1.0
+                && shown.0 <= most
+                && shown.1 <= most
+                && std::env::var_os("SHARPSIGHT_NO_SHRINK_PASS").is_none()
+        });
+        let draw_bind = match shrink_first {
+            Some(t) => {
+                let (w, h, format) = (shown.0.round() as u32, shown.1.round() as u32, t.format());
+                if v.shrunk.as_ref().is_none_or(|s| (s.width(), s.height(), s.format()) != (w, h, format)) {
+                    v.shrunk = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("shrunk"),
+                        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    }));
+                    v.shrunk_bind = None;
+                }
+                if v.shrink_pipeline.as_ref().is_none_or(|(f, _)| *f != format) {
+                    let p = video_pipeline(&self.device, &v.shader, &v.pipeline_layout, format, "fs_shrink");
+                    v.shrink_pipeline = Some((format, p));
+                }
+                let shrunk = v.shrunk.as_ref().expect("just made");
+                if v.shrunk_bind.is_none() {
+                    v.shrunk_bind = Some(v.bind_group_with(&self.device, shrunk, &v.shrunk_uniform));
+                }
+                // Then drawn 1:1 from it.
+                let mut one = uniform;
+                one.flags = [1, uniform.flags[1], 0, 0];
+                self.queue.write_buffer(&v.shrunk_uniform, 0, bytemuck::bytes_of(&one));
+                let view = shrunk.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut pass = begin(&mut encoder, &view, "shrink", wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+                pass.set_pipeline(&v.shrink_pipeline.as_ref().expect("just made").1);
+                pass.set_bind_group(0, v.bind.as_ref().expect("made with the picture"), &[]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                v.shrunk_bind.as_ref()
+            }
+            None => v.bind.as_ref(),
+        };
         let size = (self.config.width, self.config.height);
         {
             let mut pass = begin(&mut encoder, &target, "video", wgpu::LoadOp::Clear(wgpu::Color::BLACK));
-            if let Some(bind) = &v.bind {
+            if let Some(bind) = draw_bind {
                 pass.set_pipeline(&v.pipeline);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
@@ -1044,6 +1107,7 @@ fn video_pipeline(
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
+    entry: &str,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("video"),
@@ -1059,7 +1123,7 @@ fn video_pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs"),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
         }),
@@ -1112,7 +1176,7 @@ impl Video {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = video_pipeline(device, &shader, &pipeline_layout, format);
+        let pipeline = video_pipeline(device, &shader, &pipeline_layout, format, "fs");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1123,6 +1187,12 @@ impl Video {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video view"),
+            size: std::mem::size_of::<ViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shrunk_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video view, shrunk"),
             size: std::mem::size_of::<ViewUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -1148,6 +1218,10 @@ impl Video {
             source: None,
             bind: None,
             blank,
+            shrink_pipeline: None,
+            shrunk: None,
+            shrunk_uniform,
+            shrunk_bind: None,
             frame: 0,
             encoding: Encoding::Gamma,
             source_encoding: Encoding::Gamma,
@@ -1156,18 +1230,28 @@ impl Video {
 
     /// Draws into `format` from now on.
     fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.pipeline = video_pipeline(device, &self.shader, &self.pipeline_layout, format);
+        self.pipeline = video_pipeline(device, &self.shader, &self.pipeline_layout, format, "fs");
     }
 
     fn bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {
+        self.bind_group_with(device, self.enhanced.as_ref().unwrap_or(&self.blank), &self.uniform)
+    }
+
+    /// Reading `enhanced` (the picture, or it shrunk) with `uniform`, and the original.
+    fn bind_group_with(
+        &self,
+        device: &wgpu::Device,
+        enhanced: &wgpu::Texture,
+        uniform: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let enhanced = view(self.enhanced.as_ref().unwrap_or(&self.blank));
+        let enhanced = view(enhanced);
         let source = view(self.source.as_ref().unwrap_or(&self.blank));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&enhanced) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&source) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
@@ -1186,5 +1270,85 @@ mod tests {
         assert_eq!(Rect::fit(area, 16.0 / 9.0), Rect { x: 0.0, y: 60.0, w: 1920.0, h: 1080.0 });
         let r = Rect::fit(area, 4.0 / 3.0);
         assert_eq!((r.w, r.h, r.x), (1600.0, 1200.0, 160.0));
+    }
+
+    /// The display's GPU time a frame, drawing a supersampled portrait 1080p picture
+    /// (2160x3840) full screen on 4K (1215x2160) and in a window (751x1335), sharpened,
+    /// with the shrink pass and without (SHARPSIGHT_NO_SHRINK_PASS). Needs a GPU:
+    /// `cargo test --release -p sharpsight shrink_pass_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn shrink_pass_cost() {
+        let mut d = Display::new(None, (3840, 2160)).unwrap();
+        let (w, h) = (2160u32, 3840u32);
+        let tex = d.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test picture"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut seed = 1u32;
+        let px: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        d.queue.write_texture(
+            tex.as_image_copy(),
+            &px,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        d.video.enhanced = Some(tex);
+        d.video.bind = None;
+        d.video.shrunk_bind = None;
+        let deltas = egui::TexturesDelta::default();
+        for (name, rect) in [
+            ("full screen 1215x2160", Rect { x: 1312.0, y: 0.0, w: 1215.0, h: 2160.0 }),
+            ("window 751x1335", Rect { x: 0.0, y: 0.0, w: 751.0, h: 1335.0 }),
+        ] {
+            for off in [false, true] {
+                // SAFETY: this test alone reads it, on this thread.
+                unsafe {
+                    if off {
+                        std::env::set_var("SHARPSIGHT_NO_SHRINK_PASS", "1");
+                    } else {
+                        std::env::remove_var("SHARPSIGHT_NO_SHRINK_PASS");
+                    }
+                }
+                let frame = Frame {
+                    rect,
+                    crop: [0.0, 0.0, 1.0, 1.0],
+                    turns: 0,
+                    wipe: None,
+                    sharpen: 0.75,
+                    grain: 0.0,
+                    grain_seed: 0,
+                    egui: &[],
+                    egui_textures: &deltas,
+                    pixels_per_point: 1.0,
+                };
+                let mut times = Vec::new();
+                for i in 0..120 {
+                    d.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    let t = std::time::Instant::now();
+                    d.draw(&frame).unwrap();
+                    d.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if i >= 20 {
+                        times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                let pass = if off { "one pass (before)" } else { "shrink pass (now)" };
+                println!("{name}, {pass}: median {:.3} ms, 90% {:.3} ms", times[50], times[90]);
+            }
+        }
     }
 }
