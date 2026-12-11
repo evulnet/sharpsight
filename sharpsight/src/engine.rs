@@ -25,6 +25,11 @@ use crate::interop::{SharedBuffer, Sharer};
 use crate::settings::{DeintMode, Deinterlace, Enhance, Family, OutputSize};
 use crate::source::{DecodePath, Layout, Next, Picture, Planes, Source};
 
+/// The GPU work on macOS, on Metal.
+#[cfg(target_os = "macos")]
+#[path = "engine_metal.rs"]
+mod metal;
+
 pub enum Command {
     Enhance(Enhance),
     /// The size the video is shown at, in physical pixels.
@@ -192,6 +197,9 @@ pub struct Rgba {
 pub enum Store {
     Host(PinnedBuffer),
     Shared(SharedBuffer),
+    /// Metal's memory, which the CPU shares (macOS).
+    #[cfg(target_os = "macos")]
+    Metal(sharpsight_metal::Buffer),
 }
 
 impl Store {
@@ -199,6 +207,8 @@ impl Store {
         match self {
             Store::Host(b) => b.len(),
             Store::Shared(b) => b.len(),
+            #[cfg(target_os = "macos")]
+            Store::Metal(b) => b.len(),
         }
     }
 
@@ -206,6 +216,8 @@ impl Store {
         match self {
             Store::Host(b) => b.mem(pitch),
             Store::Shared(b) => Mem::Device { ptr: b.ptr(), pitch },
+            #[cfg(target_os = "macos")]
+            Store::Metal(b) => Mem::Host { ptr: b.bytes().as_ptr().cast(), pitch },
         }
     }
 
@@ -214,6 +226,8 @@ impl Store {
         match self {
             Store::Host(b) => Some(b.bytes()),
             Store::Shared(_) => None,
+            #[cfg(target_os = "macos")]
+            Store::Metal(b) => Some(b.bytes()),
         }
     }
 }
@@ -1145,6 +1159,9 @@ struct Gpu {
     epoch: Option<Instant>,
     /// The part of the picture worked on (see [`Command::Region`]).
     region: Option<[f32; 4]>,
+    /// On macOS, Metal's state instead of `state`.
+    #[cfg(target_os = "macos")]
+    metal: Option<metal::State>,
 }
 
 /// `region` (fractions) of a picture laid out as `l`, in whole samples: left, top, width,
@@ -1710,6 +1727,7 @@ fn supersample(source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
 impl Gpu {
     /// Makes `frame` ready to show in `slot`, with any in-betweens before it (their times,
     /// and slots from `spare`).
+    #[cfg_attr(target_os = "macos", allow(unreachable_code, unused_variables, unused_mut))]
     fn process(
         &mut self,
         frame: &Frame,
@@ -1719,6 +1737,8 @@ impl Gpu {
         run: &Run,
         spare: &mut Vec<Slot>,
     ) -> Result<Processed> {
+        #[cfg(target_os = "macos")]
+        return self.process_metal(frame, slot, enhance, target, run);
         let (compare, decode_ms, path) = (run.compare, run.decode_ms, run.path.clone());
         if self.state.is_none() && self.failed.is_none() {
             match GpuState::new() {

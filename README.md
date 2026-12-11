@@ -1,12 +1,21 @@
 # Sharpsight
 
-A video player for Windows and Linux with neural networks of its own. They upscale,
-deinterlace, deblur, denoise and put texture back on skin. Each was trained here on open
-films and runs in real time on the GPU's tensor cores, inside the player. NVIDIA's RTX
-Video is built in as well, as a second upscaler. Sharpsight shows you exactly what each
-stage is doing and what it costs.
+A video player with neural networks of its own. They upscale, deinterlace, deblur,
+denoise and put texture back on skin. Each was trained here on open films and runs in
+real time on the GPU, inside the player. Sharpsight shows you exactly what each stage is
+doing and what it costs.
 
-NVIDIA RTX GPUs only: the networks run on the tensor cores every RTX card has. From
+The networks aren't tied to one maker's hardware: they're small convolutional networks
+whose weights are plain files, and each GPU gets its own kernels for them.
+
+- **Windows and Linux, NVIDIA RTX GPUs** (released): the networks run on the tensor
+  cores every RTX card has, and NVIDIA's RTX Video is built in as well, as a second
+  upscaler.
+- **macOS on Apple silicon** (in progress, not released yet): the same networks on
+  Metal. Playback and Sharpsight's upscaler work; the other networks are next. See
+  [Macs](#macs) below.
+
+On an RTX 5070 Ti, from
 1080p to 4K, Sharpsight's upscaler takes about 2.5 ms a frame at Normal and 4.5 ms at
 Ultra on an RTX 5070 Ti. A 4K 60 fps video with denoise, deblur, skin texture and
 steadying all on takes about 10 ms of its 16.7 ms frame. RTX Video's top levels with
@@ -86,6 +95,26 @@ doesn't do, or to compare against.
   choice, with no SDK to install: SDR to HDR by a formula that keeps the SDR grade's
   colours, and frame generation from the optical flow hardware in RTX cards (RTX 20 and
   newer, 10-bit HDR video too).
+
+## Macs
+
+A Mac version is being built, for Apple silicon (M1 and newer). It isn't released yet.
+What works so far:
+
+- **Playback**, with the same player and settings as on Windows and Linux (decoding on
+  the CPU for now; 1080p at full speed on an M4 Pro). Styled subtitles aren't loaded on
+  Macs yet.
+- **Sharpsight's upscaler on Metal**, from the same trained weights. On an M4 Pro it
+  keeps up at Normal and Ultra up to 720p video, and at Normal for 24 fps 1080p (Winograd
+  convolutions made the layers about 1.5 times faster). If a Mac can't keep up, the
+  player turns the upscaler off and says why.
+
+What's planned, roughly in order: denoise, deblur and the other networks on Metal;
+decoding and encoding with VideoToolbox; frame generation; then the networks on the
+matrix units in M5's GPU cores (Metal 4's tensor API), which should let Ultra and 4K keep
+up. RTX Video, TrueHDR and NVIDIA's frame generation are NVIDIA's and stay Windows and
+Linux only. The plan is in [docs/roadmap.md](docs/roadmap.md#macs), and what was
+measured on the way is in [docs/research.md](docs/research.md).
 
 ## Everything else
 
@@ -167,7 +196,8 @@ doesn't do, or to compare against.
 
 ## Building
 
-See `scripts/` for fetching FFmpeg and libass on Windows. `scripts/package.ps1` builds
+On a Mac: `cargo build --release -p sharpsight`, with FFmpeg from Homebrew (the Metal
+shaders compile when the player starts, so Xcode isn't needed). On Windows, see `scripts/` for fetching FFmpeg and libass on Windows. `scripts/package.ps1` builds
 the zip and the installer. `scripts/package-msix.ps1` builds the Microsoft Store package
 (with the `store` feature: the Store does the updates and the file associations); what's
 entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy policy is

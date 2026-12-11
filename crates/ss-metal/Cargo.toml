@@ -1,0 +1,19 @@
+[package]
+name = "sharpsight-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sharpsight's GPU work on Apple's Metal (macOS): buffers, dispatch, and the kernels ported from CUDA"
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+log.workspace = true
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+
+[dev-dependencies]
+sharpsight-cuda.workspace = true

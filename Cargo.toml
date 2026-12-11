@@ -14,6 +14,7 @@ sharpsight-vfx = { path = "crates/ss-vfx" }
 sharpsight-media = { path = "crates/ss-media" }
 sharpsight-subs = { path = "crates/ss-subs" }
 sharpsight-cuda = { path = "crates/ss-cuda" }
+sharpsight-metal = { path = "crates/ss-metal" }
 
 anyhow = "1"
 log = "0.4"

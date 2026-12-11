@@ -18,7 +18,6 @@ sharpsight-audio.workspace = true
 sharpsight-subs.workspace = true
 sharpsight-vfx.workspace = true
 anyhow.workspace = true
-ash = "0.38"
 clap.workspace = true
 log.workspace = true
 env_logger.workspace = true
@@ -34,5 +33,13 @@ egui-wgpu.workspace = true
 bytemuck.workspace = true
 rfd.workspace = true
 
+# Memory shared between CUDA and the display, where the display is on Vulkan.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ash = "0.38"
+
 [build-dependencies]
 embed-resource = "3"
+
+# The engine's GPU work on Macs.
+[target.'cfg(target_os = "macos")'.dependencies]
+sharpsight-metal.workspace = true

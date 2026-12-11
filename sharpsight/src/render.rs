@@ -820,6 +820,8 @@ fn upload(
     let size = wgpu::Extent3d { width: pic.width, height: pic.height, depth_or_array_layers: 1 };
     match &pic.pixels {
         Store::Host(b) => queue.write_texture(texture.as_image_copy(), &b.bytes()[..len], layout, size),
+        #[cfg(target_os = "macos")]
+        Store::Metal(b) => queue.write_texture(texture.as_image_copy(), &b.bytes()[..len], layout, size),
         Store::Shared(b) => enc
             .get_or_insert_with(|| {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") })

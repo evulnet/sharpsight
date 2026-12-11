@@ -767,6 +767,153 @@ RTX HDR brightens them by about a fifth and saturates them by about 7%, and lift
 the frame. Its look is punchier, ours truer to the SDR grade. RTX HDR stays the default
 (it's what NVIDIA's users know); ours is the choice without the SDK.
 
+## Speed: the networks on Apple's Metal (measured)
+
+The Mac build (`crates/ss-metal`, macOS only) runs the same trained networks as the CUDA
+build, from the same weight headers. Those headers hold each layer's weights as NVIDIA's
+tensor cores take them (`mma.m16n8k8`'s B operand: lane `g * 4 + t` holds input channels
+`t * 2` and `+ 1` of output channel `g`). Metal's 8x8 SIMD group matrices load plain rows
+instead, so the weights are put back in `[tap][in][out]` order when they're loaded
+(`weights.rs`). The check that the order was read right: where a header says a layer is
+padded ("3 -> 32 (as 16 -> 32)"), exactly those channels come out zero. The Metal layers
+(`shaders/nnconv.metal`) match a plain float CPU version of the network to within 0.003
+for both upscalers with direct layers, and 0.0053 with the Winograd middle layers (below)
+(`the_network_matches_the_cpu`).
+
+How the direct layer works. Each pixel's channels sit together as half floats. Channel
+buffers have a 16-pixel border of zeros all round (twice the most any layer is dilated by,
+for Winograd's tiles), so taps
+outside the picture need no checks. Layers write only inside it: a SIMD group's last
+block at the right edge goes through threadgroup memory, so only the picture's pixels are
+written. A SIMD group works 16 pixels of a row (two 8-pixel matrix rows), all the output
+channels, with float sums started from the bias. A threadgroup is 4 SIMD groups, one a
+row. The shaders compile from source when first wanted (the Command Line Tools have no
+`metal` compiler), in about 60 ms.
+
+Timed on an M4 Pro (16 GPU cores, nothing else on the GPU), one frame through the
+upscaler, median of 30 (`cargo test -p sharpsight-metal --release -- --ignored
+upscale_speed`):
+
+| ms a frame | 1280×720 in | 1920×1080 in |
+|---|---|---|
+| Sharpsight Normal, direct layers | 23.3 | 52.0 |
+| Sharpsight Normal, Winograd middle layers (kept) | 16.3 | 36.8 |
+| Sharpsight Ultra, direct layers | 35.8 | 81.1 |
+| Sharpsight Ultra, Winograd middle layers (kept) | 34.4 | 77.3 |
+
+The RTX 5070 Ti does Normal at 1920×800 in about 2 ms, so the M4 Pro is roughly 15 to 20
+times slower here. 720p and below keep up with 24 and 30 fps video. With Winograd, Normal at
+1080p fits 24 fps video's 41.7 ms (36.8 for the network, plus the
+colour conversion, not timed here), with little to spare, and not 30 fps; Ultra at 1080p doesn't. In the
+player, a 640×360 clip at Ultra took 9.9 ms of the 41.7 a frame has, and 9.3 with Winograd. The player turns the
+upscaler off, saying why, once it's been slower than the frames for a second.
+
+What the tuning found, one 48 -> 48 layer at 640×360 (the Normal network's grid at 720p;
+9.6 GFLOP; its 9 layers together take 24 ms):
+
+| Change | ms | What it shows |
+|---|---|---|
+| One 8-pixel block a SIMD group, 4 rows a threadgroup | 3.15 | about 3 TFLOPS |
+| No activation loads (each SIMD group reads one place) | 3.03 | reading the activations costs little |
+| No weight loads (one matrix reused) | 2.48 | weight loads cost about 20% |
+| No loads at all | 2.42 | the matrix units' limit: about 4 TFLOPS |
+| Dilation 1, 2, 4 or 8 | 3.15 each | not limited by cache misses |
+| Half-float sums instead of float | no change | the M4 sums both at the same rate; half sums were 10 times less accurate (0.035) |
+| Weights staged in threadgroup memory, shared by 4 to 16 SIMD groups | whole network 23.9 to 27.8 (against 23.3) | no gain: the weight loads were already cached |
+| Two 8-pixel blocks a SIMD group (each weight matrix used twice) | about 2.9 (whole network 23.3 against 24.9) | the setting kept: 7% faster |
+| Four blocks | 4 to 5 times slower | 24 float accumulators are too many registers, and they spill |
+
+Things worth knowing for the next port:
+
+- **Find the ceiling first.** Remove the loads (feed the multiplies from one place) and time
+  what's left: that's the most any load tuning can give. Here it was 23%, so most ideas
+  aren't worth trying.
+- **The M4's SIMD group matrices peak at about 4 TFLOPS on 16 cores, whatever the
+  precision.** Unlike GeForce cards, half-float sums gain nothing, so keep float sums.
+- **Watch the register count.** One loop with a runtime trip count around the
+  unrolled products (an optional skip input) stopped the compiler keeping the
+  accumulators in registers, and the kernel ran 2 to 5 times slower. Calling a fully
+  unrolled helper once per input fixed it.
+- **Tuning knobs without rebuilding:** `SHARPSIGHT_METAL_TUNE="NN_BLOCKS=2 NN_GROUPS=4
+  NN_ACC=half"` adds `#define`s before the shaders compile. The Rust side reads the same
+  variable for the dispatch shape.
+
+### Winograd convolutions on Metal (measured)
+
+Winograd's F(2x2, 3x3) (Lavin and Gray, 2015) works out a 2x2 of outputs from a 4x4 of
+inputs with 16 products a channel pair, where the direct layer has 36: 2.25 times fewer
+multiplies. The weights are transformed once on the CPU (U = G g Gᵀ, stored as half floats,
+`[element][in][out]`). The kernel (`nn_wino` in nnconv.metal) runs the middle layers (C ->
+C with ReLU; the first and last layers stay direct) in three steps:
+
+1. The threadgroup's threads transform 8 tiles' inputs (V = Bᵀ d B; only adds and
+   subtracts) into threadgroup memory, four channels a thread with half4 loads.
+2. Each SIMD group owns 2 of the output channels' 8-wide blocks. For each of the 16
+   elements it multiplies V (8 tiles x C) by U (C x C) with 8x8 matrices, four elements at
+   a time, and folds each product straight into the four outputs (Y = Aᵀ M A, as
+   `thread_elements`, so the 16 products are never all held at once).
+3. Bias, ReLU, half floats out.
+
+Dilation fits without gaps: with dilation d a tile's samples are d apart, so tiles at d x d
+offsets interleave (tile (bx, by) at offset (ox, oy) starts at (bx 2d + ox, by 2d + oy)).
+A threadgroup takes 8 tiles of one offset, which sit 2d apart, a fixed stride. Dilated
+layers ran at the same speed as undilated ones.
+
+One middle layer (`cargo test -p sharpsight-metal --release -- --ignored layer_speed`):
+
+| Layer | Direct | Winograd (kept) |
+|---|---|---|
+| 48 -> 48 at 640×360, dilation 1 | 2.93 ms | 1.94 ms |
+| 48 -> 48 at 640×360, dilation 8 | 2.94 | 2.00 |
+| 32 -> 32 at 1280×720, dilation 1 | 4.43 | 4.21 |
+| 32 -> 32 at 1280×720, dilation 8 | 4.45 | 4.25 |
+
+So the 48-wide layers (Normal) are 1.5 times faster, but the 32-wide ones (Ultra) only 5%.
+Where the 48-wide layer's time went, before the inputs' transform was vectorised (2.11
+ms then), from removing one part at a time: the matrix products alone 1.23 ms, the inputs'
+transform about 0.57, the U loads about 0.49. Doing the transform four channels a thread
+took it to 1.94. The products alone are 1.23 ms where 2.25 times fewer multiplies than
+direct's 2.42 ms floor would give 1.08, so the products run near the matrix units' limit;
+what's left is the transform and the loads, which direct layers didn't have.
+
+Why 32 wide gains so little isn't settled. A likely part: the transform's work grows with
+the channels but the products with their square, so at 32 channels the transform is a
+bigger share, and each tile's matrix row is only 4 matrices deep. Not measured separately.
+
+The knobs (`SHARPSIGHT_METAL_TUNE`, also read by the Rust side for the dispatch):
+
+| Setting | 48 wide, d1 / d8 | 32 wide, d1 / d8 | |
+|---|---|---|---|
+| NN_WN=2 NN_WT=1 (kept) | 1.94 / 2.00 | 4.21 / 4.25 | |
+| NN_WN=1 (one output block a SIMD group) | 2.01 / 2.05 | 4.33 / 4.33 | U reused less |
+| NN_WT=2 NN_WN=1 (16 tiles a threadgroup) | 1.84 / 2.27 | 4.40 / 4.42 | faster undilated, slower dilated: a row's last threadgroups are part empty |
+| NN_WT=2 NN_WN=2, or NN_WE=8 | far slower | | too many float accumulators: they spill |
+| NN_DIRECT=1 | | | all layers direct, for comparison |
+
+Accuracy: the inputs' transform is stored in half floats and its sums can be up to 4 times
+an input, and U's entries are sums of weights. The worst difference from the float CPU
+network went from under 0.003 to 0.0053 (Normal) and 0.0049 (Ultra), on output whose
+detail is scaled by 0.125 before it's added, which is well under one 8-bit code. Pictures
+look the same.
+
+Lessons:
+
+- **Count the transforms, not just the multiplies.** The 2.25 times fewer products
+  became 1.5 times faster at 48 channels and 1.05 at 32: the transforms and the extra
+  weight loads take back much of the saving, and more as channels get fewer.
+- **Fold the products into the outputs as you go.** Keeping all 16 element products
+  until the end needs 16 accumulators a block and spills; four at a time doesn't.
+- **Time the dilated layers too.** A setting that won undilated lost at dilation 8 because
+  threadgroups at the end of a row were part empty.
+
+What's left for 1080p: Ultra at 1080p would need half the work again, from a narrower
+network trained for Macs, or chips with more GPU cores (M4 Max has 2.5 times) or M5's
+matrix units in the GPU cores (Metal 4's tensor API; the plan is roadmap.md's C3). F(4x4,
+3x3) cuts the multiplies 4 times but its transforms are bigger and its accuracy in half
+floats worse; not tried. On M1 to M4 nothing else in the GPU is expected to help: the
+tensor API runs there without matrix units, reportedly slower. The Neural Engine (Core ML)
+is untried.
+
 ## Open questions
 
 The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
@@ -777,6 +924,9 @@ The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
   up, didn't (above).
 - **Our upscaler trained on HDR.** It works on PQ as it is, but gains less than on SDR
   (above).
+- **The upscaler at 1080p on Macs.** With Winograd layers Normal just fits 24 fps on an M4
+  Pro; Ultra needs half the work again (above): a narrower network, F(4x4, 3x3), or Metal
+  4's tensor API on M5. Why Winograd gains so little on 32-wide layers is open.
 - **Real footage for scoring.** Everything here is made from clean frames, so there's
   ground truth. Checking on real phone and streaming video would need a different kind of
   scoring, such as no-reference measures or people's judgement.

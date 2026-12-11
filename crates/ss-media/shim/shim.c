@@ -12,12 +12,19 @@
 #include <stdio.h>
 #include <string.h>
 
-/* hwcontext_cuda.h wants cuda.h only for these two handle types; declaring them here means
- * the CUDA toolkit isn't needed to build (FFmpeg's own nv-codec-headers do the same). */
+/* hwcontext_cuda.h wants cuda.h only for these types; declaring them here means the CUDA
+ * toolkit isn't needed to build (FFmpeg's own nv-codec-headers do the same). FFmpeg 9 added
+ * the array ones (the shim doesn't use them; they're laid out as in the driver API). */
 #ifndef CUDA_VERSION
 #define CUDA_VERSION 12000
 typedef struct CUctx_st *CUcontext;
 typedef struct CUstream_st *CUstream;
+typedef struct CUarray_st *CUarray;
+typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {
+    size_t Width, Height, Depth;
+    int Format; /* CUarray_format */
+    unsigned int NumChannels, Flags;
+} CUDA_ARRAY3D_DESCRIPTOR;
 #endif
 
 #include <libavcodec/avcodec.h>

@@ -697,8 +697,8 @@ impl Ui {
             media: None,
             stats: Stats::default(),
             error: None,
-            no_gpu: sharpsight_cuda::Cuda::get().err().map(|e| {
-                log::warn!("no NVIDIA GPU to play on: {e:#}");
+            no_gpu: gpu_check().err().map(|e| {
+                log::warn!("no GPU to play on: {e:#}");
                 format!("{e:#}")
             }),
             setup: Arc::new(Mutex::new(None)),
@@ -3031,4 +3031,12 @@ fn source_reason(settings: &Settings, path: &Path, info: &VideoInfo) -> String {
         Some(_) => "chosen for this video".into(),
         None => Family::guess(&info.codec_name, info.bits_per_pixel).1,
     }
+}
+
+/// Whether there's a GPU the engine can play on: NVIDIA's (CUDA), or on a Mac, Metal.
+fn gpu_check() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    return sharpsight_metal::Metal::get().map(|_| ());
+    #[cfg(not(target_os = "macos"))]
+    sharpsight_cuda::Cuda::get().map(|_| ())
 }

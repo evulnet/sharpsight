@@ -460,6 +460,8 @@ struct YuvArgs {
     deband: f32,
     deband_range: i32,
     seed: u32,
+    /// What C puts here to align `proxy`, made explicit so the struct has no padding.
+    _pad: u32,
     proxy: u64,
 }
 
@@ -594,8 +596,23 @@ impl YuvPicture {
             deband: deband_threshold(target.deband),
             deband_range: deband_range(self.height),
             seed: 0,
+            _pad: 0,
             proxy: self.proxy,
         }
+    }
+}
+
+/// The bytes of the kernels' `Yuv` struct.
+pub const YUV_ARGS_BYTES: usize = std::mem::size_of::<YuvArgs>();
+
+impl YuvPicture {
+    /// The kernels' `Yuv` for this picture shown on `target`, as bytes, with `seed` for
+    /// debanding's pattern: for other GPU code with the same struct (the Metal port of
+    /// convert.cu), `planes` and `proxy` holding its own addresses.
+    pub fn args_bytes(&self, target: &Target, seed: u32) -> [u8; YUV_ARGS_BYTES] {
+        let a = YuvArgs { seed, ..self.args(target) };
+        // SAFETY: YuvArgs is plain old data, repr(C), exactly this size, with no padding.
+        unsafe { std::mem::transmute::<YuvArgs, [u8; YUV_ARGS_BYTES]>(a) }
     }
 }
 

@@ -212,9 +212,14 @@ pub mod ffmpeg {
             let si = media.info().streams[stream].clone();
             let vi = si.video.clone().context("the video stream has no picture size")?;
             let mut opts = VideoDecoderOptions::default();
-            match sharpsight_cuda::Cuda::get() {
-                Ok(cuda) => opts.cuda_context = Some(CudaContext(cuda.context())),
-                Err(e) => opts.no_gpu_reason = Some(format!("{e:#}")),
+            if cfg!(target_os = "macos") {
+                // Till VideoToolbox decodes: the M-series CPUs keep up with most video.
+                opts.no_gpu_reason = Some("GPU decoding isn't on Macs yet".into());
+            } else {
+                match sharpsight_cuda::Cuda::get() {
+                    Ok(cuda) => opts.cuda_context = Some(CudaContext(cuda.context())),
+                    Err(e) => opts.no_gpu_reason = Some(format!("{e:#}")),
+                }
             }
             let decoder = VideoDecoder::new(&media, stream, &opts)?;
             let fps = [vi.avg_frame_rate, vi.r_frame_rate]

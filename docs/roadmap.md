@@ -215,6 +215,64 @@ and probably after the NVIDIA SDK question is settled.
   for the common GPUs too (sm_75, 86, 89, 120, in one fatbin with the PTX for the rest)
   would remove that. The download grows by the extra copies.
 
+## Macs
+
+The Mac version (`crates/ss-metal`, macOS on Apple silicon only) runs the same trained
+networks on Metal. Done: playback, and the upscaler on Metal, with Winograd middle layers
+(research.md, "the networks on Apple's Metal"). On an M4 Pro, Normal keeps up with 24 fps
+1080p (36.8 ms of 41.7), Ultra up to 720p. Nothing here changes the Windows and Linux
+builds, and nothing NVIDIA's (RTX Video, TrueHDR, its frame generation) comes to Macs.
+
+### C1. The other networks on Metal (M)
+
+Denoise, motion deblur, skin texture and the deinterlacer are the same kind of network
+(32 channels, dilated 3x3 layers), so they run on the same layer kernels; each needs its
+input packing and output blend ported, and a match against a CPU float version, as the
+upscaler has. Then Steady shaky video and the colour-edge pass. **Done when** each matches
+its CPU version and the player's numbers say what each costs on an M4 Pro.
+
+### C2. VideoToolbox and the rest of the player (M)
+
+Decoding on the media engine (CPU decoding manages 1080p, not 4K HDR), subtitles
+(libass, loaded at run time as on Linux), thumbnails, the HDR measure, and a signed
+.app. Frame generation from Apple Vision's optical flow, or our
+own flow, in place of NVIDIA's. **Done when** 4K HDR plays at full speed and the .app runs
+on a Mac that never had the tools installed.
+
+### C3. The networks on M5's matrix units, Metal 4's tensor API (M to L), the 1080p and 4K answer
+
+**Evidence:** on an M4 Pro the layers already run near the limit of the GPU's SIMD group
+matrices (about 4 TFLOPS on 16 cores, the same for half and float sums), and Winograd took
+2.25 times fewer multiplies to 1.5 times faster at 48 channels and 1.05 at 32. So Ultra
+at 1080p, and anything at 4K, needs faster hardware, not more tuning. M5 (and A19) put
+matrix units in each GPU core ("neural accelerators"), reached only through Metal 4's
+tensors: Metal Performance Primitives' `matmul2d` on cooperative tensors, inside our own
+shaders. Others report about 3 times faster matrix products on M5 than SIMD group
+matrices.
+
+**What to build:** a third kernel for the middle layers, chosen at start-up on M5 and
+newer. Each layer is already matrix products (for direct layers, pixels x input channels
+times input channels x output channels, once a tap; for Winograd, tiles x C times C x C,
+once an element), so the plan is the same tiling with `matmul2d` in place of
+`simdgroup_multiply_accumulate`. Try it on the direct layers first (simpler, 36 products
+a pair, but with the units' speed they may beat Winograd), then on Winograd. Keep the
+check against the CPU network, and time each layer as research.md does.
+
+**Older chips:** assume nothing helps. The same tensor operations run on M1 to M4 but
+without the units, and one report has `matmul2d` 25 to 30% slower than hand-written SIMD
+group matrices on an M2. So the tensor kernel is used only where a probe shows it faster,
+with SIMD group matrices and Winograd kept for M1 to M4. The only other hardware on those
+chips is the Neural Engine, reached through Core ML: a separate unit that could run beside
+the GPU, but it decides itself what it runs (unsupported layers fall back to the GPU or
+CPU), takes a whole network rather than our kernels, and others' results put it from a
+little slower than the GPU to a little faster. Worth one experiment (the Normal upscaler
+exported to Core ML, timed on an M4 Pro) before any commitment; not planned.
+
+**Needs:** an M5 Mac to test on; Metal 4 (macOS 26 or newer) for the tensor API, which the
+runtime shader compile needs too. **Done when** Ultra keeps up with 24 fps 1080p on an M5
+Pro, or the measurements say why not. **Stop if** `matmul2d` can't take our strided,
+padded channel layout without copies that cost more than the units save.
+
 ## Order
 
 | | Item | Effort | Depends on |
@@ -228,6 +286,9 @@ and probably after the NVIDIA SDK question is settled.
 | 7 | B3 deblur v2 | M | A2, A3 |
 | 8 | B5 stabilisation | M | A2 |
 | 9 | B6 frame interpolation | L | A2, the SDK question |
+
+The Mac items (C1 to C3) go alongside these, in their own order: C1, C2, then C3 once
+there's an M5 to test on.
 
 ## Questions to settle on the way
 

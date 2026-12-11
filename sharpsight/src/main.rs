@@ -17,6 +17,10 @@ mod export;
 mod flowtest;
 mod fonts;
 mod instance;
+#[cfg(not(target_os = "macos"))]
+mod interop;
+#[cfg(target_os = "macos")]
+#[path = "interop_none.rs"]
 mod interop;
 mod panel;
 mod player;
