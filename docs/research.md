@@ -624,6 +624,37 @@ a tenth nearly clean at 0.8. Scored on the 32 held-out runs, luma:
   at 24 or 30 fps keeps up.
 - FFmpeg's (LGPL) deblock and nlmeans both make it worse.
 
+**Blocks that sharpening brings out (2026-12-11).** A phone clip (1080x1920, H.264) in a
+window a little smaller than itself looked blocky, and clean full screen and in other
+players. Turning things off one at a time: enhancement off, clean; motion deblur and skin
+texture off, still blocky; Sharpen at 0, clean; Supersample on, clean. Nothing upscales a
+video shown no bigger than itself, so the display's sharpening (0.75) lands on the clip's
+own 8x8 blocks at about their own size, and their faint steps in smooth skin stand out.
+Full screen, our upscaler runs first and its picture has no steps to find. Shrinking
+first wasn't it: a 1019x1811 window, where nothing's shrunk, was as blocky. So the PSNR
+above undersells supersampling where sharpening follows.
+
+What supersampling costs there, RTX 5070 Ti, engine-test, a made 1080x1920 clip (Big
+Buck Bunny turned upright, H.264 at 8 Mb/s) at 1019x1811, motion deblur 1.0 and skin
+texture 0.42 on, GPU ms a frame:
+
+| | Supersample off | on, Ultra | on, Normal |
+|---|---|---|---|
+| 60 fps | 2.3 | 7.3 (5.9 without deblur and skin) | 4.3 (without) |
+| 30 fps, NVIDIA's frame generation to 60 | 8.6 | 15.7, peaks 17.9 | |
+
+The upscaler is 4.3 ms (Ultra) or 2.6 (Normal), reading back 2160x3840 1.2 more, and frame
+generation at 2160x3840 7.8 against 5.9 at the clip's size. 60 fps fits easily; 30 fps
+with frame generation fills a 60 Hz frame, which is the dropping seen with it on.
+
+That clip also decoded on the CPU: FFmpeg asked NVDEC for 36 surfaces (its references
+and reordering, 2, the 8 extra frames and one per frame thread), over NVDEC's 32, so
+cuvidCreateDecoder failed. The decoder now tries the GPU once more with one thread (no
+frame threads) and, if still needed, fewer extra frames (shim.c `reopen_if_stuck`): made
+clips that asked for 34 and 35 now decode on the GPU. Headless, CPU decoding wasn't
+what dropped frames (9.1 against 8.0 ms with supersampling at 60 fps), but it costs the
+CPU and an upload a frame.
+
 ## Video shown well below its size: shrinking first, in linear light (shipped)
 
 A 4K video in a window, or on a 1080p screen, was enhanced at 4K and then shrunk by the

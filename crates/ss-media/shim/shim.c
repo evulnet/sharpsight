@@ -105,6 +105,8 @@ struct ssm_frame {
 #define SSM_NVDEC_SURFACES 32
 #define SSM_MAX_DPB 17
 #define SSM_GPU_THREADS 4
+/* The fewest extra surfaces worth decoding on the GPU with, for frames the player queues. */
+#define SSM_FEWEST_EXTRA 3
 #define SSM_VDEC_MAGIC 0x5353564Du
 
 struct ssm_vdec {
@@ -118,6 +120,9 @@ struct ssm_vdec {
     enum AVHWDeviceType hw_type; /* CUDA, or VideoToolbox on Macs */
     enum AVPixelFormat hw_fmt;
     int ctx_threads; /* the thread count the open context was given */
+    /* After NVDEC refused the surfaces FFmpeg asked for: the GPU tried again with one
+     * thread (no frame threads, each of which takes a surface), and this many extra frames. */
+    int fewer_surfaces;
 
     ssm_lock lock; /* guards what follows */
     int serial, hw_state, device_error, returned_cuda, capturing;
@@ -674,7 +679,9 @@ static int open_context(ssm_vdec *d, const AVCodec *codec, int hw) {
     c->pkt_timebase = d->tb;
     c->opaque = d;
     c->thread_count = d->threads;
-    if (hw && !d->threads && d->hw_type == AV_HWDEVICE_TYPE_CUDA) {
+    if (hw && !d->threads && d->hw_type == AV_HWDEVICE_TYPE_CUDA && d->fewer_surfaces) {
+        c->thread_count = 1;
+    } else if (hw && !d->threads && d->hw_type == AV_HWDEVICE_TYPE_CUDA) {
         int room = SSM_NVDEC_SURFACES - SSM_MAX_DPB - d->extra_hw_frames;
         c->thread_count = room < 1 ? 1 : room > SSM_GPU_THREADS ? SSM_GPU_THREADS : room;
     } else if (hw && !d->threads) {
@@ -837,13 +844,55 @@ static int send_keeping(ssm_vdec *d, const AVPacket *pkt) {
     }
 }
 
-/* With a decoder that can only use the GPU, when the GPU turned out unable to decode the
- * stream: starts again with the CPU decoder, from the packets kept. */
+/* How many decode surfaces FFmpeg asked NVDEC for, when it said that was too many ("Using
+ * more than 32 (36) decode surfaces might cause nvdec to fail."), or 0. Under the lock. */
+static int surfaces_asked(const ssm_vdec *d) {
+    for (int i = 0; i < d->nb_messages; i++) {
+        const char *m = d->messages[i], *p = strchr(m, '(');
+        if (p && strstr(m, "decode surfaces")) return atoi(p + 1);
+    }
+    return 0;
+}
+
+/* Sends the packets kept again, to a decoder just opened. */
+static void replay_kept(ssm_vdec *d) {
+    for (int i = 0; i < d->nb_replay; i++) send_keeping(d, d->replay[i]);
+    if (d->eof_sent) send_keeping(d, NULL);
+}
+
+/* When the GPU turned out unable to decode the stream: if NVDEC only refused the number of
+ * surfaces, the GPU again with fewer, from the packets kept; otherwise, with a decoder that
+ * can only use the GPU (or that has fewer threads than the CPU wants), the CPU's. */
 static int reopen_if_stuck(ssm_vdec *d) {
     lock_take(&d->lock);
     int failed = d->hw_state == SSM_HW_INIT_FAILED || d->hw_state == SSM_HW_NOT_OFFERED;
+    int asked = d->hw_state == SSM_HW_INIT_FAILED ? surfaces_asked(d) : 0;
     lock_give(&d->lock);
     if (!failed || !could_reopen(d)) return 0;
+    /* FFmpeg asks for the stream's references and reordering, 2 more, the extra frames, and
+     * one per frame thread. Without frame threads (NVDEC decodes; the thread only parses),
+     * and with fewer extra frames if that's still too many (but enough to queue a few). */
+    if (asked > SSM_NVDEC_SURFACES && !d->fewer_surfaces && d->replaying && d->hw_type == AV_HWDEVICE_TYPE_CUDA) {
+        int frame_threads = d->ctx->active_thread_type & FF_THREAD_FRAME ? d->ctx->thread_count : 0;
+        int over = asked - frame_threads - SSM_NVDEC_SURFACES;
+        int extra = over > 0 ? d->extra_hw_frames - over : d->extra_hw_frames;
+        if (extra >= SSM_FEWEST_EXTRA) {
+            const AVCodec *codec = d->ctx->codec;
+            avcodec_free_context(&d->ctx);
+            free_pending(d);
+            d->fewer_surfaces = 1;
+            d->extra_hw_frames = extra;
+            int ret = open_context(d, codec, 1);
+            if (ret < 0) return ret;
+            lock_take(&d->lock);
+            set_state(d, SSM_HW_PENDING);
+            bump(d);
+            lock_give(&d->lock);
+            /* The packets stay kept: if this fails too, the CPU starts from them. */
+            replay_kept(d);
+            return 1;
+        }
+    }
     /* The same decoder can go on without the GPU itself; it's only worth starting again
      * (with all its threads) if no frame has gone out yet, so nothing is decoded twice. */
     if (d->ctx->codec == d->sw_codec && !d->replaying) return 0;
@@ -855,8 +904,7 @@ static int reopen_if_stuck(ssm_vdec *d) {
     lock_take(&d->lock);
     bump(d);
     lock_give(&d->lock);
-    for (int i = 0; i < d->nb_replay; i++) send_keeping(d, d->replay[i]);
-    if (d->eof_sent) send_keeping(d, NULL);
+    replay_kept(d);
     free_replay(d);
     d->replaying = 0;
     return 1;
@@ -923,6 +971,13 @@ int ssm_vdec_receive(ssm_vdec *d, ssm_frame **out) {
         }
     }
     if (d->replaying) {
+        /* The first frame: if the GPU failed on the way to it, it's from the CPU, and
+         * starting again (as reopen_if_stuck would have, had it known) comes first. */
+        int reopened = reopen_if_stuck(d);
+        if (reopened) {
+            av_frame_free(&f);
+            return reopened < 0 ? reopened : ssm_vdec_receive(d, out);
+        }
         free_replay(d);
         d->replaying = 0;
     }
