@@ -1,0 +1,93 @@
+# Builds and tests Sharpsight for Macs (Apple silicon) on every push and pull request, and
+# packages the app (scripts/package-mac.sh). A tag v* adds the Mac zip to the draft
+# release the Windows workflow makes.
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      # As scripts/package-mac.sh builds, so the tests' build is reused.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target-mac-release"
+
+      # FFmpeg and libass, built from the tarballs pinned (by URL and sha256) in the script.
+      - uses: actions/cache@v4
+        with:
+          path: deps/mac
+          key: mac-deps-${{ hashFiles('scripts/build-mac-deps.sh') }}
+
+      - name: Build FFmpeg and libass
+        run: |
+          command -v pkg-config || brew install pkgconf
+          [ -f deps/mac/lib/libavcodec.dylib ] || sh scripts/build-mac-deps.sh deps/mac
+
+      - name: Test
+        env:
+          CARGO_TARGET_DIR: target-mac-release
+          SHARPSIGHT_FFMPEG_DIR: ${{ github.workspace }}/deps/mac
+          DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/deps/mac/lib
+        run: cargo test --locked --release -p sharpsight
+
+      # The Metal kernels against their CPU versions. The runners are virtual machines,
+      # whose GPU may not have everything an Apple silicon Mac's does, so a failure here
+      # is reported but doesn't fail the build.
+      - name: Test Metal
+        continue-on-error: true
+        env:
+          CARGO_TARGET_DIR: target-mac-release
+        run: cargo test --locked --release -p sharpsight-metal
+
+      - name: Package
+        run: sh scripts/package-mac.sh deps/mac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sharpsight-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sharpsight-macos
+          path: dist
+
+      # The Windows workflow makes the draft; wait for it (up to 30 minutes), then add ours.
+      - name: Add to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for i in $(seq 60); do
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break
+            sleep 30
+          done
+          gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
