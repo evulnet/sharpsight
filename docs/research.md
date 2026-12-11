@@ -675,6 +675,16 @@ it up (the half and smaller steps stay): VSR on the whole 1080x1920 picture took
 frame from 3.6 to 5.2 GPU ms, nothing dropped. Clearly better in the player, though still
 not as clean as full screen.
 
+Full screen, that clip's shown bigger than itself, so our upscaler makes it twice the size
+and the display shrinks that: supersampling. So Supersample is now Auto, On or Off, and
+Auto (the default, Windows for now) supersamples video up to 1080p either way up, giving
+it up at a size if the frame's GPU time averages over 80% of the frame's (after a second
+of warming up). At 751x1335: 7.2 GPU ms at 60 fps, 15.4 of 33 at 30 fps with frame
+generation, nothing dropped past the start. In the player it looked as clean as full
+screen. Left: when the display shrinks, the sharpening's neighbours are bilinear taps of
+the unshrunk picture, which lets a little of its full-size detail back (small in a
+simulation); a pass shrinking to the screen first, then sharpening 1:1, would fix it.
+
 That clip also decoded on the CPU: FFmpeg asked NVDEC for 36 surfaces (its references
 and reordering, 2, the 8 extra frames and one per frame thread), over NVDEC's 32, so
 cuvidCreateDecoder failed. The decoder now tries the GPU once more with one thread (no

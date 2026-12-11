@@ -6,7 +6,7 @@ use sharpsight_vfx::Level;
 
 use crate::engine::FrameInfo;
 use crate::settings::{
-    ASPECTS, Enhance, Family, FrameGenTarget, OutputSize, RestoreKind, SPEEDS, Settings, Upscaler, ZOOM,
+    ASPECTS, Enhance, Family, FrameGenTarget, OutputSize, RestoreKind, SPEEDS, Settings, Supersample, Upscaler, ZOOM,
     builtin_presets, delay_label, speed_label,
 };
 use crate::shortcuts::{Act, KeyPreset};
@@ -2236,14 +2236,20 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
                 .on_hover_text("How much of Sharpsight's upscaler's detail is added to plain bicubic.");
-            ui.checkbox(&mut e.upscale.ours_supersample, "Supersample").on_hover_text(
-                "Also when the video's shown no bigger than it is (4K on a 4K screen, or in a window): \
-                 Sharpsight makes it twice the size, then it's scaled down to fit. On test video that's \
-                 no closer to the original than the video itself, with a little finer detail at Ultra. \
-                 It costs four times what 1080p does: at 4K, more than a 60 fps frame's time at Ultra \
-                 on an RTX 5070 Ti.",
-            );
-            ours_note(ui, v, e.upscale.ours_supersample);
+            ui.horizontal(|ui| {
+                ui.label("Supersample").on_hover_text(
+                    "Also when the video's shown no bigger than it is (in a window, or 4K on a 4K \
+                     screen): Sharpsight makes it twice the size, then it's scaled down to fit, as full \
+                     screen does for smaller video. Cleaner, with finer detail, for about twice the GPU \
+                     time at 1080p (four times 1080p's at 4K). Auto does it for video up to 1080p, \
+                     either way up, and stops if the GPU can't keep up.",
+                );
+                for s in Supersample::ALL {
+                    ui.selectable_value(&mut e.upscale.ours_supersample, s, s.label());
+                }
+            });
+            let source = v.frame.map_or(v.video.map_or((0, 0), |i| (i.width, i.height)), |f| f.source_size);
+            ours_note(ui, v, e.upscale.ours_supersample.applies(source));
         } else {
             ui.horizontal(|ui| {
                 ui.label("Source type").on_hover_text(
@@ -2447,7 +2453,9 @@ fn look_summary(e: &Enhance) -> String {
     let level = if e.auto { "Auto".to_string() } else { u.family.level_name(u.level).to_string() };
     parts.push(match u.family {
         Family::Bicubic => "no VSR".to_string(),
-        Family::Sharpsight if u.ours_supersample => format!("Sharpsight upscaler {level}, supersampled"),
+        Family::Sharpsight if u.ours_supersample == Supersample::On => {
+            format!("Sharpsight upscaler {level}, supersampled")
+        }
         Family::Sharpsight => format!("Sharpsight upscaler {level}"),
         Family::Auto => format!("VSR {level}"),
         f => format!("VSR {} {level}", f.label()),

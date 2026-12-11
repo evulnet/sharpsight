@@ -309,16 +309,73 @@ pub struct Upscale {
     /// slider, so it's kept as a number: saved files still read). VSR then makes exactly
     /// twice the video's size, as ours does.
     pub blend: f32,
-    /// Sharpsight's upscaler also when the video's shown no bigger than it is (4K on a 4K
-    /// screen, say): twice the size, then scaled down to fit. Off by default: it scored no
-    /// closer to the original than the video itself, and costs four times as much as 1080p
-    /// does (docs/research.md); some may like its finer detail.
-    pub ours_supersample: bool,
+    /// Sharpsight's upscaler also when the video's shown no bigger than it is (in a window,
+    /// or 4K on a 4K screen): twice the size, then scaled down to fit, as full screen does
+    /// for smaller video. Auto does it for video up to 1080p (either way up), while the GPU
+    /// keeps up: shown below its size with VSR's clean-up alone, compression blocks still
+    /// showed (docs/research.md). Saved as true or false by earlier versions.
+    pub ours_supersample: Supersample,
     /// With Sharpsight's upscaler, the VSR mode (the source type and level set for VSR)
     /// that cleans the video up at its own size when ours isn't making it bigger, as VSR
     /// does when it's the upscaler. Set by `for_engine`; not saved.
     #[serde(skip)]
     pub own_size: Option<Mode>,
+}
+
+/// When Sharpsight's upscaler supersamples (see `Upscale::ours_supersample`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "SupersampleSaved")]
+pub enum Supersample {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Supersample {
+    pub const ALL: [Supersample; 3] = [Supersample::Auto, Supersample::On, Supersample::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Supersample::Auto => "Auto",
+            Supersample::On => "On",
+            Supersample::Off => "Off",
+        }
+    }
+
+    /// Whether to, for a `source` picture this size: Auto up to 1080p either way up
+    /// (Windows only for now: Macs' GPUs haven't been measured with it).
+    pub fn applies(self, source: (u32, u32)) -> bool {
+        match self {
+            Supersample::On => true,
+            Supersample::Off => false,
+            Supersample::Auto => {
+                cfg!(not(target_os = "macos")) && source.0.min(source.1) <= 1080 && source.0.max(source.1) <= 1920
+            }
+        }
+    }
+}
+
+/// As saved: a name, or (earlier versions) true for on and false, the default, for Auto.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SupersampleSaved {
+    Was(bool),
+    Name(String),
+}
+
+impl From<SupersampleSaved> for Supersample {
+    fn from(s: SupersampleSaved) -> Self {
+        match s {
+            SupersampleSaved::Was(true) => Supersample::On,
+            SupersampleSaved::Was(false) => Supersample::Auto,
+            SupersampleSaved::Name(n) => match n.as_str() {
+                "On" => Supersample::On,
+                "Off" => Supersample::Off,
+                _ => Supersample::Auto,
+            },
+        }
+    }
 }
 
 /// How much of Sharpsight's upscaler goes into the mix with VSR's: half scored best
@@ -335,7 +392,7 @@ impl Default for Upscale {
             strength: 1.0,
             recover: 0.0,
             blend: 0.0,
-            ours_supersample: false,
+            ours_supersample: Supersample::Auto,
             own_size: None,
         }
     }
@@ -1168,6 +1225,16 @@ mod tests {
         let mut v = Upscale { upscaler: Upscaler::Vsr, family: Family::HighBitrate, ..Upscale::default() };
         v.for_engine();
         assert_eq!(v.family, Family::HighBitrate);
+        // Supersample: earlier versions' true and false, and the names.
+        let read =
+            |t: &str| toml::from_str::<Settings>(&format!("[enhance.upscale]\nours_supersample = {t}\n")).unwrap();
+        assert_eq!(read("true").enhance.upscale.ours_supersample, Supersample::On);
+        assert_eq!(read("false").enhance.upscale.ours_supersample, Supersample::Auto);
+        assert_eq!(read("\"Off\"").enhance.upscale.ours_supersample, Supersample::Off);
+        let saved = toml::to_string(&read("\"Off\"")).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap().enhance.upscale.ours_supersample, Supersample::Off);
+        assert!(Supersample::Auto.applies((1080, 1920)) != cfg!(target_os = "macos"));
+        assert!(!Supersample::Auto.applies((3840, 2160)));
         // Sharpsight's the default, at Ultra.
         let d = Upscale::default();
         assert_eq!((d.upscaler, d.ours_level), (Upscaler::Sharpsight, Level::Ultra));

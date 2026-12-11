@@ -22,7 +22,7 @@ use sharpsight_vfx::{FrameGen, FrameGenQuality, Image, Mode, Pixels, Sdk, SuperR
 
 use crate::deint::{Fields, Frame, Src};
 use crate::interop::{SharedBuffer, Sharer};
-use crate::settings::{DeintMode, Deinterlace, Enhance, Family, OutputSize};
+use crate::settings::{DeintMode, Deinterlace, Enhance, Family, OutputSize, Supersample};
 use crate::source::{DecodePath, Layout, Next, Picture, Planes, Source};
 
 /// The GPU work on macOS, on Metal.
@@ -1569,6 +1569,11 @@ struct GpuState {
     /// Sharpsight's own upscaler, while it's chosen; and if it couldn't run.
     ours: Option<OursPass>,
     ours_failed: bool,
+    /// Supersampling on Auto: the GPU ms a frame it's taken (an average), and the size
+    /// shown when it was given up for taking too much.
+    supersample_ms: f32,
+    supersample_frames: u32,
+    supersample_backoff: Option<(u32, u32)>,
     chain: Option<Chain>,
     chain_error: Option<String>,
     /// RTX HDR, after the chain, while it's wanted.
@@ -1649,6 +1654,9 @@ impl GpuState {
             deblur_failed: false,
             ours: None,
             ours_failed: false,
+            supersample_ms: 0.0,
+            supersample_frames: 0,
+            supersample_backoff: None,
             count: 0,
             pass_ms: [0.0; 3],
             frame_gen: None,
@@ -1692,8 +1700,7 @@ const SHRINK_STEPS: [(u32, u32); 4] = [(1, 4), (3, 8), (1, 2), (3, 4)];
 /// clears less of them, which sharpening then shows (docs/research.md); at that size VSR
 /// on the whole picture costs little more.
 pub fn shrink_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
-    let supersample = e.enabled && e.upscale.family == Family::Sharpsight && e.upscale.ours_supersample;
-    if supersample || target.0 == 0 || target.1 == 0 || std::env::var_os("SHARPSIGHT_NO_SHRINK").is_some() {
+    if supersamples(e, source) || target.0 == 0 || target.1 == 0 || std::env::var_os("SHARPSIGHT_NO_SHRINK").is_some() {
         return None;
     }
     let cleaned = cfg!(not(target_os = "macos"))
@@ -1705,6 +1712,16 @@ pub fn shrink_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Optio
         let size = (source.0 * n / d / 2 * 2, source.1 * n / d / 2 * 2);
         (size.0 >= target.0 && size.1 >= target.1 && size.0 >= 64 && size.1 >= 64).then_some(size)
     })
+}
+
+/// Whether Sharpsight's upscaler supersamples a `source` picture this size: makes it twice
+/// the size even when it's shown no bigger, as the setting says (Auto: up to 1080p).
+pub fn supersamples(e: &Enhance, source: (u32, u32)) -> bool {
+    e.enabled
+        && e.upscale.family == Family::Sharpsight
+        && e.upscale.ours_supersample.applies(source)
+        && source.0 * 2 <= 8192
+        && source.1 * 2 <= 8192
 }
 
 /// The size VSR makes frames, if it upscales at all: the shown size (or a multiple of the
@@ -1776,6 +1793,21 @@ impl Gpu {
         if let Some((_, _, rw, rh)) = region {
             (l.width, l.height) = (rw, rh);
         }
+        // Supersampling on Auto, given up at this size if the GPU didn't keep up.
+        if g.supersample_backoff.is_some_and(|t| t != target) {
+            g.supersample_backoff = None;
+            g.supersample_ms = 0.0;
+            g.supersample_frames = 0;
+        }
+        let backed_off;
+        let enhance = if g.supersample_backoff.is_some() && enhance.upscale.ours_supersample == Supersample::Auto {
+            let mut e = enhance.clone();
+            e.upscale.ours_supersample = Supersample::Off;
+            backed_off = e;
+            &backed_off
+        } else {
+            enhance
+        };
         // Shown well below its size (a 4K video in a window), it's shrunk first, so all that
         // follows works on the pixels shown.
         let shrink = if g.shrink_failed { None } else { shrink_size(enhance, (l.width, l.height), target) };
@@ -1802,14 +1834,14 @@ impl Gpu {
         // restores first, if that's on. HDR goes to it as VSR's does: PQ in 10 bits for an
         // HDR display (trained on SDR, it still beats bicubic there: docs/research.md), or
         // made SDR first for an SDR one.
+        let upscaled_bigger = key.upscale.is_some_and(|(uw, uh)| uw > w && uh > h);
         let ours = enhance.enabled
             && enhance.upscale.family == Family::Sharpsight
             && !g.ours_failed
             && match key.upscale {
                 Some((uw, uh)) if uw > w && uh > h => true,
-                // Shown no bigger than the video: only if asked to supersample, and if
-                // twice the size fits.
-                _ => enhance.upscale.ours_supersample && w * 2 <= 8192 && h * 2 <= 8192,
+                // Shown no bigger than the video: if it supersamples.
+                _ => supersamples(enhance, (w, h)),
             };
         // Or blended into VSR's upscale: both exactly twice the size.
         let blend = enhance.enabled
@@ -2567,6 +2599,30 @@ impl Gpu {
             readback: ms(6, 5),
             framegen: framegen_ms,
         };
+        // Supersampling on Auto: given up (at this size) if it keeps the GPU over 80% of a
+        // frame's time, so frames aren't dropped for it.
+        let auto_supersampled = ran_ours && enhance.upscale.ours_supersample == Supersample::Auto && !upscaled_bigger;
+        if auto_supersampled && run.playing && !compare && !rebuilt {
+            let budget = (run.frame_time / self.screen.speed.max(0.1)) as f32 * 1000.0;
+            let total = stages.gpu_total();
+            // The first second's left out: networks and frame generation warming up.
+            g.supersample_frames += 1;
+            if g.supersample_frames == 60 {
+                g.supersample_ms = total;
+            } else if g.supersample_frames > 60 {
+                g.supersample_ms += (total - g.supersample_ms) * 0.05;
+            }
+            if g.supersample_frames > 90 && g.supersample_ms > 0.8 * budget {
+                log::info!(
+                    "supersampling given up at {}x{}: {:.1} GPU ms a frame of {:.1}",
+                    target.0,
+                    target.1,
+                    g.supersample_ms,
+                    budget
+                );
+                g.supersample_backoff = Some(target);
+            }
+        }
         if auto && run.playing && !compare && !rebuilt {
             let budget = (run.frame_time / self.screen.speed.max(0.1)) as f32 * 1000.0;
             let sample = crate::auto::Sample {
@@ -3007,9 +3063,20 @@ mod tests {
         }
         // Supersampling with Sharpsight's upscaler keeps the picture as it is.
         let mut s = Enhance::default();
-        s.upscale.ours_supersample = true;
+        s.upscale.ours_supersample = Supersample::On;
         s.upscale.for_engine();
         assert_eq!(shrink_size(&s, (3840, 2160), (1920, 1080)), None);
+        // On Auto, Sharpsight's upscaler supersamples video up to 1080p either way up (not
+        // on Macs yet), so it isn't shrunk; 4K is.
+        let mut a = Enhance::default();
+        a.upscale.for_engine();
+        let windows = cfg!(not(target_os = "macos"));
+        assert_eq!(supersamples(&a, (1080, 1920)), windows);
+        assert_eq!(supersamples(&a, (1920, 1080)), windows);
+        assert!(!supersamples(&a, (3840, 2160)));
+        assert_eq!(shrink_size(&a, (3840, 2160), (1920, 1080)), Some((1920, 1080)));
+        a.upscale.ours_supersample = Supersample::Off;
+        assert!(!supersamples(&a, (1080, 1920)));
     }
 
     #[test]

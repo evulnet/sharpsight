@@ -369,7 +369,7 @@ impl Gpu {
             && matches!(encoding, Encoding::Gamma | Encoding::Srgb)
             && match upscale_size(enhance, (w, h), target) {
                 Some((uw, uh)) if uw > w && uh > h => true,
-                _ => enhance.upscale.ours_supersample && w * 2 <= 8192 && h * 2 <= 8192,
+                _ => crate::engine::supersamples(enhance, (w, h)),
             };
         if !ours {
             g.ours = None;
