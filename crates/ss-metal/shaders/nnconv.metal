@@ -138,6 +138,8 @@ NN_CONV(32, 8, false, "nn_conv_32_8_out")
 NN_CONV(16, 48, true, "nn_conv_16_48")
 NN_CONV(48, 48, true, "nn_conv_48_48")
 NN_CONV(48, 16, false, "nn_conv_48_16_out")
+NN_CONV(16, 16, true, "nn_conv_16_16")
+NN_CONV(16, 8, false, "nn_conv_16_8_out")
 
 // Winograd F(2x2, 3x3) (Lavin and Gray, 2015) for the middle layers (C -> C, ReLU): each
 // 2x2 of outputs from a 4x4 of inputs, 16 products a channel pair where the direct

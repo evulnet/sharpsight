@@ -1796,6 +1796,7 @@ fn decoding(ui: &mut Ui, v: &View, s: &mut Settings) {
         return;
     };
     match v.frame.map(|f| &f.path) {
+        Some(DecodePath::Gpu) if cfg!(target_os = "macos") => badge(ui, GREEN, "Decoding on the GPU (VideoToolbox)"),
         Some(DecodePath::Gpu) => badge(ui, GREEN, "Decoding on the GPU (NVDEC)"),
         Some(DecodePath::Cpu { reason }) => {
             badge(ui, AMBER, "Decoding on the CPU");

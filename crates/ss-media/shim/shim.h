@@ -122,7 +122,8 @@ typedef struct ssm_pix_desc {
 } ssm_pix_desc;
 
 typedef struct ssm_vdec_opts {
-    void *cuda_ctx; /* CUcontext, or null for the CPU only */
+    void *cuda_ctx; /* CUcontext, or null */
+    int videotoolbox; /* without a CUDA context: decode with VideoToolbox (Macs) */
     int extra_hw_frames;
     int threads; /* 0: as many as FFmpeg likes (on the GPU, a few: see SSM_GPU_THREADS) */
 } ssm_vdec_opts;
@@ -132,6 +133,7 @@ typedef struct ssm_vdec_status {
     int hw_state, device_error;
     int codec_id, profile, sw_pix_fmt, width, height;
     int hw_only; /* the decoder used can't decode on the CPU (FFmpeg's native AV1) */
+    int hw_frames; /* frames have come from the GPU's decoder, copied to host memory */
     int nb_messages;
     char messages[SSM_MAX_MESSAGES][SSM_MESSAGE_LEN];
 } ssm_vdec_status;

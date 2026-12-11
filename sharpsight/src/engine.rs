@@ -809,7 +809,12 @@ impl Engine {
     fn ingest(&mut self, pic: Picture) -> Result<Vec<Frame>> {
         let wanted = self.deinterlace.mode != DeintMode::Off || self.fields.is_some();
         if wanted && self.fields.is_none() && self.gpu.failed.is_none() {
-            match Cuda::get().and_then(Fields::new) {
+            // On a Mac, on Metal.
+            #[cfg(target_os = "macos")]
+            let made = Fields::new();
+            #[cfg(not(target_os = "macos"))]
+            let made = Cuda::get().and_then(Fields::new);
+            match made {
                 Ok(f) => self.fields = Some(f),
                 Err(e) => {
                     log::warn!("deinterlacing unavailable: {e:#}");
@@ -1738,7 +1743,7 @@ impl Gpu {
         spare: &mut Vec<Slot>,
     ) -> Result<Processed> {
         #[cfg(target_os = "macos")]
-        return self.process_metal(frame, slot, enhance, target, run);
+        return self.process_metal(frame, slot, enhance, target, run, spare);
         let (compare, decode_ms, path) = (run.compare, run.decode_ms, run.path.clone());
         if self.state.is_none() && self.failed.is_none() {
             match GpuState::new() {

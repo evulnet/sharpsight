@@ -101,16 +101,18 @@ doesn't do, or to compare against.
 A Mac version is being built, for Apple silicon (M1 and newer). It isn't released yet.
 What works so far:
 
-- **Playback**, with the same player and settings as on Windows and Linux (decoding on
-  the CPU for now; 1080p at full speed on an M4 Pro). Styled subtitles aren't loaded on
-  Macs yet.
+- **Playback**, with the same player and settings as on Windows and Linux, decoding on
+  the GPU with VideoToolbox: 4K HDR plays at full speed on an M4 Pro, with the HDR
+  measure and thumbnails. Styled subtitles need libass (`brew install libass`).
 - **Sharpsight's upscaler on Metal**, from the same trained weights. On an M4 Pro it
   keeps up at Normal and Ultra up to 720p video, and at Normal for 24 fps 1080p (Winograd
   convolutions made the layers about 1.5 times faster). If a Mac can't keep up, the
   player turns the upscaler off and says why.
+- **Denoise, motion deblur, skin texture, Steady shaky video, the colour-edge pass and
+  deinterlacing** on Metal (1080i with every pixel moving doesn't keep up yet).
+- **Frame generation** from Sharpsight's own optical flow, worked out on the GPU.
 
-What's planned, roughly in order: denoise, deblur and the other networks on Metal;
-decoding and encoding with VideoToolbox; frame generation; then the networks on the
+What's planned: a faster deinterlacer for 1080i; a signed app; then the networks on the
 matrix units in M5's GPU cores (Metal 4's tensor API), which should let Ultra and 4K keep
 up. RTX Video, TrueHDR and NVIDIA's frame generation are NVIDIA's and stay Windows and
 Linux only. The plan is in [docs/roadmap.md](docs/roadmap.md#macs), and what was

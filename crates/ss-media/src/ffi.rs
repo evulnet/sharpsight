@@ -225,6 +225,7 @@ pub struct ssm_pix_desc {
 #[repr(C)]
 pub struct ssm_vdec_opts {
     pub cuda_ctx: *mut c_void,
+    pub videotoolbox: c_int,
     pub extra_hw_frames: c_int,
     pub threads: c_int,
 }
@@ -240,6 +241,7 @@ pub struct ssm_vdec_status {
     pub width: c_int,
     pub height: c_int,
     pub hw_only: c_int,
+    pub hw_frames: c_int,
     pub nb_messages: c_int,
     pub messages: [[c_char; MESSAGE_LEN]; MAX_MESSAGES],
 }

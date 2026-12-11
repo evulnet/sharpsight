@@ -73,6 +73,7 @@ impl Facts {
     pub fn cpu_reason(&self, no_gpu: &str) -> Option<String> {
         Some(match self.state {
             ffi::HW_OFF => no_gpu.to_string(),
+            ffi::HW_NO_CUDA if cfg!(target_os = "macos") => "this FFmpeg build has no VideoToolbox support".into(),
             ffi::HW_NO_CUDA => "this FFmpeg build can't decode on NVIDIA GPUs (it has no CUDA support)".into(),
             ffi::HW_NO_CONFIG => format!("FFmpeg has no GPU decoder for {}", codec_name(&self.codec)),
             ffi::HW_DEVICE_FAILED => {

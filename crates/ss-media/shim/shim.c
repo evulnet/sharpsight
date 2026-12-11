@@ -115,10 +115,13 @@ struct ssm_vdec {
     const AVCodec *sw_codec;
     AVBufferRef *device;
     int hw_ok, threads, extra_hw_frames;
+    enum AVHWDeviceType hw_type; /* CUDA, or VideoToolbox on Macs */
+    enum AVPixelFormat hw_fmt;
     int ctx_threads; /* the thread count the open context was given */
 
     ssm_lock lock; /* guards what follows */
     int serial, hw_state, device_error, returned_cuda, capturing;
+    int hw_frames; /* a frame has come out of the GPU's decoder (and been copied out) */
     int sw_pix_fmt, profile, width, height;
     int nb_messages;
     char messages[SSM_MAX_MESSAGES][SSM_MESSAGE_LEN];
@@ -588,31 +591,31 @@ void ssm_packet_free(ssm_packet *p) {
 
 /* ---- Video ---- */
 
-static int has_cuda_config(const AVCodec *codec) {
+static int has_hw_config(const AVCodec *codec, enum AVHWDeviceType type) {
     if (!codec || (codec->capabilities & AV_CODEC_CAP_HARDWARE)) return 0;
     for (int i = 0;; i++) {
         const AVCodecHWConfig *c = avcodec_get_hw_config(codec, i);
         if (!c) return 0;
-        if (c->device_type == AV_HWDEVICE_TYPE_CUDA && (c->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+        if (c->device_type == type && (c->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
             return 1;
     }
 }
 
-/* The default decoder if it can use CUDA, or else another one for the codec that can (for
- * AV1, the default is libdav1d, which can't, while FFmpeg's native decoder can). */
-static const AVCodec *cuda_decoder(enum AVCodecID id, const AVCodec *preferred) {
-    if (has_cuda_config(preferred)) return preferred;
+/* The default decoder if it can use the device, or else another one for the codec that can
+ * (for AV1, the default is libdav1d, which can't, while FFmpeg's native decoder can). */
+static const AVCodec *hw_decoder(enum AVCodecID id, const AVCodec *preferred, enum AVHWDeviceType type) {
+    if (has_hw_config(preferred, type)) return preferred;
     void *it = NULL;
     const AVCodec *c;
     while ((c = av_codec_iterate(&it)))
-        if (c->id == id && av_codec_is_decoder(c) && has_cuda_config(c)) return c;
+        if (c->id == id && av_codec_is_decoder(c) && has_hw_config(c, type)) return c;
     return NULL;
 }
 
-static int ffmpeg_has_cuda(void) {
+static int ffmpeg_has(enum AVHWDeviceType type) {
     enum AVHWDeviceType t = AV_HWDEVICE_TYPE_NONE;
     while ((t = av_hwdevice_iterate_types(t)) != AV_HWDEVICE_TYPE_NONE)
-        if (t == AV_HWDEVICE_TYPE_CUDA) return 1;
+        if (t == type) return 1;
     return 0;
 }
 
@@ -629,7 +632,7 @@ static enum AVPixelFormat get_format(AVCodecContext *c, const enum AVPixelFormat
     enum AVPixelFormat sw = AV_PIX_FMT_NONE;
     for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
-        if (*p == AV_PIX_FMT_CUDA)
+        if (*p == d->hw_fmt)
             cuda = 1;
         else if (sw == AV_PIX_FMT_NONE && desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
             sw = *p;
@@ -647,7 +650,7 @@ static enum AVPixelFormat get_format(AVCodecContext *c, const enum AVPixelFormat
         set_state(d, SSM_HW_TRYING);
         bump(d);
         lock_give(&d->lock);
-        return AV_PIX_FMT_CUDA;
+        return d->hw_fmt;
     }
     if (d->hw_ok) {
         /* FFmpeg asks again, without CUDA, when the hwaccel it chose failed to start. */
@@ -671,9 +674,12 @@ static int open_context(ssm_vdec *d, const AVCodec *codec, int hw) {
     c->pkt_timebase = d->tb;
     c->opaque = d;
     c->thread_count = d->threads;
-    if (hw && !d->threads) {
+    if (hw && !d->threads && d->hw_type == AV_HWDEVICE_TYPE_CUDA) {
         int room = SSM_NVDEC_SURFACES - SSM_MAX_DPB - d->extra_hw_frames;
         c->thread_count = room < 1 ? 1 : room > SSM_GPU_THREADS ? SSM_GPU_THREADS : room;
+    } else if (hw && !d->threads) {
+        /* VideoToolbox decodes; the threads only parse. */
+        c->thread_count = SSM_GPU_THREADS;
     }
     d->ctx_threads = c->thread_count;
     /* Cropping is applied when frames come out: exactly (not to an alignment), and for
@@ -695,7 +701,8 @@ static int open_context(ssm_vdec *d, const AVCodec *codec, int hw) {
     return 0;
 }
 
-static int make_device(void *cuda_ctx, AVBufferRef **out) {
+static int make_device(void *cuda_ctx, enum AVHWDeviceType type, AVBufferRef **out) {
+    if (type != AV_HWDEVICE_TYPE_CUDA) return av_hwdevice_ctx_create(out, type, NULL, NULL, 0);
     AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_CUDA);
     if (!ref) return AVERROR(ENOMEM);
     AVHWDeviceContext *dc = (AVHWDeviceContext *)ref->data;
@@ -751,16 +758,18 @@ int ssm_vdec_open(ssm_media *m, int stream, const ssm_vdec_opts *opts, ssm_vdec 
 
     const AVCodec *codec = sw;
     d->hw_state = SSM_HW_OFF;
-    if (opts->cuda_ctx) {
+    d->hw_type = opts->cuda_ctx ? AV_HWDEVICE_TYPE_CUDA : AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+    d->hw_fmt = opts->cuda_ctx ? AV_PIX_FMT_CUDA : AV_PIX_FMT_VIDEOTOOLBOX;
+    if (opts->cuda_ctx || opts->videotoolbox) {
         const AVCodec *hw = NULL;
-        if (!ffmpeg_has_cuda())
+        if (!ffmpeg_has(d->hw_type))
             d->hw_state = SSM_HW_NO_CUDA;
-        else if (!(hw = cuda_decoder(st->codecpar->codec_id, sw)))
+        else if (!(hw = hw_decoder(st->codecpar->codec_id, sw, d->hw_type)))
             d->hw_state = SSM_HW_NO_CONFIG;
         else {
             d->capturing = 1;
             tls_vdec = d;
-            int ret = make_device(opts->cuda_ctx, &d->device);
+            int ret = make_device(opts->cuda_ctx, d->hw_type, &d->device);
             tls_vdec = NULL;
             if (ret < 0) {
                 d->hw_state = SSM_HW_DEVICE_FAILED;
@@ -917,6 +926,31 @@ int ssm_vdec_receive(ssm_vdec *d, ssm_frame **out) {
         free_replay(d);
         d->replaying = 0;
     }
+    if (f->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+        /* Read in place (the surface is shared memory), or else copied out. */
+        AVFrame *sw = av_frame_alloc();
+        int ret = sw ? av_hwframe_map(sw, f, AV_HWFRAME_MAP_READ) : AVERROR(ENOMEM);
+        if (ret < 0 && sw) {
+            av_frame_unref(sw);
+            ret = av_hwframe_transfer_data(sw, f, 0);
+        }
+        if (ret >= 0) ret = av_frame_copy_props(sw, f);
+        if (ret < 0) {
+            av_frame_free(&sw);
+            av_frame_free(&f);
+            return ret;
+        }
+        sw->width = f->width;
+        sw->height = f->height;
+        av_frame_free(&f);
+        f = sw;
+        if (!d->hw_frames) {
+            lock_take(&d->lock);
+            d->hw_frames = 1;
+            bump(d);
+            lock_give(&d->lock);
+        }
+    }
     crop(f);
     ssm_frame *fr = av_mallocz(sizeof *fr);
     if (!fr) {
@@ -955,6 +989,7 @@ void ssm_vdec_get_status(ssm_vdec *d, ssm_vdec_status *out) {
     out->width = d->width;
     out->height = d->height;
     out->hw_only = d->ctx && d->sw_codec != d->ctx->codec;
+    out->hw_frames = d->hw_frames;
     out->nb_messages = d->nb_messages;
     memcpy(out->messages, d->messages, sizeof out->messages);
     lock_give(&d->lock);

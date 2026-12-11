@@ -20,8 +20,20 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::Result;
+#[cfg(not(target_os = "macos"))]
 use sharpsight_cuda::deint::{COMB_BYTES, DIFF_BYTES, Deint, Motion, Parity, Shape};
+#[cfg(not(target_os = "macos"))]
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Mem, PinnedBuffer, Stream};
+#[cfg(target_os = "macos")]
+use sharpsight_metal::deint::{COMB_BYTES, DIFF_BYTES, Parity, Shape};
+
+// On macOS the GPU work's on Metal: the same kernels, ported, and buffers in the memory the
+// CPU and GPU share (pictures are decoded on the CPU there).
+#[cfg(target_os = "macos")]
+#[path = "deint_metal.rs"]
+mod metal;
+#[cfg(target_os = "macos")]
+use metal::{Stream, read_device};
 
 use crate::settings::{DeintMode, Deinterlace};
 use crate::source::{Layout, Picture, Planes};
@@ -54,9 +66,13 @@ const WATCHED_RATIO: f64 = 1.3;
 /// A picture's planes in GPU memory of ours, laid out as `layout` says.
 pub struct FrameBuf {
     layout: Layout,
+    #[cfg(not(target_os = "macos"))]
     planes: Vec<(DeviceBuffer, usize)>,
+    #[cfg(target_os = "macos")]
+    planes: Vec<(sharpsight_metal::Buffer, usize)>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl FrameBuf {
     fn new(cuda: &'static Cuda, layout: Layout) -> Result<Self> {
         let planes =
@@ -67,7 +83,9 @@ impl FrameBuf {
     pub fn ptrs(&self) -> Vec<u64> {
         self.planes.iter().map(|(b, _)| b.ptr()).collect()
     }
+}
 
+impl FrameBuf {
     pub fn pitches(&self) -> Vec<usize> {
         self.planes.iter().map(|(_, p)| *p).collect()
     }
@@ -175,8 +193,12 @@ struct Matched {
 }
 
 pub struct Fields {
+    #[cfg(not(target_os = "macos"))]
     cuda: &'static Cuda,
+    #[cfg(not(target_os = "macos"))]
     kernels: &'static Deint,
+    #[cfg(target_os = "macos")]
+    gpu: metal::Gpu,
     stream: Arc<Stream>,
     pool: Vec<Arc<FrameBuf>>,
     history: VecDeque<Input>,
@@ -189,9 +211,12 @@ pub struct Fields {
     cycle: Vec<Matched>,
     /// Seconds a picture, as seen.
     duration: f64,
+    #[cfg(not(target_os = "macos"))]
     metrics: DeviceBuffer,
     /// Block motion, for motion compensation.
+    #[cfg(not(target_os = "macos"))]
     motion: Option<DeviceBuffer>,
+    #[cfg(not(target_os = "macos"))]
     metrics_host: PinnedBuffer,
     /// The stream's had interlaced pictures.
     interlaced_seen: bool,
@@ -213,12 +238,20 @@ pub struct Fields {
 const METRICS: usize = 3 * COMB_BYTES + 3 * DIFF_BYTES;
 
 impl Fields {
-    pub fn new(cuda: &'static Cuda) -> Result<Self> {
+    pub fn new(#[cfg(not(target_os = "macos"))] cuda: &'static Cuda) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
         cuda.enter()?;
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
             cuda,
+            #[cfg(not(target_os = "macos"))]
             kernels: Deint::get(cuda)?,
+            #[cfg(target_os = "macos")]
+            gpu: metal::Gpu::new()?,
+            #[cfg(not(target_os = "macos"))]
             stream: Arc::new(Stream::new(cuda)?),
+            #[cfg(target_os = "macos")]
+            stream: Arc::new(Stream),
             pool: Vec::new(),
             history: VecDeque::new(),
             started: false,
@@ -227,8 +260,11 @@ impl Fields {
             since_combed: PROGRESSIVE_SINCE_COMBED,
             cycle: Vec::new(),
             duration: 0.0,
+            #[cfg(not(target_os = "macos"))]
             metrics: DeviceBuffer::new(cuda, METRICS)?,
+            #[cfg(not(target_os = "macos"))]
             motion: None,
+            #[cfg(not(target_os = "macos"))]
             metrics_host: PinnedBuffer::new(cuda, METRICS)?,
             interlaced_seen: false,
             watching: false,
@@ -251,6 +287,7 @@ impl Fields {
 
     /// The pictures to convert for `pic` (none yet, one, or more).
     pub fn push(&mut self, pic: Picture, s: &Deinterlace, fps: f64) -> Result<Vec<Frame>> {
+        #[cfg(not(target_os = "macos"))]
         self.cuda.enter()?;
         let stream = &self.stream.clone();
         let fields = match s.mode {
@@ -335,6 +372,7 @@ impl Fields {
         let buf = match &frame.src {
             Src::Gpu(b) => b.clone(),
             Src::Picture(pic) => {
+                #[cfg(not(target_os = "macos"))]
                 self.cuda.enter()?;
                 let stream = self.stream.clone();
                 let buf = self.copy_in(pic, &stream)?;
@@ -358,11 +396,15 @@ impl Fields {
         if let Some(b) = self.pool.iter().find(|b| Arc::strong_count(b) == 1) {
             return Ok(b.clone());
         }
+        #[cfg(not(target_os = "macos"))]
         let b = Arc::new(FrameBuf::new(self.cuda, layout)?);
+        #[cfg(target_os = "macos")]
+        let b = Arc::new(FrameBuf::new(self.gpu.metal(), layout)?);
         self.pool.push(b.clone());
         Ok(b)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn copy_in(&mut self, pic: &Picture, stream: &Stream) -> Result<Arc<FrameBuf>> {
         let buf = self.buffer(pic.layout)?;
         let sizes = pic.layout.plane_sizes();
@@ -381,6 +423,7 @@ impl Fields {
         Ok(buf)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn read_metrics(&mut self, stream: &Stream, bytes: usize) -> Result<Vec<u32>> {
         let copy =
             Copy2d { src: self.metrics.mem(bytes), dst: self.metrics_host.mem(bytes), row_bytes: bytes, rows: 1 };
@@ -400,29 +443,8 @@ impl Fields {
         let (pts, tff) = (c.pts, c.tff);
         let keep = if tff { Parity::Top } else { Parity::Bottom };
         let luma = cb.shapes()[0];
-        let (lp, lc, ln) = (pb.planes[0].0.ptr(), cb.planes[0].0.ptr(), nb.planes[0].0.ptr());
-        // Woven: the kept field from this picture, the other from each candidate.
-        let weave = |other: u64| if keep == Parity::Top { (lc, other) } else { (other, lc) };
-        self.metrics.fill(0, stream)?;
-        let m = self.metrics.ptr();
         let field = field_shape(luma, keep);
-        let off = field_offset(luma, keep);
-        let other = field_shape(luma, keep.other());
-        let other_off = field_offset(luma, keep.other());
-        let diffs = m + (3 * COMB_BYTES) as u64;
-        // SAFETY: our buffers, each holding a plane of `luma`'s shape; the metrics buffer
-        // holds METRICS bytes.
-        unsafe {
-            for (i, other) in [lc, lp, ln].into_iter().enumerate() {
-                let (t, b) = weave(other);
-                self.kernels.comb(stream, luma, t, b, COMB_THRESHOLD, m + (i * COMB_BYTES) as u64)?;
-            }
-            self.kernels.frame_diff(stream, field, lc + off, lp + off, diffs)?;
-            let (o, oc) = (other_off, lc + other_off);
-            self.kernels.frame_diff(stream, other, oc, lp + o, diffs + DIFF_BYTES as u64)?;
-            self.kernels.frame_diff(stream, other, oc, ln + o, diffs + 2 * DIFF_BYTES as u64)?;
-        }
-        let w = self.read_metrics(stream, METRICS)?;
+        let w = self.measure(&pb, &cb, &nb, keep, stream)?;
         // Combed samples in all: the most combed block's count is thrown by noise and fine
         // detail, which comb however they're woven.
         let (tc, tp, tn) = (f64::from(w[1]), f64::from(w[3]), f64::from(w[5]));
@@ -497,6 +519,43 @@ impl Fields {
             f.deint_ms = Some(ms);
         }
         Ok(out)
+    }
+
+    /// history[cur]'s luma (`cb`) measured against its neighbours' (`pb`, `nb`): METRICS
+    /// bytes, as 32-bit words.
+    #[cfg(not(target_os = "macos"))]
+    fn measure(
+        &mut self,
+        pb: &FrameBuf,
+        cb: &FrameBuf,
+        nb: &FrameBuf,
+        keep: Parity,
+        stream: &Stream,
+    ) -> Result<Vec<u32>> {
+        let luma = cb.shapes()[0];
+        let (lp, lc, ln) = (pb.planes[0].0.ptr(), cb.planes[0].0.ptr(), nb.planes[0].0.ptr());
+        // Woven: the kept field from this picture, the other from each candidate.
+        let weave = |other: u64| if keep == Parity::Top { (lc, other) } else { (other, lc) };
+        self.metrics.fill(0, stream)?;
+        let m = self.metrics.ptr();
+        let field = field_shape(luma, keep);
+        let off = field_offset(luma, keep);
+        let other = field_shape(luma, keep.other());
+        let other_off = field_offset(luma, keep.other());
+        let diffs = m + (3 * COMB_BYTES) as u64;
+        // SAFETY: our buffers, each holding a plane of `luma`'s shape; the metrics buffer
+        // holds METRICS bytes.
+        unsafe {
+            for (i, other) in [lc, lp, ln].into_iter().enumerate() {
+                let (t, b) = weave(other);
+                self.kernels.comb(stream, luma, t, b, COMB_THRESHOLD, m + (i * COMB_BYTES) as u64)?;
+            }
+            self.kernels.frame_diff(stream, field, lc + off, lp + off, diffs)?;
+            let (o, oc) = (other_off, lc + other_off);
+            self.kernels.frame_diff(stream, other, oc, lp + o, diffs + DIFF_BYTES as u64)?;
+            self.kernels.frame_diff(stream, other, oc, ln + o, diffs + 2 * DIFF_BYTES as u64)?;
+        }
+        self.read_metrics(stream, METRICS)
     }
 
     fn frame(&mut self, buf: Arc<FrameBuf>, pts: f64) -> Frame {
@@ -591,6 +650,7 @@ impl Fields {
     }
 
     /// `cur`'s `keep` field made a whole frame, into a new buffer.
+    #[cfg(not(target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     fn deinterlace(
         &mut self,
@@ -603,20 +663,8 @@ impl Fields {
         stream: &Stream,
     ) -> Result<Arc<FrameBuf>> {
         let out = self.buffer(cur.layout)?;
-        // (SHARPSIGHT_NO_EDGES: straight up and down only, for comparing.)
-        static EDGES: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("SHARPSIGHT_NO_EDGES").is_none());
-        // (SHARPSIGHT_LEARNED=0, 1 or 2: luma along edges, or by the trained interpolator without or with its say over motion compensation, not the temporal network; for comparing.)
-        static LEARNED: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-            std::env::var("SHARPSIGHT_LEARNED").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
-        });
         for (i, shape) in cur.shapes().into_iter().enumerate() {
-            // Interleaved chroma's U and V alternate along the row.
-            let edge_step = match (*EDGES, i > 0 && cur.layout.interleaved) {
-                (false, _) => 0,
-                (true, true) => 2,
-                (true, false) => 1,
-            };
+            let edge_step = edge_step(&cur.layout, i);
             // Luma's moved along its motion; chroma's filled in as it is (the checks keep it
             // from combing).
             let motion = if mc && i == 0 { Some(self.motion(shape)?) } else { None };
@@ -638,7 +686,7 @@ impl Fields {
                     first,
                     motion,
                     edge_step,
-                    if i == 0 { *LEARNED } else { 0 },
+                    learned(i),
                 )?;
             }
         }
@@ -646,6 +694,7 @@ impl Fields {
     }
 
     /// Where a plane of `shape`'s block motion goes.
+    #[cfg(not(target_os = "macos"))]
     fn motion(&mut self, shape: Shape) -> Result<Motion> {
         let (stride, bytes) = Motion::size(shape.width, shape.height);
         if self.motion.as_ref().is_none_or(|m| m.len() < bytes) {
@@ -655,6 +704,7 @@ impl Fields {
     }
 
     /// `cur`'s `keep` field woven with `other`'s other field, into a new buffer.
+    #[cfg(not(target_os = "macos"))]
     fn weave(&mut self, cur: &FrameBuf, other: &FrameBuf, keep: Parity, stream: &Stream) -> Result<Arc<FrameBuf>> {
         let out = self.buffer(cur.layout)?;
         for (i, shape) in cur.shapes().into_iter().enumerate() {
@@ -676,6 +726,27 @@ impl Fields {
     }
 }
 
+/// Samples apart that plane `i` of `layout` is filled in along edges by (see `bwdif`).
+fn edge_step(layout: &Layout, i: usize) -> u32 {
+    // (SHARPSIGHT_NO_EDGES: straight up and down only, for comparing.)
+    static EDGES: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("SHARPSIGHT_NO_EDGES").is_none());
+    // Interleaved chroma's U and V alternate along the row.
+    match (*EDGES, i > 0 && layout.interleaved) {
+        (false, _) => 0,
+        (true, true) => 2,
+        (true, false) => 1,
+    }
+}
+
+/// How plane `i`'s moving rows are filled in (`bwdif`'s `learned`).
+fn learned(i: usize) -> u32 {
+    // (SHARPSIGHT_LEARNED=0, 1 or 2: luma along edges, or by the trained interpolator without or with its say over motion compensation, not the temporal network; for comparing.)
+    static LEARNED: std::sync::LazyLock<u32> =
+        std::sync::LazyLock::new(|| std::env::var("SHARPSIGHT_LEARNED").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
+    if i == 0 { *LEARNED } else { 0 }
+}
+
 /// For checking quality: appends `frame`'s luma (rows of 8- or 16-bit samples, no padding)
 /// to `path`.
 pub fn dump_luma(frame: &Frame, path: &std::path::Path) -> Result<()> {
@@ -689,8 +760,13 @@ pub fn dump_luma(frame: &Frame, path: &std::path::Path) -> Result<()> {
 pub fn read_luma(frame: &Frame) -> Result<Vec<u8>> {
     let (rb, rows) = frame.layout.plane_sizes()[0];
     let mut bytes = vec![0u8; rb * rows];
+    #[cfg(target_os = "macos")]
+    if let Src::Gpu(b) = &frame.src {
+        metal::read_plane(b, 0, &mut bytes);
+        return Ok(bytes);
+    }
     let device = match &frame.src {
-        Src::Gpu(b) => Some((b.planes[0].0.ptr(), b.planes[0].1)),
+        Src::Gpu(b) => Some((b.ptrs()[0], b.planes[0].1)),
         Src::Picture(p) => match &p.planes {
             Planes::Cuda { ptrs, pitches } => Some((ptrs[0], pitches[0])),
             Planes::Host { ptrs, pitches } => {
@@ -704,17 +780,24 @@ pub fn read_luma(frame: &Frame) -> Result<Vec<u8>> {
         },
     };
     if let Some((ptr, pitch)) = device {
-        let cuda = Cuda::get()?;
-        cuda.enter()?;
-        let stream = Stream::new(cuda)?;
-        let host = PinnedBuffer::new(cuda, rb * rows)?;
-        let copy = Copy2d { src: Mem::Device { ptr, pitch }, dst: host.mem(rb), row_bytes: rb, rows };
-        // SAFETY: the frame's luma into our buffer, synced before it's read.
-        unsafe { copy.enqueue(&stream)? };
-        stream.sync()?;
-        bytes.copy_from_slice(&host.bytes()[..rb * rows]);
+        read_device(ptr, pitch, rb, rows, &mut bytes)?;
     }
     Ok(bytes)
+}
+
+/// `rows` rows of `rb` bytes from GPU memory at `ptr`, `pitch` apart, into `bytes`.
+#[cfg(not(target_os = "macos"))]
+fn read_device(ptr: u64, pitch: usize, rb: usize, rows: usize, bytes: &mut [u8]) -> Result<()> {
+    let cuda = Cuda::get()?;
+    cuda.enter()?;
+    let stream = Stream::new(cuda)?;
+    let host = PinnedBuffer::new(cuda, rb * rows)?;
+    let copy = Copy2d { src: Mem::Device { ptr, pitch }, dst: host.mem(rb), row_bytes: rb, rows };
+    // SAFETY: the frame's luma into our buffer, synced before it's read.
+    unsafe { copy.enqueue(&stream)? };
+    stream.sync()?;
+    bytes.copy_from_slice(&host.bytes()[..rb * rows]);
+    Ok(())
 }
 
 /// What a picture is, from how combed it is woven with its own other field (`tc`), and

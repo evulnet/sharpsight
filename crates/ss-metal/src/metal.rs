@@ -18,6 +18,16 @@ const SOURCE: &str = concat!(
     include_str!("../shaders/convert.metal"),
     include_str!("../shaders/nnconv.metal"),
     include_str!("../shaders/upscale.metal"),
+    include_str!("../shaders/luma.metal"),
+    include_str!("../shaders/interp.metal"),
+    // The deinterlacer's networks' weights, as the CUDA kernels have them (`__constant__`
+    // arrays and their sizes' defines), then its kernels.
+    "#define __constant__ constant\n",
+    include_str!("../../ss-cuda/kernels/deint_nn.h"),
+    "\n",
+    include_str!("../../ss-cuda/kernels/deint_nnt.h"),
+    "\n",
+    include_str!("../shaders/deint.metal"),
 );
 
 /// Defines for trying the kernels' settings (`SHARPSIGHT_METAL_TUNE="NN_BLOCKS=2 X=1"`).
@@ -156,6 +166,15 @@ impl Buffer {
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: `len` bytes of shared memory, ours while `self` lives.
         unsafe { std::slice::from_raw_parts(self.ptr(), self.len) }
+    }
+
+    /// Where its bytes are, for writing them through a shared handle (`Arc`).
+    ///
+    /// # Safety
+    /// Writes through it must stay inside [`len`](Self::len) bytes, and nothing else (the
+    /// GPU included) may be reading or writing those bytes meanwhile.
+    pub unsafe fn contents(&self) -> *mut u8 {
+        self.ptr()
     }
 
     /// Its bytes, to write. The GPU mustn't be using it meanwhile.
@@ -304,6 +323,12 @@ impl Args {
     pub fn f32(mut self, v: f32) -> Self {
         self.align(4);
         self.0.extend_from_slice(&v.to_ne_bytes());
+        self
+    }
+
+    /// The end of a struct within the struct (one holding pointers ends on 8).
+    pub fn end_struct(mut self) -> Self {
+        self.align(8);
         self
     }
 

@@ -206,6 +206,7 @@ fn run_inner(args: Bench) -> Result<()> {
     println!(
         "frames came {}",
         match source.path() {
+            DecodePath::Gpu if cfg!(target_os = "macos") => "from VideoToolbox, read in shared memory".to_string(),
             DecodePath::Gpu => "straight from NVDEC on the GPU".to_string(),
             DecodePath::Cpu { reason } => format!("through the CPU ({reason})"),
         }

@@ -415,3 +415,43 @@ kernel void yuv_to_rgba8_thumb(constant ThumbArgs& a [[buffer(0)]], uint2 gid [[
     o.w = 255;
     *(device uchar4*)(a.out + (long)y * a.out_pitch + x * 4) = o;
 }
+
+// The signal as decoded, in RGB: rgb_at without the colour stage or debanding.
+static inline void signal_at(constant Yuv& p, int x, int y, thread float* rgb) {
+    float yv = sample(p.y, p.pitch_y, x, y, p.bytes, 1, 0);
+    float u, v;
+    uv_at(p, x, y, &u, &v);
+    float c[3] = {yv * p.scale - p.off[0], u * p.scale - p.off[1], v * p.scale - p.off[2]};
+    for (int i = 0; i < 3; i++) rgb[i] = p.m[i * 3] * c[0] + p.m[i * 3 + 1] * c[1] + p.m[i * 3 + 2] * c[2];
+}
+
+struct MeasureArgs {
+    Yuv p;
+    device atomic_uint* out;
+};
+
+// How bright a PQ frame is (convert.cu's measure_pq): each thread an 8x8 block's mean of
+// max(R, G, B), from every other sample each way, so single hot pixels don't count. `out`
+// is two 32-bit words, zeroed first: the largest mean (a float, compared as bits: they're
+// positive) and the sum.
+kernel void measure_pq(constant MeasureArgs& a [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    constant Yuv& p = a.p;
+    int x0 = gid.x * 8, y0 = gid.y * 8;
+    float mean = 0.0f;
+    if (x0 < p.width && y0 < p.height) {
+        float sum = 0.0f;
+        for (int j = 0; j < 8; j += 2)
+            for (int i = 0; i < 8; i += 2) {
+                float rgb[3];
+                signal_at(p, min(x0 + i, p.width - 1), min(y0 + j, p.height - 1), rgb);
+                sum += max(max(rgb[0], rgb[1]), rgb[2]);
+            }
+        mean = min(max(sum / 16.0f, 0.0f), 1.0f);
+    }
+    // One atomic a SIMD group, not one a thread.
+    float mx = simd_max(mean), total = simd_sum(mean);
+    if (simd_is_first()) {
+        atomic_fetch_max_explicit(&a.out[0], as_type<uint>(mx), memory_order_relaxed);
+        atomic_fetch_add_explicit((device atomic_float*)(a.out + 1), total, memory_order_relaxed);
+    }
+}

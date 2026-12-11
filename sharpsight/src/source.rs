@@ -213,8 +213,7 @@ pub mod ffmpeg {
             let vi = si.video.clone().context("the video stream has no picture size")?;
             let mut opts = VideoDecoderOptions::default();
             if cfg!(target_os = "macos") {
-                // Till VideoToolbox decodes: the M-series CPUs keep up with most video.
-                opts.no_gpu_reason = Some("GPU decoding isn't on Macs yet".into());
+                opts.videotoolbox = true;
             } else {
                 match sharpsight_cuda::Cuda::get() {
                     Ok(cuda) => opts.cuda_context = Some(CudaContext(cuda.context())),
@@ -363,7 +362,9 @@ pub mod ffmpeg {
             let Some(stream) = media.best_stream(StreamKind::Video, None) else { bail!("there's no video in it") };
             let vi = media.info().streams[stream].video.clone().context("the video stream has no picture size")?;
             let mut opts = VideoDecoderOptions { extra_hw_frames: 0, threads: 2, ..Default::default() };
-            if let Ok(cuda) = sharpsight_cuda::Cuda::get() {
+            if cfg!(target_os = "macos") {
+                opts.videotoolbox = true;
+            } else if let Ok(cuda) = sharpsight_cuda::Cuda::get() {
                 opts.cuda_context = Some(CudaContext(cuda.context()));
             }
             let decoder = VideoDecoder::new(&media, stream, &opts)?;

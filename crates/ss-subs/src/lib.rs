@@ -139,11 +139,21 @@ pub const DIR_ENV: &str = "SHARPSIGHT_LIBASS_DIR";
 
 #[cfg(windows)]
 const NAMES: &[&str] = &["ass.dll", "libass-9.dll", "libass.dll"];
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const NAMES: &[&str] = &["libass.9.dylib", "libass.dylib"];
+#[cfg(not(any(windows, target_os = "macos")))]
 const NAMES: &[&str] = &["libass.so.9", "libass.so"];
 
+/// Where package managers put it, which the Mac's loader doesn't search by name (Homebrew,
+/// then MacPorts).
+#[cfg(target_os = "macos")]
+const SYSTEM_DIRS: &[&str] = &["/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib"];
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_DIRS: &[&str] = &[];
+
 /// Where to look, in order: the directory from [`DIR_ENV`], next to the exe (and its
-/// "libass" subdirectory), then by name from the system's library path.
+/// "libass" subdirectory), on Macs the package managers' folders, then by name from the
+/// system's library path.
 fn candidates() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = std::env::var_os(DIR_ENV) {
@@ -153,6 +163,7 @@ fn candidates() -> Vec<PathBuf> {
         dirs.push(exe_dir.clone());
         dirs.push(exe_dir.join("libass"));
     }
+    dirs.extend(SYSTEM_DIRS.iter().map(PathBuf::from));
     let mut out = Vec::new();
     for dir in dirs {
         for name in NAMES {

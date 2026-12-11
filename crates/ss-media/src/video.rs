@@ -24,6 +24,9 @@ unsafe impl Sync for CudaContext {}
 pub struct VideoDecoderOptions {
     /// Decode on the GPU, in this context. None decodes on the CPU.
     pub cuda_context: Option<CudaContext>,
+    /// Without a CUDA context, decode with VideoToolbox (Macs), copying frames out to
+    /// host memory.
+    pub videotoolbox: bool,
     /// Surfaces beyond what the codec needs, for frames the player holds queued.
     pub extra_hw_frames: u32,
     /// Decoding threads; 0 lets FFmpeg choose (one a core), except with the GPU, where a
@@ -37,14 +40,14 @@ pub struct VideoDecoderOptions {
 
 impl Default for VideoDecoderOptions {
     fn default() -> Self {
-        Self { cuda_context: None, extra_hw_frames: 8, threads: 0, no_gpu_reason: None }
+        Self { cuda_context: None, videotoolbox: false, extra_hw_frames: 8, threads: 0, no_gpu_reason: None }
     }
 }
 
 /// Where video is being decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodePath {
-    /// On the GPU's video decoder (NVDEC), into CUDA memory.
+    /// On the GPU's video decoder (NVDEC, into CUDA memory; or VideoToolbox, copied out).
     Gpu,
     /// On the CPU, and why, in words for the GUI ("this GPU's video decoder can't do H.264
     /// High 4:4:4 Predictive").
@@ -60,6 +63,7 @@ impl DecodePath {
 impl std::fmt::Display for DecodePath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Gpu if cfg!(target_os = "macos") => f.write_str("GPU (VideoToolbox)"),
             Self::Gpu => f.write_str("GPU (NVDEC)"),
             Self::Cpu { reason } => write!(f, "CPU: {reason}"),
         }
@@ -100,6 +104,7 @@ impl VideoDecoder {
         }
         let raw_opts = ffi::ssm_vdec_opts {
             cuda_ctx: opts.cuda_context.map_or(std::ptr::null_mut(), |c| c.0),
+            videotoolbox: c_int::from(opts.videotoolbox),
             extra_hw_frames: opts.extra_hw_frames.min(64) as c_int,
             threads: opts.threads.min(64) as c_int,
         };
@@ -215,6 +220,10 @@ impl VideoDecoder {
         let path = match (facts.cpu_reason(&self.no_gpu_reason), self.last_memory) {
             // Frames in CUDA memory settle it, whatever came before.
             (_, Some(Memory::Cuda)) => DecodePath::Gpu,
+            // As do VideoToolbox's, copied out (the CPU took over only if FFmpeg fell back).
+            (_, Some(Memory::Host)) if s.hw_frames != 0 && facts.cpu_reason(&self.no_gpu_reason).is_none() => {
+                DecodePath::Gpu
+            }
             (Some(reason), _) => DecodePath::Cpu { reason },
             (None, Some(Memory::Host)) if s.hw_state == ffi::HW_TRYING || s.hw_state == ffi::HW_PENDING => {
                 DecodePath::Cpu { reason: "the GPU decoder wasn't used (FFmpeg didn't say why)".into() }

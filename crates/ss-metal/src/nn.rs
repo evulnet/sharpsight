@@ -9,6 +9,17 @@ use crate::weights::{Net, winograd};
 /// layer's dilated by (Winograd's tiles read 2d past their first output).
 pub const PAD: u32 = 16;
 
+/// How a frame follows the last one a network saw (for those that see the frames before).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The one after: the frames before it are the last two.
+    Next,
+    /// The same one again (paused, or redrawn).
+    Same,
+    /// Anything else (a seek): it starts again from this one.
+    Restart,
+}
+
 /// A layer ready to run.
 struct Layer {
     pipeline: Pipeline,
@@ -62,8 +73,9 @@ impl Network {
             .iter()
             .map(|l| {
                 ensure!(2 * l.dilation <= PAD, "a layer dilated by {}, more than the border allows", l.dilation);
-                // SHARPSIGHT_METAL_TUNE="NN_DIRECT=1" keeps all the layers direct.
-                let wino = if l.ci == l.co && l.relu && tuned("NN_DIRECT").is_none() {
+                // SHARPSIGHT_METAL_TUNE="NN_DIRECT=1" keeps all the layers direct. (16-wide
+                // layers stay direct: there's no Winograd kernel for them.)
+                let wino = if l.ci == l.co && l.ci >= 32 && l.relu && tuned("NN_DIRECT").is_none() {
                     let u: Vec<u8> = winograd(&l.weights, l.ci, l.co).iter().flat_map(|w| w.to_ne_bytes()).collect();
                     Some((metal.pipeline(&format!("nn_wino_{}", l.ci))?, metal.buffer_with(&u)?))
                 } else {

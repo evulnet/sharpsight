@@ -194,6 +194,50 @@ impl Net {
         Ok(Self { layers, skip: defined(header, &format!("{prefix}_SKIP")).is_some_and(|s| s != 0) })
     }
 
+    /// Skin texture's network (`skin_nn.h`): five 3x3 layers of floats, 1 -> 16 -> 16 ->
+    /// 16 -> 16 -> 1, dilated by `SKIN_DIL`, laid out as the others (the input padded to 16
+    /// channels, the luma in the first; the output to 8).
+    pub fn skin(header: &str) -> Result<Self> {
+        let dil: Vec<u32> = header
+            .lines()
+            .find_map(|l| l.strip_prefix("#define SKIN_DIL "))
+            .context("no SKIN_DIL")?
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}')
+            .split(',')
+            .map(|v| v.trim().parse())
+            .collect::<Result<_, _>>()?;
+        ensure!(dil.len() == 5, "skin texture has {} layers, not 5", dil.len());
+        // Its arrays are [co][ci][tap]; (ci, co) as it has them, and as they're padded.
+        let shapes = [(1, 16, 16, 16), (16, 16, 16, 16), (16, 16, 16, 16), (16, 16, 16, 16), (16, 1, 16, 8)];
+        let layers = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(ci, co, pci, pco))| {
+                let w = floats(header, &format!("SKIN_W{i}"))?;
+                let b = floats(header, &format!("SKIN_B{i}"))?;
+                ensure!(
+                    w.len() == co * ci * 9 && b.len() == co,
+                    "skin layer {i}: {} weights, {} biases",
+                    w.len(),
+                    b.len()
+                );
+                let mut weights = vec![0u16; 9 * pci * pco];
+                for o in 0..co {
+                    for c in 0..ci {
+                        for k in 0..9 {
+                            weights[(k * pci + c) * pco + o] = f32_to_half(w[(o * ci + c) * 9 + k]);
+                        }
+                    }
+                }
+                let mut bias = b;
+                bias.resize(pco, 0.0);
+                Ok(Layer { ci: pci, co: pco, dilation: dil[i], relu: i < 4, weights, bias })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { layers, skip: false })
+    }
+
     /// The widest the middle layers are.
     pub fn width(&self) -> usize {
         self.layers.iter().map(|l| l.co).max().unwrap_or(8)

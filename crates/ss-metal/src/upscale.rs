@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use anyhow::{Result, anyhow, ensure};
 
 use crate::metal::{Args, Batch, Buffer, Metal, Pipeline, Use};
+pub use crate::nn::Step;
 use crate::nn::{Channels, Network};
 use crate::weights::{self, Net};
 
@@ -25,17 +26,6 @@ impl UpscaleNet {
             Self::Full => include_str!("../../ss-cuda/kernels/upscale_full_nn.h"),
         }
     }
-}
-
-/// How this frame follows the last the upscaler saw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    /// The one after: the frames before it are the last two.
-    Next,
-    /// The same one again (paused, or redrawn).
-    Same,
-    /// Anything else (a seek): it starts again from this one.
-    Restart,
 }
 
 /// The memory a picture's size needs: the frames' luma, and the network's channels.
@@ -194,6 +184,7 @@ impl Upscaler {
 mod tests {
     use super::*;
 
+    use crate::luma::LumaNet;
     use crate::weights::{f32_to_half, half_to_f32};
 
     /// A tiny pseudo-random number in [-0.5, 0.5).
@@ -219,7 +210,7 @@ mod tests {
                     for o in 0..l.co {
                         let mut s = l.bias[o];
                         for k in 0..9 {
-                            let (sx, sy) = (xx as isize + (k % 3 - 1) * d, y as isize + (k as isize / 3 - 1) * d);
+                            let (sx, sy) = (xx as isize + (k % 3 - 1) * d, y as isize + (k / 3 - 1) * d);
                             if sx < 0 || sy < 0 || sx >= w2 as isize || sy >= h2 as isize {
                                 continue;
                             }
@@ -243,13 +234,18 @@ mod tests {
     #[test]
     fn the_network_matches_the_cpu() {
         let m = Metal::get().unwrap();
-        for net in [UpscaleNet::Half, UpscaleNet::Full] {
-            let parsed = Net::parse(net.header(), "UPSCALE").unwrap();
+        let nets = [
+            ("Half", Net::parse(UpscaleNet::Half.header(), "UPSCALE").unwrap(), 12),
+            ("Full", Net::parse(UpscaleNet::Full.header(), "UPSCALE").unwrap(), 3),
+            ("Denoise", LumaNet::Denoise.parse().unwrap(), 12),
+            ("Deblur", LumaNet::Deblur.parse().unwrap(), 12),
+            ("Skin", LumaNet::Skin.parse().unwrap(), 1),
+        ];
+        for (net, parsed, real) in nets {
             let n = Network::new(m, &parsed).unwrap();
             // Not a multiple of 8 or 32 across, so the right edge's partial blocks run.
             let (w2, h2) = (45usize, 19usize);
             let mut c = n.channels(m, w2 as u32, h2 as u32).unwrap();
-            let real = if net == UpscaleNet::Half { 12 } else { 3 };
             let mut input = vec![0f32; w2 * h2 * 16];
             for (i, v) in input.iter_mut().enumerate() {
                 if i % 16 < real {
@@ -273,21 +269,23 @@ mod tests {
             let want = reference(&parsed, &input, w2, h2);
             let co = n.out_channels();
             let got = c.out.bytes();
-            let mut worst = 0f32;
+            let (mut worst, mut biggest) = (0f32, 0f32);
             for y in 0..h2 {
                 for x in 0..w2 {
                     for ch in 0..co {
                         let at = (((y + p) * pw + x + p) * co + ch) * 4;
                         let g = f32::from_ne_bytes(got[at..at + 4].try_into().unwrap());
                         worst = worst.max((g - want[(y * w2 + x) * co + ch]).abs());
+                        biggest = biggest.max(want[(y * w2 + x) * co + ch].abs());
                     }
                 }
             }
             // The border's still zero.
             let at = ((p * pw + p + w2) * co) * 4;
             assert_eq!(&got[at..at + 4], &[0; 4]);
-            println!("{net:?}: worst difference {worst}");
-            assert!(worst < 0.02, "{net:?}: worst difference {worst}");
+            println!("{net}: worst difference {worst}, of outputs up to {biggest}");
+            assert!(biggest > 0.01, "{net}: the outputs are all near zero");
+            assert!(worst < 0.02, "{net}: worst difference {worst}");
         }
     }
 

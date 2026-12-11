@@ -11,6 +11,12 @@ mod metal;
 #[cfg(target_os = "macos")]
 pub use metal::*;
 #[cfg(target_os = "macos")]
+pub mod deint;
+#[cfg(target_os = "macos")]
+pub mod interp;
+#[cfg(target_os = "macos")]
+pub mod luma;
+#[cfg(target_os = "macos")]
 pub mod nn;
 #[cfg(target_os = "macos")]
 pub mod upscale;

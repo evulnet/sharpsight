@@ -231,6 +231,13 @@ input packing and output blend ported, and a match against a CPU float version, 
 upscaler has. Then Steady shaky video and the colour-edge pass. **Done when** each matches
 its CPU version and the player's numbers say what each costs on an M4 Pro.
 
+**Progress:** denoise, motion deblur and skin texture run on Metal (at 1080p 19.2, 19.2
+and 14.3 ms a frame on a busy M4 Pro), as do Steady shaky video and the colour-edge pass.
+The deinterlacer and inverse telecine run on Metal too (its kernels ported line for line).
+Left: at 1080i its default temporal network takes about 20 ms a field where everything
+moves, more than the 16.7 a field has; it needs SIMD group matrices, as the upscaler's
+layers have.
+
 ### C2. VideoToolbox and the rest of the player (M)
 
 Decoding on the media engine (CPU decoding manages 1080p, not 4K HDR), subtitles
@@ -238,6 +245,12 @@ Decoding on the media engine (CPU decoding manages 1080p, not 4K HDR), subtitles
 .app. Frame generation from Apple Vision's optical flow, or our
 own flow, in place of NVIDIA's. **Done when** 4K HDR plays at full speed and the .app runs
 on a Mac that never had the tools installed.
+
+**Progress:** VideoToolbox decoding (4K PQ HEVC plays at 24.1 of 24 fps), the HDR measure,
+thumbnails, and frame generation from our own optical flow (a pyramid search on the GPU,
+0.03 to 0.10 px off, 1.6 to 1.9 ms both ways at 1080p on Medium) are done. Subtitles
+look for libass in Homebrew's and MacPorts' folders and the app's own; not yet tried on a
+Mac with libass. The signed .app is left for later.
 
 ### C3. The networks on M5's matrix units, Metal 4's tensor API (M to L), the 1080p and 4K answer
 

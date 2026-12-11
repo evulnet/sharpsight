@@ -1,6 +1,6 @@
 //! Prints what a file holds (streams, chapters, attachments), then decodes some of it:
-//! N frames of the best video stream on the CPU and, if there's an NVIDIA GPU, on it; the
-//! best audio stream; and every subtitle stream.
+//! N frames of the best video stream on the CPU and, if there's an NVIDIA GPU (or on a Mac,
+//! with VideoToolbox), on it; the best audio stream; and every subtitle stream.
 //!
 //!   cargo run -p sharpsight-media --example probe -- FILE [--frames N] [--seek SECONDS] [--no-gpu]
 
@@ -39,10 +39,12 @@ fn main() -> Result<()> {
         println!("no video");
         return decode_others(&path);
     };
-    decode_video(&path, video, frames, None, seek)?;
-    if gpu {
+    decode_video(&path, video, frames, None, false, seek)?;
+    if gpu && cfg!(target_os = "macos") {
+        decode_video(&path, video, frames, None, true, None)?;
+    } else if gpu {
         match Cuda::load() {
-            Ok(cuda) => decode_video(&path, video, frames, Some(&cuda), None)?,
+            Ok(cuda) => decode_video(&path, video, frames, Some(&cuda), false, None)?,
             Err(e) => println!("\nGPU: skipped ({e:#})"),
         }
     }
@@ -139,11 +141,20 @@ fn describe(media: &Media) {
     }
 }
 
-fn decode_video(path: &str, stream: usize, frames: usize, cuda: Option<&Cuda>, seek: Option<f64>) -> Result<()> {
+fn decode_video(
+    path: &str,
+    stream: usize,
+    frames: usize,
+    cuda: Option<&Cuda>,
+    videotoolbox: bool,
+    seek: Option<f64>,
+) -> Result<()> {
     let mut media = open(path)?;
-    let opts = VideoDecoderOptions { cuda_context: cuda.map(|c| CudaContext(c.ctx)), ..Default::default() };
+    let opts =
+        VideoDecoderOptions { cuda_context: cuda.map(|c| CudaContext(c.ctx)), videotoolbox, ..Default::default() };
     let mut dec = VideoDecoder::new(&media, stream, &opts)?;
-    println!("\n{} decoding, path before the first frame: {}", if cuda.is_some() { "GPU" } else { "CPU" }, dec.path());
+    let gpu = cuda.is_some() || videotoolbox;
+    println!("\n{} decoding, path before the first frame: {}", if gpu { "GPU" } else { "CPU" }, dec.path());
     let start = Instant::now();
     let mut n = 0;
     let mut first: Option<VideoFrame> = None;

@@ -914,6 +914,98 @@ floats worse; not tried. On M1 to M4 nothing else in the GPU is expected to help
 tensor API runs there without matrix units, reportedly slower. The Neural Engine (Core ML)
 is untried.
 
+### The rest of the player on Metal (measured)
+
+These were timed while another program kept the Mac's GPU 48 to 89% busy (Activity
+Monitor's "Device Utilization", with Sharpsight closed), so they're slower than an idle
+M4 Pro would be. Treat them as upper bounds.
+
+**The luma networks** (denoise, motion deblur, skin texture; `luma.rs` and `luma.metal`)
+use the same layers as the upscalers. One 1080p frame, median of 30 (`cargo test -p
+sharpsight-metal --release -- --ignored luma_speed`): denoise and deblur 19.15 ms each (at
+half size, from three frames), skin texture 14.28 ms. One of them fits 24 fps video with
+the conversion; two together don't at 1080p.
+
+**The deinterlacer** (`deint.rs`, `deint.metal`) is the CUDA kernels ported line for
+line; the networks' weights are the same CUDA headers, compiled into the Metal library
+after `#define __constant__ constant`. Warp votes became `simd_sum` and a threadgroup
+sum; the 64-bit frame difference is two 32-bit atomics with the carry added by hand
+(Metal has no 64-bit atomic add). GPU time a field, all three planes, noise input so every
+pixel counts as moving (the worst case):
+
+| Mode | 720×480 | 1920×1080 |
+|---|---|---|
+| Edge search | 1.09 ms | 5.9 |
+| Learned, one field | 1.48 | 8.1 |
+| Temporal with motion search (the default) | 3.44 | 19.6 |
+| Measurements, a picture | 0.07 | 0.33 |
+
+So 480i is cheap and 1080i's default is over the 16.7 ms a field has at 59.94. With the
+weights' loads removed it still took 10.6 ms; the fix is the two networks on SIMD group
+matrices, as the upscaler's layers are. Two lessons: fully unrolling the networks' loops
+over their inputs (as the CUDA source does) made Metal 13 times slower, from register
+spills; unroll the hidden units' loops only. And VideoToolbox won't decode interlaced
+H.264, so those clips decode on the CPU.
+
+**Decoding with VideoToolbox.** FFmpeg's `videotoolbox` device decodes to CVPixelBuffers,
+which are mapped (`av_hwframe_map`, falling back to a copy) and read from shared memory as
+any CPU frame is: on Apple's chips there's no copy across a bus to save, so the pictures
+aren't handed to Metal as textures. H.264 comes as NV12, 10-bit HEVC as P010 (the samples
+in the top bits). Decoding alone (`cargo run -p sharpsight-media --release --example
+probe`), on generated clips:
+
+| Clip | VideoToolbox | CPU (all cores) |
+|---|---|---|
+| 1080p H.264 | 236 fps | 2447 |
+| 1080p 10-bit HEVC | 750 | 502 |
+| 1080p H.264 with heavy grain (CRF 18) | 66 | 238 |
+| 4K PQ HEVC | 335 | 440 |
+
+So the CPU is faster at H.264 and VideoToolbox at HEVC, but both are far beyond real time,
+and VideoToolbox leaves the CPU free. The player uses it for everything it can decode. 4K
+PQ HEVC then played at 24.1 of 24 fps with 11.1 ms of GPU time a frame (9.9 converting and
+tone-mapping).
+
+**The HDR measure** (`measure_pq` in convert.metal) finds each frame's brightest signal
+from 8x8 blocks, sampling every other pixel, with `simd_max` and one atomic max a SIMD
+group (floats compared as their bits, which orders positive floats). A generated mid-grey
+PQ clip measured 0.5023, which is 94 nits, as it should be.
+
+**Our own frame generation** (`interp.rs`, `interp.metal`) replaces NVIDIA's optical flow
+hardware with a pyramid search: 8x8 patches, inverse-compositional Gauss-Newton (Lucas and
+Kanade's method with the template's gradients worked out once) on mean-normalised
+patches, starting from the coarser level's flow doubled; then a dense field, each pixel
+weighting the patches over it by how well they matched. The in-between frames are made
+by the CUDA build's blend, ported. Flow both ways for one 1080p pair, and how far off a
+known move it was (value-noise test scene, `flow_finds_known_motion`):
+
+| Effort | Finest level, patch step, iterations | ms (both ways) | Error |
+|---|---|---|---|
+| Low | half size, 4, 6 | 0.7 to 0.9 | |
+| Medium | full, 4, 8 | 1.6 to 1.9 | 0.03 to 0.10 px for moves up to (−41, 12.5) |
+| High | full, 2, 12 | 3.3 to 3.7 | |
+
+NVIDIA's hardware was 0.02 to 0.19 px off on the same kind of test. In the player, 24 fps
+video at 60 Hz showed about 51 pictures a second with about 9 ms of GPU time a frame. It
+dropped about 10 a second, but so did the same video at 60 fps with frame generation off,
+on an offscreen window with the GPU busy elsewhere; whether a real window on an idle GPU
+drops any isn't checked yet.
+
+Lessons:
+
+- **Metal pads a nested struct to its own alignment.** A struct of arguments holding a
+  struct with pointers is padded to 8 bytes after the inner struct, and the Rust side has
+  to pad the same (`Args::end_struct`). Before that the in-between frames were wrong by
+  125 codes; after, exactly halfway.
+- **Don't test flow on a repeating pattern.** A test scene of stripes failed at large
+  moves because a shift by one period matches as well as the true one: the scene was
+  wrong, not the search. Value noise has one right answer.
+- **On Apple's chips, map the decoder's frames, don't upload them.** The memory is shared,
+  so mapping a CVPixelBuffer costs little: at 4K the player's upload stage was 1.3 ms.
+- **Check the GPU's idle before timing,** with `ioreg -r -d 1 -c IOAccelerator` ("Device
+  Utilization %"). Another program's work doesn't show up in Metal's own timings except as
+  slower kernels.
+
 ## Open questions
 
 The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
@@ -927,6 +1019,9 @@ The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
 - **The upscaler at 1080p on Macs.** With Winograd layers Normal just fits 24 fps on an M4
   Pro; Ultra needs half the work again (above): a narrower network, F(4x4, 3x3), or Metal
   4's tensor API on M5. Why Winograd gains so little on 32-wide layers is open.
+- **Dropped frames on Macs.** About 10 a second at 48 and 60 Hz, with or without frame
+  generation, on an offscreen window with the GPU busy elsewhere. Needs a check in a real
+  window on an idle GPU.
 - **Real footage for scoring.** Everything here is made from clean frames, so there's
   ground truth. Checking on real phone and streaming video would need a different kind of
   scoring, such as no-reference measures or people's judgement.

@@ -2751,6 +2751,9 @@ pub struct Screenshot {
     /// Motion deblur, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     motion_deblur: f32,
+    /// Steady shaky video, 0 to 1.
+    #[arg(long, default_value_t = 0.0)]
+    steady: f32,
     /// Film grain, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     grain: f32,
@@ -2868,6 +2871,7 @@ pub fn screenshot(a: Screenshot) -> Result<()> {
     settings.enhance.skin = a.skin;
     settings.enhance.denoise = a.denoise;
     settings.enhance.motion_deblur = a.motion_deblur;
+    settings.enhance.steady = a.steady;
     settings.enhance.grain = a.grain;
     settings.enhance.upscale.recover = a.recover;
     settings.enhance.chroma_from_luma = !a.no_cfl;
