@@ -916,9 +916,9 @@ is untried.
 
 ### The rest of the player on Metal (measured)
 
-These were timed while another program kept the Mac's GPU 48 to 89% busy (Activity
-Monitor's "Device Utilization", with Sharpsight closed), so they're slower than an idle
-M4 Pro would be. Treat them as upper bounds.
+Most of these were timed while macOS's own work (the locked screen's moving Aerial
+wallpaper and photo analysis) kept the GPU 30 to 96% busy at times, so they're upper
+bounds; the deinterlacer's were timed with it idle.
 
 **The luma networks** (denoise, motion deblur, skin texture; `luma.rs` and `luma.metal`)
 use the same layers as the upscalers. One 1080p frame, median of 30 (`cargo test -p
@@ -930,22 +930,59 @@ the conversion; two together don't at 1080p.
 line; the networks' weights are the same CUDA headers, compiled into the Metal library
 after `#define __constant__ constant`. Warp votes became `simd_sum` and a threadgroup
 sum; the 64-bit frame difference is two 32-bit atomics with the carry added by hand
-(Metal has no 64-bit atomic add). GPU time a field, all three planes, noise input so every
-pixel counts as moving (the worst case):
+(Metal has no 64-bit atomic add). Fully unrolling the networks' loops over their inputs, as
+the CUDA source does, made Metal 13 times slower (register spills), so only the loops over
+hidden units are unrolled. VideoToolbox won't decode interlaced H.264, so those clips
+decode on the CPU.
+
+GPU time a field, all three planes, noise input so every pixel counts as moving (the worst
+case; `cargo test -p sharpsight-metal --release -- --ignored deint::tests::speed`):
 
 | Mode | 720×480 | 1920×1080 |
 |---|---|---|
 | Edge search | 1.09 ms | 5.9 |
-| Learned, one field | 1.48 | 8.1 |
-| Temporal with motion search (the default) | 3.44 | 19.6 |
+| Learned, one field | 1.47 | 8.1 |
+| Temporal with motion search, as ported (a thread a sample) | 3.36 | 19.1 |
+| Temporal with motion search, on matrices (kept) | 2.34 | 13.3 |
+| of which the motion search | 0.44 | 2.6 |
+| of which the chroma planes (edge search) | 0.41 | 2.0 |
 | Measurements, a picture | 0.07 | 0.33 |
 
-So 480i is cheap and 1080i's default is over the 16.7 ms a field has at 59.94. With the
-weights' loads removed it still took 10.6 ms; the fix is the two networks on SIMD group
-matrices, as the upscaler's layers are. Two lessons: fully unrolling the networks' loops
-over their inputs (as the CUDA source does) made Metal 13 times slower, from register
-spills; unroll the hidden units' loops only. And VideoToolbox won't decode interlaced
-H.264, so those clips decode on the CPU.
+At 59.94 fields a second a field has 16.7 ms, which the port missed at 1080i and the
+matrix version makes. The temporal network's first layer is 182 inputs into 48 sums a pixel
+(a gate's 32 hidden units and 16 experts' predictions), so for a group of pixels it's a
+matrix product, run on the SIMD group matrices as the upscaler's layers are (`bwdif_t`;
+within one 8-bit code of the port on 99% of samples, `bwdif_t_matches_bwdif`). How it got
+there, at 1080i:
+
+| Version | ms a field |
+|---|---|
+| The port: a thread a sample, float sums, weights from constant memory | 19.6 |
+| 32 pixels a SIMD group, all their inputs in threadgroup memory first | 24.4 |
+| 32 pixels, 8 inputs at a time, all 32 pixels' sums in registers | 41 |
+| 16 pixels a SIMD group, 8 inputs at a time, each lane reading its own | 19.3 |
+| The 16 pixels' rows read into threadgroup memory once, inputs made from them | 15.8 |
+| Each input's place in those rows looked up, not worked out | 13.8 |
+| The motion search's half samples made once, not in its inner loop | 13.3 |
+
+Taking parts out of the 19.3 version showed the products at about 6.6 ms (the network's 18
+GFLOP a field at the matrix units' 4 TFLOPS would be 4.6) and the inputs' gathering at
+about 6: the products weren't the problem. Lessons:
+
+- **Threadgroup memory limits how many SIMD groups run at once.** 23.5 KB a threadgroup
+  left too few to hide the device reads, and the gathering ran three times slower than in
+  the thread-a-sample kernel.
+- **24 matrices of float sums spill, again** (as in the upscaler): 16 pixels (12 matrices)
+  is the most a SIMD group can keep.
+- **A dead-code trap when timing.** Taking the products out let the compiler drop the
+  inputs' gathering too (nothing read the tile), so that measurement meant nothing.
+- **Neighbouring pixels share their inputs.** A SIMD group's 16 samples are one 16x16
+  block's, so they share a motion vector and their windows overlap: about 500 samples
+  read once serve 16 × 182 inputs.
+- **Integer division costs.** Working out each input's place from its index (divisions by
+  constants) took 2 ms of 15.8; a 184-entry table in threadgroup memory removed it.
+- Bigger steps (16 to 64 inputs between barriers) were slower, and 1 to 4 SIMD groups a
+  threadgroup made no difference.
 
 **Decoding with VideoToolbox.** FFmpeg's `videotoolbox` device decodes to CVPixelBuffers,
 which are mapped (`av_hwframe_map`, falling back to a copy) and read from shared memory as
@@ -1020,8 +1057,9 @@ The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
   Pro; Ultra needs half the work again (above): a narrower network, F(4x4, 3x3), or Metal
   4's tensor API on M5. Why Winograd gains so little on 32-wide layers is open.
 - **Dropped frames on Macs.** About 10 a second at 48 and 60 Hz, with or without frame
-  generation, on an offscreen window with the GPU busy elsewhere. Needs a check in a real
-  window on an idle GPU.
+  generation, but only measured on an offscreen window. A real window needs the screen
+  unlocked to say anything. (The GPU load seen while Sharpsight was closed was macOS's own:
+  the lock screen's moving Aerial wallpaper and photo analysis.)
 - **Real footage for scoring.** Everything here is made from clean frames, so there's
   ground truth. Checking on real phone and streaming video would need a different kind of
   scoring, such as no-reference measures or people's judgement.

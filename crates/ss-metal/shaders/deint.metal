@@ -406,6 +406,244 @@ kernel void bwdif(constant Field& f [[buffer(0)]], uint2 gid [[thread_position_i
     else ((device ushort*)orow)[x] = (ushort)v;
 }
 
+// The temporal network on the GPU's 8x8 matrices, for `bwdif_t`. The network's first layer is
+// the same 182 inputs into 48 sums a pixel (the gate's 32 hidden units, then the 16 experts'
+// predictions), so 16 pixels' inputs make a 16 x 184 matrix (the inputs padded to 8s) and the
+// layer is its product with a 184 x 48 one. The gate's second layer and the softmax stay a
+// thread's own, as in `learned_t`, which this must match (bwdif_t_matches_bwdif tests it).
+#define NNT_K 184
+#define NNT_O (NNT_HIDDEN + NNT_EXPERTS)
+// SIMD groups a threadgroup, each 16 samples of a row (1, 2 or 4 made no difference).
+#ifndef NNT_GROUPS
+#define NNT_GROUPS 2
+#endif
+
+// The first layer's weights as a 184 x 48 matrix of half floats (rows past the inputs zero),
+// and its biases as 8 rows of 48 floats (each row the same: the sums start from them). Run
+// once, NNT_K * NNT_O threads.
+struct NntPack {
+    device half* w;
+    device float* bias;
+};
+
+kernel void nnt_pack(constant NntPack& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= NNT_K * NNT_O) return;
+    int row = i / NNT_O, col = i % NNT_O;
+    float w = 0.0f;
+    if (row < NNT_INPUTS)
+        w = col < NNT_HIDDEN ? nnt_g1_weight[row * NNT_HIDDEN + col] : nnt_pred_weight[row * NNT_EXPERTS + col - NNT_HIDDEN];
+    p.w[i] = half(w);
+    if (i < 8 * NNT_O) p.bias[i] = col < NNT_HIDDEN ? nnt_g1_bias[col] : nnt_pred_bias[col - NNT_HIDDEN];
+}
+
+// A SIMD group's 16 samples are one 16x16 block's, so they share a motion vector, and their
+// inputs come from a few short rows (`learned_t`'s windows, 15 samples wider): these, raw, in
+// threadgroup memory, read once. Pixel `px`'s input `i` is at `nnt_offset(i) + px`.
+#define NNT_SW (16 + NNT_SCOLS - 1)
+#define NNT_TW (16 + NNT_TCOLS - 1)
+#define NNT_ZW (16 + NNT_ZCOLS - 1)
+#define NNT_QW (16 + NNT_QCOLS - 1)
+#define NNT_T0 (NNT_SROWS * NNT_SW)
+#define NNT_Z0 (NNT_T0 + 2 * NNT_TROWS * NNT_TW)
+#define NNT_Q0 (NNT_Z0 + 2 * NNT_ZROWS * NNT_ZW)
+#define NNT_STRIP (NNT_Q0 + 2 * NNT_QROWS * NNT_QW)
+
+// Where input `i`'s row starts (in `learned_t`'s order: the field's own window, then the
+// fields either side moved along the motion, unmoved, and the frames either side moved twice
+// as far; each earlier one first).
+static inline int nnt_offset(int i) {
+    const int S = NNT_SROWS * NNT_SCOLS, T = NNT_TROWS * NNT_TCOLS, Z = NNT_ZROWS * NNT_ZCOLS, Q = NNT_QROWS * NNT_QCOLS;
+    if (i < S) return (i / NNT_SCOLS) * NNT_SW + i % NNT_SCOLS;
+    i -= S;
+    if (i < 2 * T) return NNT_T0 + (i / T) * NNT_TROWS * NNT_TW + (i % T / NNT_TCOLS) * NNT_TW + i % NNT_TCOLS;
+    i -= 2 * T;
+    if (i < 2 * Z) return NNT_Z0 + (i / Z) * NNT_ZROWS * NNT_ZW + (i % Z / NNT_ZCOLS) * NNT_ZW + i % NNT_ZCOLS;
+    i -= 2 * Z;
+    if (i < 2 * Q) return NNT_Q0 + (i / Q) * NNT_QROWS * NNT_QW + (i % Q / NNT_QCOLS) * NNT_QW + i % NNT_QCOLS;
+    return 0;  // the padding (its weights are zero)
+}
+
+// The rows for the 16 samples from `x0` on row `y`, moved by (dx, dy), into `strip`, the
+// SIMD group's 32 lanes sharing the reads.
+static void nnt_strip(constant Field& f, int x0, int y, int dx, int dy, device const uchar* prev2,
+                      device const uchar* next2, threadgroup float* strip, int lane) {
+    int h = f.height, p = f.pitch, b = f.bytes, w = f.width;
+    for (int k = lane; k < NNT_T0; k += 32) {
+        int r = k / NNT_SW, j = k % NNT_SW;
+        strip[k] = at(f.cur, p, b, clampi(x0 - NNT_SCOLS / 2 + j, 0, w - 1), keep_in(y + 2 * r - NNT_SROWS + 1, h));
+    }
+    for (int k = lane; k < NNT_Z0 - NNT_T0; k += 32) {
+        bool later = k >= NNT_TROWS * NNT_TW;
+        int kk = later ? k - NNT_TROWS * NNT_TW : k, r = kk / NNT_TW, j = kk % NNT_TW;
+        int sx = later ? dx : -dx, sy = later ? dy : -dy;
+        strip[NNT_T0 + k] = half_at(later ? next2 : prev2, p, b, w, 2 * (x0 - NNT_TCOLS / 2 + j) + sx,
+                                    keep_in(y + sy + 2 * (r - NNT_TROWS / 2), h));
+    }
+    for (int k = lane; k < NNT_Q0 - NNT_Z0; k += 32) {
+        bool later = k >= NNT_ZROWS * NNT_ZW;
+        int kk = later ? k - NNT_ZROWS * NNT_ZW : k, r = kk / NNT_ZW, j = kk % NNT_ZW;
+        strip[NNT_Z0 + k] = at(later ? next2 : prev2, p, b, clampi(x0 - NNT_ZCOLS / 2 + j, 0, w - 1),
+                               keep_in(y + 2 * (r - NNT_ZROWS / 2), h));
+    }
+    for (int k = lane; k < NNT_STRIP - NNT_Q0; k += 32) {
+        bool later = k >= NNT_QROWS * NNT_QW;
+        int kk = later ? k - NNT_QROWS * NNT_QW : k, r = kk / NNT_QW, j = kk % NNT_QW;
+        int sx = later ? dx : -dx, sy = later ? dy : -dy;
+        strip[NNT_Q0 + k] = at(later ? f.next : f.prev, p, b, clampi(x0 + sx - NNT_QCOLS / 2 + j, 0, w - 1),
+                               keep_in(y + 2 * sy + 2 * r - 1, h));
+    }
+}
+
+// `bwdif` with motion and the temporal network (learned 3, vectors given), a SIMD group to 16
+// samples of a row pair: what moves is filled in by the network, the rest from the fields
+// either side, as `bwdif` does.
+//
+// The network's first layer is a matrix product: 16 pixels' 184 inputs (`learned_t`'s 182,
+// padded) by the 184 x 48 weights (`nnt_pack`). The inputs are made from the rows read once
+// (`nnt_strip`). Each step the 32 lanes make 8 inputs of the 16 pixels (two lanes a pixel,
+// four inputs each) into a small tile, and they're multiplied in at once, so the sums (16 x 48
+// floats, 12 matrices) stay in registers and threadgroup memory stays small.
+//
+// Tried and no faster than `learned_t` (19.6 ms a 1080i field, all moving): all 32 pixels'
+// inputs in threadgroup memory first (24.4 ms: 23.5 KB a threadgroup leaves too few SIMD
+// groups at once to hide the reads); 32 pixels' sums in registers (41 ms: 24 matrices spill);
+// 16 pixels each reading its own inputs (19.3 ms). Reading the rows once took it to 15.8, and
+// looking up each input's place to 13.8 (13.3 with the faster motion search).
+struct FieldT {
+    Field f;
+    device const half* w;
+    device const float* bias;
+};
+
+kernel void bwdif_t(constant FieldT& t [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constant Field& f = t.f;
+    threadgroup half tiles[NNT_GROUPS][16 * 8];
+    threadgroup float strips[NNT_GROUPS][NNT_STRIP];
+    threadgroup ushort offsets[NNT_GROUPS][NNT_K];
+    threadgroup float sums[NNT_GROUPS][8 * NNT_O];
+    int px = lane & 15, part = lane >> 4;
+    int x = (int(tg.x) * NNT_GROUPS + sg) * 16 + px, pair = tg.y;
+    int kept = 2 * pair + f.parity, y = 2 * pair + 1 - f.parity;
+    bool inside = x < f.width;
+    if (part == 0 && inside && kept < f.height) {
+        device uchar* krow = f.out + (long)kept * f.pitch;
+        device const uchar* crow = f.cur + (long)kept * f.pitch;
+        if (f.bytes == 1) krow[x] = crow[x];
+        else ((device ushort*)krow)[x] = ((device const ushort*)crow)[x];
+    }
+    bool fill = inside && y < f.height, moving = false;
+    int h = f.height, p = f.pitch, b = f.bytes, w = f.width;
+    int dx = 0, dy = 0;
+    device const uchar* prev2 = f.first ? f.prev : f.cur;
+    device const uchar* next2 = f.first ? f.cur : f.next;
+    float v = 0.0f;
+    if (fill) {
+        device const int* mv = t.f.vectors + 4 * ((y >> 4) * f.vstride + (x >> 4));
+        dx = mv[0];
+        dy = mv[1];
+        int x2p = clampi(x - dx, 0, w - 1), x2n = clampi(x + dx, 0, w - 1);
+        int ym1 = keep_in(y - 1, h), yp1 = keep_in(y + 1, h);
+        int y1p = keep_in(y - dy, h), y1n = keep_in(y + dy, h);
+        int y2pm1 = keep_in(y - 2 * dy - 1, h), y2pp1 = keep_in(y - 2 * dy + 1, h);
+        int y2nm1 = keep_in(y + 2 * dy - 1, h), y2np1 = keep_in(y + 2 * dy + 1, h);
+        float c = at(f.cur, p, b, x, ym1), e = at(f.cur, p, b, x, yp1);
+        float p0 = half_at(prev2, p, b, w, 2 * x - dx, y1p), n0 = half_at(next2, p, b, w, 2 * x + dx, y1n);
+        float td0 = fabs(p0 - n0);
+        float td1 = (fabs(at(f.prev, p, b, x2p, y2pm1) - c) + fabs(at(f.prev, p, b, x2p, y2pp1) - e)) * 0.5f;
+        float td2 = (fabs(at(f.next, p, b, x2n, y2nm1) - c) + fabs(at(f.next, p, b, x2n, y2np1) - e)) * 0.5f;
+        v = (p0 + n0) * 0.5f;
+        moving = fmax(td0 * 0.5f, fmax(td1, td2)) != 0.0f;
+    }
+    if (simd_any(moving)) {
+        // The block's motion (the same as each moving lane's), and the rows read once.
+        threadgroup float* strip = strips[sg];
+        int x0 = x - px;
+        device const int* mv = t.f.vectors + 4 * ((y >> 4) * f.vstride + (x0 >> 4));
+        int bdx = y < h ? mv[0] : 0, bdy = y < h ? mv[1] : 0;
+        nnt_strip(f, x0, y, bdx, bdy, prev2, next2, strip, lane);
+        // Each input's place, looked up (working it out each time was 14% slower at 1080i).
+        for (int k = lane; k < NNT_K; k += 32) offsets[sg][k] = nnt_offset(k);
+        threadgroup half* tile = tiles[sg];
+        simdgroup_float8x8 acc[2][NNT_O / 8];
+#pragma unroll
+        for (int n = 0; n < NNT_O / 8; n++) {
+            simdgroup_load(acc[0][n], t.bias + n * 8, NNT_O);
+            acc[1][n] = acc[0][n];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        // The window's mean and contrast, half of it each lane of the pair, shared.
+        float unit = 255.0f / f.maxv;
+        float sum = 0.0f, sq = 0.0f;
+        for (int r = part * (NNT_SROWS / 2); r < (part + 1) * (NNT_SROWS / 2); r++) {
+#pragma unroll
+            for (int c = 0; c < NNT_SCOLS; c++) {
+                float s = strip[r * NNT_SW + px + c] * unit;
+                sum += s;
+                sq += s * s;
+            }
+        }
+        sum += simd_shuffle_xor(sum, 16);
+        sq += simd_shuffle_xor(sq, 16);
+        const float n = NNT_SROWS * NNT_SCOLS;
+        float mean = sum / n;
+        float sd = sqrt(fmax(sq / n - mean * mean, 0.0f) + 1.0f), inv = 1.0f / sd;
+        // 8 inputs a step. (16, 32 and 64, the inputs padded to 192, were 2%, 16% and 29%
+        // slower at 1080i.)
+        for (int k0 = 0; k0 < NNT_K; k0 += 8) {
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                int i = k0 + part * 4 + q;
+                tile[px * 8 + part * 4 + q] = half((strip[offsets[sg][i] + px] * unit - mean) * inv);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_half8x8 a0, a1;
+            simdgroup_load(a0, tile, 8);
+            simdgroup_load(a1, tile + 64, 8);
+#pragma unroll
+            for (int m = 0; m < NNT_O / 8; m++) {
+                simdgroup_half8x8 wb;
+                simdgroup_load(wb, t.w + k0 * NNT_O + m * 8, NNT_O);
+                simdgroup_multiply_accumulate(acc[0][m], a0, wb, acc[0][m]);
+                simdgroup_multiply_accumulate(acc[1][m], a1, wb, acc[1][m]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // Each 8 pixels' sums through threadgroup memory to their lanes, for the gate.
+        for (int j = 0; j < 2; j++) {
+#pragma unroll
+            for (int m = 0; m < NNT_O / 8; m++) simdgroup_store(acc[j][m], sums[sg] + m * 8, NNT_O);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (moving && part == 0 && (px >> 3) == j) {
+                threadgroup const float* s = sums[sg] + (px & 7) * NNT_O;
+                float gate[NNT_EXPERTS], top = -1e30f;
+#pragma unroll
+                for (int k = 0; k < NNT_EXPERTS; k++) {
+                    float g = nnt_g2_bias[k];
+#pragma unroll
+                    for (int jj = 0; jj < NNT_HIDDEN; jj++) g += fmax(s[jj], 0.0f) * nnt_g2_weight[jj * NNT_EXPERTS + k];
+                    gate[k] = g;
+                    top = fmax(top, g);
+                }
+                float num = 0.0f, den = 0.0f;
+#pragma unroll
+                for (int k = 0; k < NNT_EXPERTS; k++) {
+                    float e = exp(gate[k] - top);
+                    num += e * s[NNT_HIDDEN + k];
+                    den += e;
+                }
+                v = (mean + sd * (num / den)) / unit;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (!fill || part) return;
+    device uchar* orow = f.out + (long)y * f.pitch;
+    v = fmin(fmax(v + 0.5f, 0.0f), (float)f.maxv);
+    if (f.bytes == 1) orow[x] = (uchar)v;
+    else ((device ushort*)orow)[x] = (ushort)v;
+}
+
 // A plane woven from two frames' fields: even rows from `top`, odd from `bottom` (both at the
 // same pitch); and where the measurement goes (CUDA passes `out` as a second argument).
 struct Weave {
@@ -483,8 +721,10 @@ kernel void mc_search(constant Field& f [[buffer(0)]], uint2 tg [[threadgroup_po
                       ushort t [[thread_index_in_threadgroup]]) {
     threadgroup int cost[256];
     threadgroup int which[256];
-    threadgroup float wa[16][50];
-    threadgroup float wb[16][50];
+    // The rows at every half sample (deint.cu works the half samples out in the search's
+    // inner loop; the same sums, made once: the search took 3.08 ms at 1080i, then 2.59).
+    threadgroup float wa[16][97];
+    threadgroup float wb[16][97];
     int bx = tg.x * 16, by = tg.y * 16;
     device const uchar* a = f.first ? f.prev : f.cur;
     device const uchar* b = f.first ? f.cur : f.next;
@@ -494,8 +734,14 @@ kernel void mc_search(constant Field& f [[buffer(0)]], uint2 tg [[threadgroup_po
     for (int i = t; i < 16 * 49; i += 256) {
         int r = i / 49, col = i % 49;
         int yy = keep_in(y0 + 2 * r, h), xx = clampi(x0 + col, 0, w - 1);
-        wa[r][col] = at(a, p, bytes, xx, yy);
-        wb[r][col] = at(b, p, bytes, xx, yy);
+        wa[r][2 * col] = at(a, p, bytes, xx, yy);
+        wb[r][2 * col] = at(b, p, bytes, xx, yy);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = t; i < 16 * 48; i += 256) {
+        int r = i / 48, col = 2 * (i % 48) + 1;
+        wa[r][col] = 0.5f * (wa[r][col - 1] + wa[r][col + 1]);
+        wb[r][col] = 0.5f * (wb[r][col - 1] + wb[r][col + 1]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     int best_cost = 0x7fffffff, best = 0;
@@ -508,9 +754,7 @@ kernel void mc_search(constant Field& f [[buffer(0)]], uint2 tg [[threadgroup_po
             int ra = j + 4 - dy / 2, rb = j + 4 + dy / 2;
             for (int i = 0; i < cols; i++) {
                 int ha = 2 * (i + 16) - dx, hb = 2 * (i + 16) + dx;
-                float va = (ha & 1) ? 0.5f * (wa[ra][ha >> 1] + wa[ra][(ha >> 1) + 1]) : wa[ra][ha >> 1];
-                float vb = (hb & 1) ? 0.5f * (wb[rb][hb >> 1] + wb[rb][(hb >> 1) + 1]) : wb[rb][hb >> 1];
-                sad += fabs(va - vb);
+                sad += fabs(wa[ra][ha] - wb[rb][hb]);
             }
         }
         if (bytes == 2) sad *= (1.0f / 256.0f);

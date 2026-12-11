@@ -233,10 +233,9 @@ its CPU version and the player's numbers say what each costs on an M4 Pro.
 
 **Progress:** denoise, motion deblur and skin texture run on Metal (at 1080p 19.2, 19.2
 and 14.3 ms a frame on a busy M4 Pro), as do Steady shaky video and the colour-edge pass.
-The deinterlacer and inverse telecine run on Metal too (its kernels ported line for line).
-Left: at 1080i its default temporal network takes about 20 ms a field where everything
-moves, more than the 16.7 a field has; it needs SIMD group matrices, as the upscaler's
-layers have.
+The deinterlacer and inverse telecine run on Metal too, the temporal network on SIMD
+group matrices: 13.3 ms a 1080i field with everything moving, inside the 16.7 a field
+has (the straight port took 19.6).
 
 ### C2. VideoToolbox and the rest of the player (M)
 
@@ -248,9 +247,9 @@ on a Mac that never had the tools installed.
 
 **Progress:** VideoToolbox decoding (4K PQ HEVC plays at 24.1 of 24 fps), the HDR measure,
 thumbnails, and frame generation from our own optical flow (a pyramid search on the GPU,
-0.03 to 0.10 px off, 1.6 to 1.9 ms both ways at 1080p on Medium) are done. Subtitles
-look for libass in Homebrew's and MacPorts' folders and the app's own; not yet tried on a
-Mac with libass. The signed .app is left for later.
+0.03 to 0.10 px off, 1.6 to 1.9 ms both ways at 1080p on Medium) are done. Styled
+subtitles work with Homebrew's libass (also looked for in MacPorts' folders and the
+app's own), fonts from Core Text. The signed .app is left for later.
 
 ### C3. The networks on M5's matrix units, Metal 4's tensor API (M to L), the 1080p and 4K answer
 

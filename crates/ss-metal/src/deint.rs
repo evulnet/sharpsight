@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow};
 
-use crate::{Args, Batch, Buffer, Metal, Pipeline, Use};
+use crate::{Args, Batch, Buffer, Metal, Pipeline, Use, tuned};
 
 /// A plane's shape: samples a row (twice the chroma width for interleaved chroma), rows,
 /// bytes a sample (1, or 2 for more than 8 bits), and bytes a row in memory.
@@ -60,6 +60,11 @@ pub const DIFF_BYTES: usize = 16;
 
 pub struct Deint {
     bwdif: Pipeline,
+    /// `bwdif` with motion and the temporal network, on the GPU's matrices, and that
+    /// network's first layer as they take it (`nnt_pack`).
+    bwdif_t: Pipeline,
+    nnt_weights: Buffer,
+    nnt_bias: Buffer,
     mc_search: Pipeline,
     comb: Pipeline,
     frame_diff: Pipeline,
@@ -130,8 +135,20 @@ impl Deint {
 
     fn load() -> Result<Self> {
         let m = Metal::get()?;
+        // NNT_K x NNT_O half floats, and 8 rows of NNT_O floats (deint.metal).
+        let (k, o) = (184usize, 48usize);
+        let nnt_weights = m.buffer(k * o * 2)?;
+        let nnt_bias = m.buffer(8 * o * 4)?;
+        let mut batch = m.batch()?;
+        let a = Args::new().ptr(&nnt_weights).ptr(&nnt_bias).done();
+        let uses = [(&nnt_weights, Use::Write), (&nnt_bias, Use::Write)];
+        batch.dispatch(&m.pipeline("nnt_pack")?, &a, (k * o) as u32, 1, &uses);
+        batch.finish()?;
         Ok(Self {
             bwdif: m.pipeline("bwdif")?,
+            bwdif_t: m.pipeline("bwdif_t")?,
+            nnt_weights,
+            nnt_bias,
             mc_search: m.pipeline("mc_search")?,
             comb: m.pipeline("comb")?,
             frame_diff: m.pipeline("frame_diff")?,
@@ -161,12 +178,43 @@ impl Deint {
         edge_step: u32,
         learned: u32,
     ) {
+        // SHARPSIGHT_METAL_TUNE="NNT_SCALAR=1": the temporal network a thread a sample, as
+        // deint.cu has it.
+        let matrices = tuned("NNT_SCALAR").is_none();
+        self.fill(batch, shape, [prev, cur, next, out], keep, first, motion, edge_step, learned, matrices);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &self,
+        batch: &mut Batch,
+        shape: Shape,
+        [prev, cur, next, out]: [&Buffer; 4],
+        keep: Parity,
+        first: bool,
+        motion: Option<Motion>,
+        edge_step: u32,
+        learned: u32,
+        matrices: bool,
+    ) {
         let maxv = if shape.bytes == 1 { 255 } else { 65535 };
         let a =
             field_args(shape, prev, cur, next, Some(out), keep, first, maxv, edge_step as i32, motion, learned as i32);
         let mut uses = vec![(prev, Use::Read), (cur, Use::Read), (next, Use::Read), (out, Use::Write)];
         if let Some(m) = motion {
             uses.push((m.buffer, Use::Read));
+        }
+        // The temporal network, with motion: a SIMD group to 16 samples of a pair of rows,
+        // NNT_GROUPS (2) a threadgroup.
+        if learned == 3 && motion.is_some() && matrices {
+            let mut a = a;
+            a.extend_from_slice(&self.nnt_weights.address().to_ne_bytes());
+            a.extend_from_slice(&self.nnt_bias.address().to_ne_bytes());
+            uses.extend([(&self.nnt_weights, Use::Read), (&self.nnt_bias, Use::Read)]);
+            let groups = tuned("NNT_GROUPS").unwrap_or(2);
+            let grid = (shape.width.div_ceil(16 * groups), shape.height.div_ceil(2));
+            batch.dispatch_groups(&self.bwdif_t, &a, grid, (32 * groups, 1), &uses);
+            return;
         }
         // A thread to a pair of rows.
         batch.dispatch(&self.bwdif, &a, shape.width, shape.height.div_ceil(2), &uses);
@@ -268,6 +316,45 @@ mod tests {
         let s = shape(4, 4);
         assert_eq!(field_args(s, &b, &b, &b, None, Parity::Top, true, 255, 1, None, 0).len(), 5 * 8 + 10 * 4);
         assert_eq!(weave_args(s, &b, &b, 0, 9, &b, 0).len(), 3 * 8 + 6 * 4);
+    }
+
+    /// The temporal network on matrices (`bwdif_t`, half float inputs) against a thread a
+    /// sample in floats (`bwdif`, deint.cu's way), on moving detail, at a size that isn't a
+    /// whole number of SIMD groups.
+    #[test]
+    fn bwdif_t_matches_bwdif() {
+        let m = Metal::get().expect("Metal");
+        let d = Deint::get().expect("kernels");
+        let (w, h) = (150u32, 71u32);
+        let scene = |t: u32| {
+            move |x: u32, y: u32| {
+                let (x, y) = (x + 3 * t, y + t);
+                let n = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) >> 9;
+                (still(x, y) as u32 / 2 + (n % 90)) as u8
+            }
+        };
+        let (p, c, n) = (plane(m, w, h, scene(0)), plane(m, w, h, scene(1)), plane(m, w, h, scene(2)));
+        let mbuf = m.buffer(Motion::size(w, h).1).unwrap();
+        let motion = Motion { buffer: &mbuf, stride: Motion::size(w, h).0 };
+        for keep in [Parity::Top, Parity::Bottom] {
+            for first in [true, false] {
+                let outs = [false, true].map(|matrices| {
+                    let out = m.buffer((w * h) as usize).unwrap();
+                    let mut batch = m.batch().unwrap();
+                    d.mc_search(&mut batch, shape(w, h), &p, &c, &n, keep, first, motion);
+                    d.fill(&mut batch, shape(w, h), [&p, &c, &n, &out], keep, first, Some(motion), 1, 3, matrices);
+                    batch.finish().unwrap();
+                    out
+                });
+                let (a, b) = (outs[0].bytes(), outs[1].bytes());
+                let diffs: Vec<i32> = a.iter().zip(b).map(|(&x, &y)| (x as i32 - y as i32).abs()).collect();
+                let worst = diffs.iter().max().copied().unwrap_or(0);
+                let off = diffs.iter().filter(|&&d| d > 0).count();
+                println!("{keep:?} first {first}: worst {worst}, {off} of {} samples differ", diffs.len());
+                assert!(worst <= 2, "{keep:?} first {first}: worst {worst}");
+                assert!(off * 20 < diffs.len(), "{keep:?} first {first}: {off} differ");
+            }
+        }
     }
 
     #[test]
@@ -402,9 +489,12 @@ mod tests {
             let (p, c, n) = (planes(0), planes(1), planes(2));
             let out = [(w, h), (w / 2, h / 2), (w / 2, h / 2)].map(|(pw, ph)| m.buffer((pw * ph) as usize).unwrap());
             let mbuf = m.buffer(Motion::size(w, h).1).unwrap();
-            for (name, learned, mc) in
-                [("edges", 0, false), ("learned", 1, false), ("motion compensated, temporal", 3, true)]
-            {
+            for (name, learned, mc) in [
+                ("edges", 0, false),
+                ("learned", 1, false),
+                ("motion compensated, temporal", 3, true),
+                ("motion compensated, temporal, the network a thread a sample", 4, true),
+            ] {
                 let mut times = Vec::new();
                 for _ in 0..30 {
                     let mut batch = m.batch().unwrap();
@@ -415,13 +505,32 @@ mod tests {
                         if let Some(mo) = motion {
                             d.mc_search(&mut batch, s, &p[i], &c[i], &n[i], Parity::Top, true, mo);
                         }
-                        let l = if i == 0 { learned } else { 0 };
-                        d.bwdif(&mut batch, s, &p[i], &c[i], &n[i], &out[i], Parity::Top, true, motion, 1, l);
+                        let l = if i == 0 { learned.min(3) } else { 0 };
+                        let planes = [&p[i], &c[i], &n[i], &out[i]];
+                        d.fill(&mut batch, s, planes, Parity::Top, true, motion, 1, l, learned != 4);
                     }
                     times.push(batch.finish().unwrap());
                 }
                 times.sort_by(f32::total_cmp);
                 println!("{w}x{h} {name}: {:.3} ms a field (median of 30)", times[15]);
+            }
+            // The parts: the luma's motion search, and the chroma planes (filled in along edges).
+            let mut times = [Vec::new(), Vec::new()];
+            for _ in 0..30 {
+                let mut batch = m.batch().unwrap();
+                let mo = Motion { buffer: &mbuf, stride: Motion::size(w, h).0 };
+                d.mc_search(&mut batch, shape(w, h), &p[0], &c[0], &n[0], Parity::Top, true, mo);
+                times[0].push(batch.finish().unwrap());
+                let mut batch = m.batch().unwrap();
+                for i in 1..3 {
+                    let s = shape(w / 2, h / 2);
+                    d.bwdif(&mut batch, s, &p[i], &c[i], &n[i], &out[i], Parity::Top, true, None, 1, 0);
+                }
+                times[1].push(batch.finish().unwrap());
+            }
+            for (t, name) in times.iter_mut().zip(["motion search", "chroma planes"]) {
+                t.sort_by(f32::total_cmp);
+                println!("{w}x{h} {name}: {:.3} ms (median of 30)", t[15]);
             }
             let metrics = m.buffer(3 * COMB_BYTES + 3 * DIFF_BYTES).unwrap();
             let mut times = Vec::new();

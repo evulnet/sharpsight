@@ -208,7 +208,13 @@ impl Renderer {
     /// DirectWrite on Windows and fontconfig elsewhere, if this libass has it; otherwise
     /// whatever libass finds.
     fn font_provider(&self) -> c_int {
-        let want = if cfg!(windows) { ffi::font_provider::DIRECTWRITE } else { ffi::font_provider::FONTCONFIG };
+        let want = if cfg!(windows) {
+            ffi::font_provider::DIRECTWRITE
+        } else if cfg!(target_os = "macos") {
+            ffi::font_provider::CORETEXT
+        } else {
+            ffi::font_provider::FONTCONFIG
+        };
         let mut list: *mut c_int = std::ptr::null_mut();
         let mut n = 0usize;
         // SAFETY: out-parameters; the array is malloc'd for us to free.

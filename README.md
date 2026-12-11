@@ -109,10 +109,10 @@ What works so far:
   convolutions made the layers about 1.5 times faster). If a Mac can't keep up, the
   player turns the upscaler off and says why.
 - **Denoise, motion deblur, skin texture, Steady shaky video, the colour-edge pass and
-  deinterlacing** on Metal (1080i with every pixel moving doesn't keep up yet).
+  deinterlacing** on Metal (the GPU keeps up with 1080i to 59.94p).
 - **Frame generation** from Sharpsight's own optical flow, worked out on the GPU.
 
-What's planned: a faster deinterlacer for 1080i; a signed app; then the networks on the
+What's planned: a signed app; then the networks on the
 matrix units in M5's GPU cores (Metal 4's tensor API), which should let Ultra and 4K keep
 up. RTX Video, TrueHDR and NVIDIA's frame generation are NVIDIA's and stay Windows and
 Linux only. The plan is in [docs/roadmap.md](docs/roadmap.md#macs), and what was

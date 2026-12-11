@@ -65,6 +65,7 @@ pub const SHAPING_COMPLEX: c_int = 1;
 pub mod font_provider {
     use std::ffi::c_int;
     pub const AUTODETECT: c_int = 1;
+    pub const CORETEXT: c_int = 2;
     pub const FONTCONFIG: c_int = 3;
     pub const DIRECTWRITE: c_int = 4;
 }
