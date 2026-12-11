@@ -360,6 +360,13 @@ impl Display {
     }
 
     pub fn draw(&mut self, frame: &Frame) -> Result<()> {
+        // egui's textures change even when nothing's drawn (the window not shown yet, say):
+        // a frame's changes are made whatever, or a later one updates a texture never made.
+        for (id, deltas) in &frame.egui_textures.set {
+            for delta in deltas {
+                self.egui.update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
         crate::watch::window(crate::watch::Step::Acquiring);
         let acquiring = std::time::Instant::now();
         self.waited = std::time::Duration::ZERO;
@@ -367,12 +374,19 @@ impl Display {
             None => None,
             Some(surface) => Some(match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    surface.configure(&self.device, &self.config);
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    self.free_textures(frame);
                     return Ok(());
                 }
-                other => anyhow::bail!("the window's surface failed: {other:?}"),
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    surface.configure(&self.device, &self.config);
+                    self.free_textures(frame);
+                    return Ok(());
+                }
+                other => {
+                    self.free_textures(frame);
+                    anyhow::bail!("the window's surface failed: {other:?}")
+                }
             }),
         };
         self.waited = acquiring.elapsed();
@@ -386,11 +400,6 @@ impl Display {
             size_in_pixels: [self.config.width, self.config.height],
             pixels_per_point: frame.pixels_per_point,
         };
-        for (id, deltas) in &frame.egui_textures.set {
-            for delta in deltas {
-                self.egui.update_texture(&self.device, &self.queue, *id, delta);
-            }
-        }
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let extra = self.egui.update_buffers(&self.device, &self.queue, &mut encoder, frame.egui, &screen);
 
@@ -478,10 +487,15 @@ impl Display {
             self.queue.present(t);
         }
         crate::watch::window(crate::watch::Step::Drawing);
+        self.free_textures(frame);
+        Ok(())
+    }
+
+    /// The textures egui's done with, after the frame.
+    fn free_textures(&mut self, frame: &Frame) {
         for id in &frame.egui_textures.free {
             self.egui.free_texture(id);
         }
-        Ok(())
     }
 }
 

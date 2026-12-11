@@ -1025,8 +1025,14 @@ known move it was (value-noise test scene, `flow_finds_known_motion`):
 NVIDIA's hardware was 0.02 to 0.19 px off on the same kind of test. In the player, 24 fps
 video at 60 Hz showed about 51 pictures a second with about 9 ms of GPU time a frame. It
 dropped about 10 a second, but so did the same video at 60 fps with frame generation off,
-on an offscreen window with the GPU busy elsewhere; whether a real window on an idle GPU
-drops any isn't checked yet.
+on an offscreen window with the GPU busy elsewhere. That was the offscreen window: in a
+real window on an unlocked screen, 24 fps 1080p with frame generation (Medium) showed 60.1
+pictures a second at 10.8 ms of GPU time and dropped 2 in 12 s; 60 fps 1080p without it
+dropped none, at 3.2 ms; and 1080i deinterlaced to 59.94p dropped none, at 6.8 ms.
+Measure drops in a real window only. (The first real-window run also found a crash in
+render.rs: egui's new textures were only uploaded after the surface was acquired, so a
+skipped frame lost them and the next delta updated a texture that didn't exist. They're
+now applied before acquiring, and textures to free are freed on the early returns too.)
 
 Lessons:
 
@@ -1056,10 +1062,6 @@ The plan for what to try next, in order, is in [roadmap.md](roadmap.md).
 - **The upscaler at 1080p on Macs.** With Winograd layers Normal just fits 24 fps on an M4
   Pro; Ultra needs half the work again (above): a narrower network, F(4x4, 3x3), or Metal
   4's tensor API on M5. Why Winograd gains so little on 32-wide layers is open.
-- **Dropped frames on Macs.** About 10 a second at 48 and 60 Hz, with or without frame
-  generation, but only measured on an offscreen window. A real window needs the screen
-  unlocked to say anything. (The GPU load seen while Sharpsight was closed was macOS's own:
-  the lock screen's moving Aerial wallpaper and photo analysis.)
 - **Real footage for scoring.** Everything here is made from clean frames, so there's
   ground truth. Checking on real phone and streaming video would need a different kind of
   scoring, such as no-reference measures or people's judgement.
