@@ -213,7 +213,13 @@ pub mod ffmpeg {
             let vi = si.video.clone().context("the video stream has no picture size")?;
             let mut opts = VideoDecoderOptions::default();
             if cfg!(target_os = "macos") {
-                opts.videotoolbox = true;
+                // VideoToolbox won't set up for interlaced H.264 (FFmpeg only says its
+                // set-up failed); the CPU decodes it easily.
+                if si.codec == "h264" && vi.field_order.interlaced() {
+                    opts.no_gpu_reason = Some("Macs' video decoder doesn't take interlaced H.264".into());
+                } else {
+                    opts.videotoolbox = true;
+                }
             } else {
                 match sharpsight_cuda::Cuda::get() {
                     Ok(cuda) => opts.cuda_context = Some(CudaContext(cuda.context())),
@@ -360,10 +366,11 @@ pub mod ffmpeg {
         pub fn open(path: &Path) -> Result<Self> {
             let media = Media::open(path)?;
             let Some(stream) = media.best_stream(StreamKind::Video, None) else { bail!("there's no video in it") };
-            let vi = media.info().streams[stream].video.clone().context("the video stream has no picture size")?;
+            let si = &media.info().streams[stream];
+            let vi = si.video.clone().context("the video stream has no picture size")?;
             let mut opts = VideoDecoderOptions { extra_hw_frames: 0, threads: 2, ..Default::default() };
             if cfg!(target_os = "macos") {
-                opts.videotoolbox = true;
+                opts.videotoolbox = !(si.codec == "h264" && vi.field_order.interlaced());
             } else if let Ok(cuda) = sharpsight_cuda::Cuda::get() {
                 opts.cuda_context = Some(CudaContext(cuda.context()));
             }

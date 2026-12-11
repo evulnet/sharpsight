@@ -43,6 +43,10 @@ pub fn check() -> Result<Option<Newer>> {
     let tag = json_string(&body, "tag_name").context("no tag in GitHub's answer")?;
     let url = json_string(&body, "html_url").unwrap_or_else(releases_page);
     let version = tag.trim_start_matches('v').to_string();
+    // Not every release has a Mac app: on a Mac, only one that does.
+    if cfg!(target_os = "macos") && !body.contains("-macos-arm64.zip\"") {
+        return Ok(None);
+    }
     Ok(is_newer(&version, env!("CARGO_PKG_VERSION")).then_some(Newer { version, url }))
 }
 

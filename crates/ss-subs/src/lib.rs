@@ -162,6 +162,10 @@ fn candidates() -> Vec<PathBuf> {
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
         dirs.push(exe_dir.clone());
         dirs.push(exe_dir.join("libass"));
+        // Sharpsight.app/Contents/Frameworks, next to Contents/MacOS.
+        if cfg!(target_os = "macos") {
+            dirs.push(exe_dir.join("../Frameworks"));
+        }
     }
     dirs.extend(SYSTEM_DIRS.iter().map(PathBuf::from));
     let mut out = Vec::new();

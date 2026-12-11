@@ -206,6 +206,10 @@ pub struct PanelState {
     widths: [Option<f32>; ITEMS],
 }
 
+/// On a Mac: no NVIDIA SDK (RTX Video, RTX HDR, NVIDIA frame generation) and no export
+/// (NVIDIA's encoder), so their controls aren't shown.
+const MAC: bool = cfg!(target_os = "macos");
+
 pub fn time(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s >= 3600 {
@@ -843,8 +847,10 @@ pub fn enhance(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, act
         ui.separator();
         picture(ui, v, s, actions);
         ui.separator();
-        export(ui, v, s, actions);
-        ui.separator();
+        if !MAC {
+            export(ui, v, s, actions);
+            ui.separator();
+        }
         subtitles(ui, v, s, actions);
         ui.separator();
         languages(ui, s, st);
@@ -867,10 +873,12 @@ fn about(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action>) {
         }
     });
     ui.label(
-        RichText::new(
+        RichText::new(if MAC {
+            "Free and open source, under the MIT or Apache 2.0 licence (your choice)."
+        } else {
             "Free and open source, under the MIT or Apache 2.0 licence (your choice). NVIDIA's VSR and frame \
-             generation come from NVIDIA's own SDK, downloaded from NVIDIA under its licence.",
-        )
+                 generation come from NVIDIA's own SDK, downloaded from NVIDIA under its licence."
+        })
         .weak(),
     );
     if !cfg!(feature = "store") {
@@ -1519,12 +1527,14 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
         }
     }
     egui::Grid::new("hdr").num_columns(2).show(ui, |ui| {
-        ui.label("On HDR displays");
-        ui.checkbox(&mut o.use_hdr_display, "Show HDR as HDR").on_hover_text(
-            "With Windows' HDR on, HDR video goes to the display as HDR. Off, it's tone mapped to SDR \
-             as on any display.",
-        );
-        ui.end_row();
+        if !MAC {
+            ui.label("On HDR displays");
+            ui.checkbox(&mut o.use_hdr_display, "Show HDR as HDR").on_hover_text(
+                "With Windows' HDR on, HDR video goes to the display as HDR. Off, it's tone mapped to SDR \
+                 as on any display.",
+            );
+            ui.end_row();
+        }
         ui.label("Highlights");
         ui.horizontal(|ui| {
             ui.radio_value(&mut o.tone_map, true, "Tone map")
@@ -1545,6 +1555,10 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
         );
         ui.add(egui::Slider::new(&mut o.sdr_white, 80.0..=500.0).suffix(" nits as white").fixed_decimals(0));
         ui.end_row();
+        if MAC {
+            // Macs are drawn in SDR: HDR is always tone mapped.
+            return;
+        }
         ui.label("Display peak").on_hover_text("What an HDR display can show, if it reports it wrong.");
         ui.horizontal(|ui| {
             let mut own = o.display_peak > 0.0;
@@ -1577,6 +1591,9 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
     });
     if ui.small_button("Default HDR settings").clicked() {
         *o = Default::default();
+    }
+    if MAC {
+        return;
     }
 
     ui.add_space(4.0);
@@ -1789,7 +1806,11 @@ fn decoding(ui: &mut Ui, v: &View, s: &mut Settings) {
     ui.heading("Video");
     let Some(info) = v.video else {
         if v.no_gpu.is_some() {
-            badge(ui, RED, "No NVIDIA GPU: nothing can play");
+            badge(
+                ui,
+                RED,
+                if MAC { "Metal didn't start: nothing can play" } else { "No NVIDIA GPU: nothing can play" },
+            );
         } else {
             ui.label("Nothing open. Drop a video on the window, or press Open.");
         }
@@ -1944,7 +1965,7 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             ui.label(RichText::new("The GPU can't keep up: frames are skipped to stay with the sound.").color(AMBER));
             if ui
                 .small_button("Use Auto")
-                .on_hover_text("Chooses the best VSR level and frame generation quality the GPU keeps up with")
+                .on_hover_text("Chooses the best upscaler level and frame generation quality the GPU keeps up with")
                 .clicked()
             {
                 s.enhance.auto = true;
@@ -1972,7 +1993,7 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
                 ("Steady", sm.steady, "Finding the camera's motion, to steady it (CPU time)"),
                 ("Convert", sm.convert, "YUV to RGB on the GPU"),
                 ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
-                ("Upscale", sm.upscale, "VSR upscaling"),
+                ("Upscale", sm.upscale, "Upscaling (VSR, or Sharpsight's)"),
                 ("HDR", sm.hdr, "SDR made HDR (RTX HDR, or Sharpsight's)"),
                 ("Readback", sm.readback, "Copying the result for display"),
                 ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
@@ -2103,7 +2124,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         presets(ui, e);
 
         ui.checkbox(&mut e.auto, "Auto: the best the GPU keeps up with").on_hover_text(
-            "Chooses VSR's level, and frame generation's quality, as it plays: the best that leaves the \
+            "Chooses the upscaler's level, and frame generation's quality, as it plays: the best that leaves the \
              GPU time to spare for every frame. Steps down at once when it falls behind, and back up only \
              after a while with room to spare.",
         );
@@ -2145,7 +2166,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         );
         ui.add(egui::Slider::new(&mut e.deband, 0.0..=1.0).text("Debanding")).on_hover_text(
             "Smooths the steps compression leaves in skies, shadows and other soft gradients, \
-             before upscaling, so VSR doesn't sharpen them. Edges and texture are left alone; higher \
+             before upscaling, so the upscaler doesn't sharpen them. Edges and texture are left alone; higher \
              values smooth stronger steps, and at the top, faint texture too. 0 is off.",
         );
         ui.checkbox(&mut e.chroma_from_luma, "Sharper colour edges").on_hover_text(
@@ -2154,17 +2175,22 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              coloured outline is as sharp as the rest. Off, it's smoothly scaled.",
         );
 
-        section(ui, "RTX Video clean-up", "NVIDIA");
-        ui.horizontal(|ui| {
-            ui.label("Clean-up").on_hover_text("A same-size pass before upscaling");
-            ui.radio_value(&mut e.restore.kind, RestoreKind::Off, "Off");
-            ui.radio_value(&mut e.restore.kind, RestoreKind::Denoise, "Denoise")
-                .on_hover_text("Removes noise and grain");
-            ui.radio_value(&mut e.restore.kind, RestoreKind::Deblur, "Deblur").on_hover_text("Sharpens soft video");
-        });
-        if e.restore.kind != RestoreKind::Off {
-            level_slider(ui, &mut e.restore.level, Family::Standard);
-            ui.add(egui::Slider::new(&mut e.restore.strength, 0.0..=1.0).text("Strength"));
+        if MAC {
+            e.restore.kind = RestoreKind::Off;
+            e.upscale.upscaler = Upscaler::Sharpsight;
+        } else {
+            section(ui, "RTX Video clean-up", "NVIDIA");
+            ui.horizontal(|ui| {
+                ui.label("Clean-up").on_hover_text("A same-size pass before upscaling");
+                ui.radio_value(&mut e.restore.kind, RestoreKind::Off, "Off");
+                ui.radio_value(&mut e.restore.kind, RestoreKind::Denoise, "Denoise")
+                    .on_hover_text("Removes noise and grain");
+                ui.radio_value(&mut e.restore.kind, RestoreKind::Deblur, "Deblur").on_hover_text("Sharpens soft video");
+            });
+            if e.restore.kind != RestoreKind::Off {
+                level_slider(ui, &mut e.restore.level, Family::Standard);
+                ui.add(egui::Slider::new(&mut e.restore.strength, 0.0..=1.0).text("Strength"));
+            }
         }
         // With the profile on Auto and a video open, a choice here is for this video only.
         let per_video = e.upscale.family == Family::Auto && v.source.is_some() && !s.source_carries_on;
@@ -2183,19 +2209,21 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         };
         let ours = e.upscale.upscaler == Upscaler::Sharpsight;
         section(ui, "Upscaling", if ours { "Sharpsight" } else { "NVIDIA" });
-        ui.horizontal(|ui| {
-            ui.label("Upscaler");
-            ui.radio_value(&mut e.upscale.upscaler, Upscaler::Sharpsight, "Sharpsight").on_hover_text(
-                "Sharpsight's own upscaler, trained here: to twice the video's size (the display scales \
-                 the rest), with detail that stays steady from frame to frame. Ultra is as good as RTX \
-                 Video's best on test video, for about the same GPU time: from 1080p to 4K, about 2.5 ms a \
-                 frame at Normal and 4.5 at Ultra on an RTX 5070 Ti.",
-            );
-            ui.radio_value(&mut e.upscale.upscaler, Upscaler::Vsr, "RTX Video").on_hover_text(
-                "NVIDIA's RTX Video Super Resolution: tuned to the source type, to any size, and with \
-                 Sharpsight's upscaler blended in if you like.",
-            );
-        });
+        if !MAC {
+            ui.horizontal(|ui| {
+                ui.label("Upscaler");
+                ui.radio_value(&mut e.upscale.upscaler, Upscaler::Sharpsight, "Sharpsight").on_hover_text(
+                    "Sharpsight's own upscaler, trained here: to twice the video's size (the display scales \
+                     the rest), with detail that stays steady from frame to frame. Ultra is as good as RTX \
+                     Video's best on test video, for about the same GPU time: from 1080p to 4K, about 2.5 ms a \
+                     frame at Normal and 4.5 at Ultra on an RTX 5070 Ti.",
+                );
+                ui.radio_value(&mut e.upscale.upscaler, Upscaler::Vsr, "RTX Video").on_hover_text(
+                    "NVIDIA's RTX Video Super Resolution: tuned to the source type, to any size, and with \
+                     Sharpsight's upscaler blended in if you like.",
+                );
+            });
+        }
         if ours {
             // Auto chooses the level.
             if !e.auto {
@@ -2296,12 +2324,14 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         section(ui, "After upscaling", "Sharpsight");
         let recover = egui::Slider::new(&mut e.upscale.recover, 0.0..=1.0).text("Recover detail");
-        ui.add_enabled(!ours && family != Family::Bicubic, recover).on_hover_text(
-            "Needs RTX Video as the upscaler, on a source type other than Bicubic. Puts back fine detail and texture VSR \
-             smoothed away, taken from the video itself. Noise comes back with it, so a little (0.2 \
-             to 0.4) is usually best. Where VSR kept the detail there's nothing to put back, so \
-             edges aren't sharpened twice.",
-        );
+        if !MAC {
+            ui.add_enabled(!ours && family != Family::Bicubic, recover).on_hover_text(
+                "Needs RTX Video as the upscaler, on a source type other than Bicubic. Puts back fine detail and texture VSR \
+                 smoothed away, taken from the video itself. Noise comes back with it, so a little (0.2 \
+                 to 0.4) is usually best. Where VSR kept the detail there's nothing to put back, so \
+                 edges aren't sharpened twice.",
+            );
+        }
         ui.add(egui::Slider::new(&mut e.sharpen, 0.0..=1.0).text("Sharpening")).on_hover_text(
             "Contrast-adaptive sharpening as the picture's drawn: fine detail more than strong edges, \
              so it adds little ringing. Nearly free, at any size.",
@@ -2338,7 +2368,10 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
                  refresh, is as even). Slowed down, it fills in the slow motion. Across a cut, none are \
                  made. Off while comparing.",
             );
-        if f.enabled {
+        if MAC {
+            f.ours = true;
+        }
+        if f.enabled && !MAC {
             ui.horizontal(|ui| {
                 ui.label("Made by");
                 ui.radio_value(&mut f.ours, false, "NVIDIA").on_hover_text(
@@ -2361,7 +2394,10 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
                 }
             })
             .response
-            .on_hover_text(if f.ours {
+            .on_hover_text(if MAC {
+                "The motion's found once for each pair of the video's frames, by a search on the GPU: at \
+                 1080p about 0.8 ms on Low, 1.8 on Medium and 3.5 on High on an M4 Pro."
+            } else if f.ours {
                 "The motion's found once for each pair of the video's frames (on at most 1080p): about \
                  1.5 ms on Low, 3.5 on Medium and 9 on High; each in-between then takes about 0.1 ms at \
                  1080p and 0.4 at 4K (RTX 5070 Ti)."
@@ -2449,7 +2485,7 @@ fn look_summary(e: &Enhance) -> String {
         let who = if e.frame_gen.ours { "Sharpsight's " } else { "" };
         parts.push(format!("{who}frame generation {}", e.frame_gen.quality.name()));
     }
-    if e.hdr.enabled {
+    if e.hdr.enabled && !MAC {
         parts.push(if e.hdr.ours { "Sharpsight's HDR" } else { "RTX HDR" }.into());
     }
     parts.join(", ")

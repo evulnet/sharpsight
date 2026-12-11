@@ -249,7 +249,9 @@ on a Mac that never had the tools installed.
 thumbnails, and frame generation from our own optical flow (a pyramid search on the GPU,
 0.03 to 0.10 px off, 1.6 to 1.9 ms both ways at 1080p on Medium) are done. Styled
 subtitles work with Homebrew's libass (also looked for in MacPorts' folders and the
-app's own), fonts from Core Text. The signed .app is left for later.
+app's own), fonts from Core Text. A beta .app (1.1.0-beta.1) ships its own FFmpeg (LGPL,
+built from source) and libass, signed ad hoc: it runs on a Mac without the tools, but
+isn't notarised. The Developer ID signature is left for later.
 
 ### C3. The networks on M5's matrix units, Metal 4's tensor API (M to L), the 1080p and 4K answer
 

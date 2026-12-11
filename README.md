@@ -11,9 +11,8 @@ whose weights are plain files, and each GPU gets its own kernels for them.
 - **Windows and Linux, NVIDIA RTX GPUs** (released): the networks run on the tensor
   cores every RTX card has, and NVIDIA's RTX Video is built in as well, as a second
   upscaler.
-- **macOS on Apple silicon** (in progress, not released yet): the same networks on
-  Metal. Playback and Sharpsight's upscaler work; the other networks are next. See
-  [Macs](#macs) below.
+- **macOS on Apple silicon** (beta): the same networks on Metal. See [Macs](#macs)
+  below.
 
 On an RTX 5070 Ti, from
 1080p to 4K, Sharpsight's upscaler takes about 2.5 ms a frame at Normal and 4.5 ms at
@@ -98,21 +97,34 @@ doesn't do, or to compare against.
 
 ## Macs
 
-A Mac version is being built, for Apple silicon (M1 and newer). It isn't released yet.
-What works so far:
+A beta for Apple silicon (M1 and newer), on macOS 13 or newer: download
+`Sharpsight-<version>-macos-arm64.zip` from the
+[releases](https://github.com/evulnet/sharpsight/releases), unzip it and move
+Sharpsight to Applications. The app isn't signed with an Apple Developer ID yet, so the
+first time it's opened macOS says it can't check it: choose Done, then in System Settings,
+Privacy & Security, choose Open Anyway (or run
+`xattr -dr com.apple.quarantine /Applications/Sharpsight.app` once). It's been tested on
+an M4 Pro with macOS 27.
+
+What it does:
 
 - **Playback**, with the same player and settings as on Windows and Linux, decoding on
   the GPU with VideoToolbox: 4K HDR plays at full speed on an M4 Pro, with the HDR
-  measure and thumbnails. Styled subtitles need libass (`brew install libass`).
+  measure (HDR's tone mapped to SDR), thumbnails and styled subtitles.
 - **Sharpsight's upscaler on Metal**, from the same trained weights. On an M4 Pro it
   keeps up at Normal and Ultra up to 720p video, and at Normal for 24 fps 1080p (Winograd
   convolutions made the layers about 1.5 times faster). If a Mac can't keep up, the
   player turns the upscaler off and says why.
 - **Denoise, motion deblur, skin texture, Steady shaky video, the colour-edge pass and
   deinterlacing** on Metal (the GPU keeps up with 1080i to 59.94p).
-- **Frame generation** from Sharpsight's own optical flow, worked out on the GPU.
+- **Frame generation** from Sharpsight's own optical flow, worked out on the GPU: 24 fps
+  video at 60 Hz shows 60 pictures a second.
 
-What's planned: a signed app; then the networks on the
+Not yet: exporting (it uses NVIDIA's encoder), opening videos from Finder (drop them on
+the window, or use Open), HDR shown as HDR, and AV1 on chips without an AV1 decoder (M1
+and M2). Interlaced H.264 is decoded on the CPU (VideoToolbox doesn't take it).
+
+What's planned: a signed app; the networks on the
 matrix units in M5's GPU cores (Metal 4's tensor API), which should let Ultra and 4K keep
 up. RTX Video, TrueHDR and NVIDIA's frame generation are NVIDIA's and stay Windows and
 Linux only. The plan is in [docs/roadmap.md](docs/roadmap.md#macs), and what was
@@ -199,7 +211,9 @@ measured on the way is in [docs/research.md](docs/research.md).
 ## Building
 
 On a Mac: `cargo build --release -p sharpsight`, with FFmpeg from Homebrew (the Metal
-shaders compile when the player starts, so Xcode isn't needed). On Windows, see `scripts/` for fetching FFmpeg and libass on Windows. `scripts/package.ps1` builds
+shaders compile when the player starts, so Xcode isn't needed). `scripts/package-mac.sh`
+builds the app and its zip, with FFmpeg (LGPL) and libass built from source by
+`scripts/build-mac-deps.sh`. On Windows, see `scripts/` for fetching FFmpeg and libass on Windows. `scripts/package.ps1` builds
 the zip and the installer. `scripts/package-msix.ps1` builds the Microsoft Store package
 (with the `store` feature: the Store does the updates and the file associations); what's
 entered in Partner Center is in `packaging/msix/store-listing.md`. The privacy policy is

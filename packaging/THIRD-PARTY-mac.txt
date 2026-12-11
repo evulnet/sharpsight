@@ -1,0 +1,21 @@
+Sharpsight for Macs: third-party software
+========================================
+
+Sharpsight itself is licensed MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+
+Shipped in Sharpsight.app/Contents/Frameworks, each built from its source tarball by
+scripts/build-mac-deps.sh (which pins the versions, URLs and checksums):
+
+- FFmpeg 8.1.4 (libavformat, libavcodec, libavutil, libswscale, libswresample), an LGPL
+  build: no GPL or nonfree parts, VideoToolbox and AudioToolbox on. Licence:
+  licenses/ffmpeg/ (LGPL 2.1 or later). Source: https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz.
+  Replace the dylibs with your own build of the same major versions if you want to.
+- FriBidi 1.0.18 (libfribidi), LGPL 2.1 or later. Licence: licenses/fribidi/. Source:
+  https://github.com/fribidi/fribidi/releases/tag/v1.0.18. Replaceable the same way.
+- libass 0.17.5 (libass), ISC, with these built in:
+  - FreeType 2.15.0, under the FreeType Licence (FTL): portions of this software are
+    copyright (c) The FreeType Project (https://freetype.org). All rights reserved.
+  - HarfBuzz 15.2.0, under the "Old MIT" licence.
+  Licences: licenses/libass/, licenses/freetype/, licenses/harfbuzz/.
+
+Fonts for subtitles come from macOS (Core Text). Nothing from NVIDIA is in the Mac app.
