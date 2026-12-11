@@ -7,11 +7,15 @@
 //! be passed between them without copying.
 
 pub mod deint;
+pub mod hdr;
+pub mod interp;
 mod ffi;
 pub mod kernels;
 mod memory;
 pub mod deblur;
 pub mod upscale;
+pub mod oflow;
+pub mod shrink;
 pub mod skin;
 
 use std::ffi::{CStr, c_int, c_void};
@@ -41,6 +45,12 @@ unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
 impl Cuda {
+    /// Whether the networks' kernels built for compute 8.0 (m16n8k16 products, `*_k16.ptx`)
+    /// run here: on RTX 30 and newer, unless SHARPSIGHT_NO_K16 is set (to compare).
+    pub fn k16(&self) -> bool {
+        self.compute.0 >= 8 && std::env::var_os("SHARPSIGHT_NO_K16").is_none()
+    }
+
     /// CUDA on the first GPU, loaded the first time. An error says why it can't be used
     /// (no NVIDIA driver, no GPU...).
     pub fn get() -> Result<&'static Cuda> {

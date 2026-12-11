@@ -29,10 +29,13 @@ impl Net {
         }
     }
 
-    fn ptx(self) -> &'static str {
-        match self {
-            Net::Half => include_str!("../kernels/upscale.ptx"),
-            Net::Full => include_str!("../kernels/upscale_full.ptx"),
+    /// The kernels, built for compute 8.0 (m16n8k16 products) when `k16`.
+    fn ptx(self, k16: bool) -> &'static str {
+        match (self, k16) {
+            (Net::Half, false) => include_str!("../kernels/upscale.ptx"),
+            (Net::Half, true) => include_str!("../kernels/upscale_k16.ptx"),
+            (Net::Full, false) => include_str!("../kernels/upscale_full.ptx"),
+            (Net::Full, true) => include_str!("../kernels/upscale_full_k16.ptx"),
         }
     }
 
@@ -172,7 +175,7 @@ impl Upscale {
     }
 
     fn load(cuda: &'static Cuda, net: Net) -> Result<Self> {
-        let m = Module::load(cuda, net.ptx(), "the upscaling kernels")
+        let m = Module::load(cuda, net.ptx(cuda.k16()), "the upscaling kernels")
             .context("Sharpsight's GPU code wouldn't load (is the driver too old?)")?;
         Ok(Self {
             net,

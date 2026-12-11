@@ -11,8 +11,8 @@
 //
 // It takes the converted picture (packed RGB, 8 or 10 bits a colour, as VSR does) and
 // makes one twice the size: each colour upscaled bicubically (as PyTorch's, which the
-// network was trained with), plus the network's luma change on all three (which leaves
-// the colour as it was). Or, given VSR's upscale of the same picture (the same size and
+// network was trained with), plus the network's luma change on each, times that colour's
+// slope against luma there (so colour edges get the detail too). Or, given VSR's upscale of the same picture (the same size and
 // packing), a mix of the two: the two make different mistakes, so the mix is closer to
 // the truth than either (see docs/research.md).
 //
@@ -149,9 +149,15 @@ extern "C" __global__ void upscale_out(Upscale s) {
     cubic(sx - ix, wx);
     cubic(sy - iy, wy);
     float3 c = make_float3(0.f, 0.f, 0.f);
+    // For the colours' slopes against luma over the same 4x4 samples, weighted by nearness
+    // (a tent two samples wide, as convert.cu's chroma from luma): sums of weight, luma,
+    // luma squared, each colour, luma times it and it squared.
+    float sw = 0.f, sl = 0.f, sll = 0.f;
+    float3 sc = make_float3(0.f, 0.f, 0.f), slc = sc, scc = sc;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         int yy = min(max(iy - 1 + j, 0), s.height - 1);
+        float ty = fmaxf(2.0f - fabsf((float)(j - 1) - (sy - iy)), 0.0f);
         float3 r = make_float3(0.f, 0.f, 0.f);
 #pragma unroll
         for (int i = 0; i < 4; i++) {
@@ -159,6 +165,20 @@ extern "C" __global__ void upscale_out(Upscale s) {
             r.x += wx[i] * p.x;
             r.y += wx[i] * p.y;
             r.z += wx[i] * p.z;
+            float w = ty * fmaxf(2.0f - fabsf((float)(i - 1) - (sx - ix)), 0.0f);
+            float l = 0.2126f * p.x + 0.7152f * p.y + 0.0722f * p.z;
+            sw += w;
+            sl += w * l;
+            sll += w * l * l;
+            sc.x += w * p.x;
+            sc.y += w * p.y;
+            sc.z += w * p.z;
+            slc.x += w * l * p.x;
+            slc.y += w * l * p.y;
+            slc.z += w * l * p.z;
+            scc.x += w * p.x * p.x;
+            scc.y += w * p.y * p.y;
+            scc.z += w * p.z * p.z;
         }
         c.x += wy[j] * r.x;
         c.y += wy[j] * r.y;
@@ -168,7 +188,29 @@ extern "C" __global__ void upscale_out(Upscale s) {
     float d = ((const float*)s.d)[((long long)(y / OUT_SIDE) * s.w2 + x / OUT_SIDE) * OUT_CH +
                                   (y % OUT_SIDE) * OUT_SIDE + x % OUT_SIDE];
     d *= 0.125f * s.strength * (255.f / 219.f);
-    float3 o = make_float3(c.x + d, c.y + d, c.z + d);
+    // The luma change goes on each colour times that colour's slope against luma around
+    // here, trusted as far as luma explains the colour (1 everywhere is luma alone, the
+    // colour as bicubic made it). So colour edges that are brightness edges, as most are,
+    // get the network's detail too: on test frames, colour edges came 0.5 dB closer to the
+    // original, and coloured text 2.4 dB (scripts/upscale-train/chroma_check.py). The
+    // slopes' luma comes to 1 (least squares is linear; kept so after clamping), so luma's
+    // as the network made it.
+    float3 a = make_float3(1.f, 1.f, 1.f);
+    float iw = 1.0f / sw, ml = sl * iw, vl = fmaxf(sll * iw - ml * ml, 0.0f);
+    if (vl > (1.5f / 255.f) * (1.5f / 255.f)) {
+        float3 mc = make_float3(sc.x * iw, sc.y * iw, sc.z * iw);
+        float3 cov = make_float3(slc.x * iw - ml * mc.x, slc.y * iw - ml * mc.y, slc.z * iw - ml * mc.z);
+        float vc = fmaxf(scc.x * iw - mc.x * mc.x, 0.f) + fmaxf(scc.y * iw - mc.y * mc.y, 0.f) +
+                   fmaxf(scc.z * iw - mc.z * mc.z, 0.f);
+        float t = __saturatef((cov.x * cov.x + cov.y * cov.y + cov.z * cov.z) / (vl * (vc + 1e-6f)));
+        float il = 1.0f / vl;
+        a.x = fminf(fmaxf(1.f + t * (cov.x * il - 1.f), -1.f), 4.f);
+        a.y = fminf(fmaxf(1.f + t * (cov.y * il - 1.f), -1.f), 4.f);
+        a.z = fminf(fmaxf(1.f + t * (cov.z * il - 1.f), -1.f), 4.f);
+        float k = 1.f - (0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z);
+        a = make_float3(a.x + k, a.y + k, a.z + k);
+    }
+    float3 o = make_float3(c.x + a.x * d, c.y + a.y * d, c.z + a.z * d);
     if (s.vsr) {
         float3 v = load(s.vsr, s.vsr_pitch, x, y, s.format);
         o = make_float3(v.x + s.mix * (o.x - v.x), v.y + s.mix * (o.y - v.y), v.z + s.mix * (o.z - v.z));

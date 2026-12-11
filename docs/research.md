@@ -46,7 +46,7 @@ yadif, w3fdif and estdif (see the tables in plan.md). A 1080i field takes about 
 **Lesson:** the neighbouring fields carry most of the missing information, and a network
 can learn when to trust the motion better than hand-written checks can.
 
-## Skin texture (shipped, beta)
+## Skin texture (shipped)
 
 `scripts/texture-train/`, and `crates/ss-cuda/kernels/skin.cu` in the player.
 
@@ -120,7 +120,7 @@ and PSNR both go *down*. That means the detail it adds isn't the detail that was
 smeared, and it damages still areas (45.97 → 38.70 dB). A strong unsharp mask does
 about as well. No setting brings back motion-blurred detail.
 
-## Motion blur: our own network (shipped, beta)
+## Motion blur: our own network (shipped)
 
 **Network** (`train_deblur.py`): it sees three blurred frames in a row, the one to fix and
 its neighbours, because what's smeared in one frame is often clearer in another. It
@@ -292,10 +292,10 @@ Bicubic row.
 - **A temporal upscaler of our own**, 2× and trained on these frames, aimed at match and
   steadiness rather than at sharpness: done, below.
 
-## Upscaling: our own network (shipped, beta)
+## Upscaling: our own network (shipped)
 
 `scripts/upscale-train/`, and `crates/ss-cuda/kernels/upscale.cu` in the player, as the
-"Sharpsight (beta)" upscaler, and as a blend with VSR.
+"Sharpsight" upscaler (the default), and as a blend with VSR.
 
 **Network** (`train_upscale.py`): it sees the luma of the frame and the two before it.
 Seven dilated 3×3 layers (1, 2, 4, 8, 4, 2, 1) give the detail to add to a bicubic 2×
@@ -369,7 +369,7 @@ output, the others exported through the player as 10-bit HEVC):
   frames, at this reach. So the player has no flow kernel yet; that waits for a use that
   needs it (motion-compensated denoising, in [roadmap.md](roadmap.md)).
 
-## Denoising: our own network (shipped, beta)
+## Denoising: our own network (shipped)
 
 `scripts/denoise-train/noise.py` makes the data, and the deblur's trainer and kernel
 (`train_deblur.py --set noise`, `deblur.cu` built with `-DDENOISE`) do the rest: the
@@ -491,7 +491,7 @@ H.264 for the same result, as assumed, and HEVC about 1.4 (1.6 was assumed).
 - These are clean encodes of one film; real streams' damage (several encodes, scaling,
   noise) may differ, so the numbers are a starting point.
 
-## Stabilisation (shipped, beta)
+## Stabilisation (shipped)
 
 `sharpsight/src/steady.rs`. Each frame, the GPU makes a small copy (480 wide) of the
 picture; the CPU finds the camera's motion from the last one, by matching 12×7 blocks
@@ -537,7 +537,14 @@ What it costs: the denoised luma differs from the float-sum kernel's by one 8-bi
 on 1.5% of pixels (none by more), the upscaled colour by one 10-bit step at most, so
 no score moves. Half sums are on for all of them, with no setting: there's nothing to
 see either way. The larger product (m16n8k16) needs compute 8.0 and the PTX is for 7.5
-(RTX 20 on), so it's left off: 5 to 15% wasn't worth a second set of PTX.
+(RTX 20 on), so it was left off at first. It's now built as a second set of PTX
+(`*_k16.ptx`, compute 8.0), chosen on RTX 30 and newer (`SHARPSIGHT_NO_K16=1` for the
+old). In the player (1080p to 1440p or 4K, the upscaler at Ultra) it took the upscale
+stage from 5.0 to 4.4 ms; denoise and deblur barely moved. Its output against the old
+kernels', through an export (Tears of Steel at 4K, denoise, deblur and skin texture on,
+HEVC at CQ 8): 44.6 dB, a mean of 1 code, scattered over the texture with no blocks or
+seams, drifting down a little over 48 frames as the networks feed on their own past
+frames. Two k16 runs were identical.
 
 In the player, a 4K video at 60 fps with denoise, deblur, skin and steady on took 22 ms
 a frame with VSR Ultra (26 before), so it still can't keep up: VSR's own pass at the
@@ -559,6 +566,206 @@ Against VSR, the upscale stage alone in the player (a 4K screen, the GPU otherwi
 About the same: ours makes twice the size where VSR makes the screen's, and VSR's times
 swing more from run to run. Anything else on the GPU (a game, another player) doubles
 these readings, so they're taken with nothing else running.
+
+## Upscaling: colour edges from the network's luma (shipped)
+
+Our upscaler's network works on luma. Colour was each channel upscaled bicubically, with
+the network's luma change added to all three equally, so the colour stayed as bicubic
+made it and coloured edges stayed soft. Now the change goes on each colour times that
+colour's slope against luma, fitted over the 4x4 samples the bicubic reads (weighted by
+nearness, as the converter's chroma from luma), and trusted as far as luma explains the
+colour there. Weighted least squares is linear, so the slopes' luma always comes to 1 and
+luma is exactly as the network made it. It needs no training, and adds little to
+`upscale_out`.
+
+`scripts/upscale-train/chroma_check.py`, on the CPU: Tears of Steel's test frames shrunk
+in full colour (as if the colour came at the video's own size, the case with least to
+gain), and a made frame of coloured text, through Ultra (u32s1a); PSNR:
+
+| | RGB | luma | chroma | colour edges |
+|---|---|---|---|---|
+| Tears of Steel (8 runs), before | 44.37 | 45.57 | 54.79 | 46.51 |
+| after | 44.43 | 45.57 | 55.07 | 46.97 |
+| coloured text, before | 32.34 | 38.57 | 35.83 | 23.39 |
+| after | 34.28 | 38.53 | 37.92 | 25.80 |
+
+Seven of the eight runs gained (one lost 0.02 dB at the edges). Squaring the trust, or
+clamping the slopes to 0..3, made no difference worth having.
+
+## Video shown at its own size: supersampling and compression clean-up (measured)
+
+Shown 4K on a 4K screen, there's no room for our 2x upscaler, and only VSR's same-size
+clean-up runs. Two ways to put our own networks there were tried, on a new set
+(`scripts/cleanup-train/compress.py`): Tears of Steel's 145 runs (1920x800, 24 fps)
+encoded on the GPU in H.264, HEVC or AV1 at 0.03 to 0.2 bits a pixel (1.2 to 7.4 Mb/s),
+a tenth nearly clean at 0.8. Scored on the 32 held-out runs, luma:
+
+| Method | PSNR | finest detail | H.264 | HEVC | AV1 | nearly clean |
+|---|---|---|---|---|---|---|
+| the video itself | 39.54 | 0.834 | 36.04 | 42.72 | 42.80 | 49.58 |
+| clean-up network (c32i) | 39.64 | 0.819 | 36.14 | 42.90 | 42.86 | 49.39 |
+| ours 2x (Ultra), shrunk back | 39.54 | 0.849 | 36.08 | 42.78 | 42.74 | 48.45 |
+| ours 2x (Normal), shrunk back | 39.51 | 0.829 | 36.06 | 42.73 | 42.69 | 48.32 |
+| FFmpeg deblock | 39.36 | 0.837 | 35.97 | 42.36 | 42.47 | 47.45 |
+| FFmpeg nlmeans s=2 | 39.39 | 0.818 | 36.02 | 42.47 | 42.48 | 46.98 |
+
+- **Clean-up network** (the deblur's, causal, width 32, `train_deblur.py --set
+  compress`): from scratch it went dead twice (it learns that leaving the picture alone is
+  nearly the best it can do); started from the denoiser (`--init n32s --lr 1e-4`) it gains
+  0.1 dB, loses some of the finest detail, and harms clean video a little. Today's
+  encoders' errors at these rates are small (2 to 5 codes) and structured, and a small
+  three-frame network finds little it can take back. Not shipped. (The denoiser's gain on
+  noise was 4 dB.)
+- **Supersampling** with our upscaler (`supersample.py`: 2x, then each 2x2 averaged):
+  no closer to the original, with a little finer detail at Ultra. It's in the player as
+  an option, off by default ("Supersample" under Sharpsight's upscaler), for those who
+  like the look; at 4K it costs four times what 1080p does. Measured: a made 4K60 clip
+  on a 4K screen took 24 ms a frame (the upscaler 18 of it), so 40 fps and dropping; 4K
+  at 24 or 30 fps keeps up.
+- FFmpeg's (LGPL) deblock and nlmeans both make it worse.
+
+## Video shown well below its size: shrinking first, in linear light (shipped)
+
+A 4K video in a window, or on a 1080p screen, was enhanced at 4K and then shrunk by the
+display: the networks and VSR did up to sixteen times the work that's seen, and the
+display's shrink, averaging as the picture's stored (gamma), dimmed fine bright detail.
+Now `kernels/shrink.cu` shrinks the decoded planes first, in their own format, to the
+first step of a ladder (1/4, 3/8, 1/2, 3/4 each way) at least as big as what's shown, so
+a window being dragged doesn't change the size (and restart the networks' history) at
+every pixel. Supersample turns it off (it wants the full picture).
+
+How to shrink was scored on the CPU (`scripts/downscale-check`), against the
+linear-light area average (what a camera with that many pixels would see), on test
+patterns and on Tears of Steel's frames, with the same widened Catmull-Rom:
+
+| Shrunk 3x | thin lines | stars | white text | red/green stripes | Tears of Steel |
+|---|---|---|---|---|---|
+| as stored (before) | 18.59 dB, 24% bright | 31.14, 13% | 26.46, 73% | 13.34, 38% | 37.42 |
+| linear RGB | 19.54, 106% | 31.97, 114% | 33.22, 103% | 20.92, 100% | 37.19 |
+| linear luma | 19.54, 106% | 31.97, 114% | 33.22, 103% | 15.74, 55% | 37.24 |
+| linear luma, clamped | 34.45, 86% | 45.46, 75% | 36.75, 102% | 15.74, 55% | 38.86 |
+| linear RGB, clamped | 34.45, 86% | 45.46, 75% | 36.75, 102% | 20.92, 100% | **38.95** |
+
+(Brightness as a share of the reference's. At 2x, Tears of Steel: 52.48 as stored,
+55.08 linear RGB clamped, 54.92 linear luma clamped.) In linear light alone, the
+kernel's negative lobes ring into dark halos around bright detail, which costs as much
+as the light gains; clamping each output to the range of the samples it covers removes
+that, and is what makes linear light pay. The CUDA shrink works on YUV, so it does luma
+in linear light (gamma 2.4, or PQ) and chroma as stored, all clamped; the display's
+shader works on RGB and does each colour in linear light, clamped.
+
+On the GPU (RTX 5070 Ti, engine-test, a made 4K60 clip in a 1280x720 window with denoise,
+deblur and skin texture on): 3.2 ms a frame, against 10.7 with the networks at 4K
+(`SHARPSIGHT_NO_SHRINK=1`); the shrink itself is 1.2 ms. The display's shrink, on a made 4K
+zone plate in a 960x540 window, enhancement off: the old shader (as stored) shows false
+rings either side of the centre; the new one turns detail too fine for the window into
+even grey, as it should, and the CUDA shrink's picture matches it.
+
+## Frame interpolation from the flow hardware (in the player, as a choice)
+
+Our own in-betweens (roadmap B6) take their motion from the GPU's optical flow hardware
+(`crates/ss-cuda/src/oflow.rs`: our own declarations of the driver's library, from NVIDIA's
+BSD-3 2.0 headers), both ways. Then, without a network (`kernels/interp.cu`, and
+`scripts/interp-train/interp.py` the same in NumPy): Super SloMo's approximation of the
+flow from the new frame back to each, both frames sampled there, weighted by nearness in
+time and by how far the flow agrees with the flow back, blended.
+
+**The hardware's flow.** On a made picture moved by a known amount (`sharpsight
+flow-test`, 1080p, grid 1, slow) it's off by 0.02 to 0.19 pixels. One direction costs,
+on an RTX 5070 Ti:
+
+| | grid 4, fast | grid 4, slow | grid 2, slow | grid 1, slow |
+|---|---|---|---|---|
+| 1080p | 0.74 ms | 1.76 ms | 4.48 ms | 9.38 ms |
+| 4K | 2.08 ms | 6.08 ms | 15.8 ms | 34 ms |
+
+So the player finds motion on at most 1080p (4K frames are shrunk first), once a pair,
+both ways: about 1.5, 3.5 and 9 ms a pair for Low, Medium and High. The kernel agrees
+with `interp.py` to a mean of 0.03 to 0.08 codes (0.2 to 1.1% of pixels more than 2 codes
+off, where the two sample flow differently) and takes 0.10 ms a frame at 1920x800.
+
+**Scores.** Tears of Steel's held-out runs (`score.py`): 544 groups, the middle of three
+frames (t = 1/2) and the inner two of four (1/3, 2/3), against the real frames; luma
+PSNR over the frame, and over the edges of moving things (21% of these frames). Pooled:
+the PSNR of the error over every target at once, the one to go by (an average of each
+target's PSNR is ruled by easy frames, and an exact one counts as 100 dB):
+
+| Method | t = 1/3 | t = 1/2 | t = 2/3 | all | edges of moving things |
+|---|---|---|---|---|---|
+| repeat the nearer frame | 18.58 | 18.75 | 18.80 | 18.71 | 17.00 |
+| blend the two | 19.79 | 20.61 | 19.90 | 20.15 | 18.48 |
+| move along the flow, blend (OpenCV's DIS flow, CPU) | 20.50 | 22.24 | 20.78 | **21.23** | **19.38** |
+| the same on the hardware's flow (grid 2) | 20.41 | 21.78 | 20.67 | 21.01 | 19.10 |
+| hardware flow + a small network (i32) | 19.94 | 21.21 | 20.21 | 20.51 | 18.71 |
+
+Gaps here are two and three film frames (83 and 125 ms), twice to three times what 24
+fps on a 60 Hz screen asks, and pooling is ruled by the fastest motion, so the numbers
+read low; the order is what counts. The hardware's flow comes within 0.2 dB of DIS at
+a hundredth of the cost. (Averaging each target's PSNR made the hardware look 9 dB
+worse at 1/3 and 2/3: on black title frames DIS finds no motion, exactly, while the
+hardware returns some, and an exact frame scores 100.)
+
+**The network didn't earn its place.** `train_interp.py`: 69k weights at half size,
+taking both frames moved along the flow, their difference, the flows and their
+disagreement, and t; it corrects the flow and the mask between the two frames, and
+starts out as exactly the baseline. 30k steps on patches centred on moving edges, L1
+plus a detail term. Held out, it scores 0.5 dB *below* the baseline (and would cost
+several milliseconds a frame where the blend costs 0.1). Most likely the patches, picked
+for moving edges, taught it things that don't hold over whole frames. So the player
+uses the baseline; the scripts stay for a later try (a wider net, whole frames, or
+DIS-quality flow as the teacher).
+
+**In the player.** Frame generation's "Made by: Sharpsight" uses it instead of NVIDIA's
+SDK: RTX 20 and newer, nothing to install, and it takes 16-bit (HDR) frames. In
+engine-test (4K out, our upscaler on, GPU otherwise idle), 24 fps to 60 Hz: the frame
+generation stage 7.9 ms a frame against NVIDIA's 8.8, no drops; 60 fps to 120 Hz: 3.9
+against 3.6 ms, 1 dropped against NVIDIA's 50. Both make the same frames at the same
+times; how they compare by eye is still to be looked at.
+
+## SDR to HDR by a formula (in the player, as a choice)
+
+RTX HDR needs NVIDIA's SDK. Sharpsight's own (`kernels/hdr.cu`, with the same sliders) is
+a formula: linear light (BT.1886's 2.4); luma left as it is up to a knee at 0.4 (68% of
+the signal), so faces and the middle tones are as bright as SDR is on that display (its
+SDR white, scaled by "Middle grey"); above, `knee + (1 - knee)(u + (r - 1) u^p)`, which
+leaves the knee with the slope it had and reaches the peak at SDR white ("Contrast" sets
+p, 1.5 to 4.5, 3 by default); each channel scaled with luma (hue kept), "Saturation" about
+it; BT.2020, PQ, 10 bits, as RTX HDR gives. There's no HDR original to score against, so
+`scripts/hdr-check/sdr_to_hdr.py` measures what it does, on 46 Tears of Steel frames (SDR
+white 203 nits, peak 650):
+
+| Setting | mean nits | median | 99th percentile | brightest | frame over 300 nits |
+|---|---|---|---|---|---|
+| SDR as SDR | 25.8 | | | 203 | 0 |
+| default | 29.2 | 10.7 | 321.8 | 631 | 1.11% |
+| contrast 50 | 30.5 | 10.7 | 368.8 | 635 | 1.37% |
+| contrast 150 | 28.4 | 10.7 | 285.8 | 627 | 0.90% |
+| peak 1000 | 31.9 | 10.7 | 443.2 | 967 | 1.52% |
+| middle grey 70 | 38.9 | 15.0 | 360.4 | 633 | 1.35% |
+
+The middle tones stay put and about 1% of the frame goes bright, which is the intent. A
+stretched gradient's steps grow: between neighbouring 8-bit codes near white they're 3.8
+PQ codes on average (7 at most) where SDR shown as SDR has 1; hence "Debanding", on by
+default: a code of triangular noise before the stretch and half a 10-bit code after,
+changing every frame.
+
+On the GPU, the kernel gives exactly the formula's codes (an ignored test, `cargo test -p
+sharpsight-cuda -- --ignored`: every grey and 216 colours, two settings, 0 codes off), and
+costs next to nothing (the whole convert stage was 0.2 ms at 1920x800). Beside RTX HDR on
+the same Tears of Steel shot (engine-test `--hdr ours|rtx`, a 1000-nit screen, SDR white
+203, defaults):
+
+| | mean nits | median | 99th percentile | brightest | frame over 300 nits |
+|---|---|---|---|---|---|
+| SDR as SDR | 44.3 | 31.8 | 177 | 203 | 0 |
+| Sharpsight's | 52.8 | 31.7 | 396 | 656 | 2.4% |
+| RTX HDR | 68.4 | 42.0 | 422 | 656 | 3.3% |
+
+Both are BT.2020 PQ. Ours keeps the middle tones and their colour exactly as SDR shows
+them (on the shot's equipment, R/G 1.328 and B/G 2.006 against SDR's 1.328 and 2.003);
+RTX HDR brightens them by about a fifth and saturates them by about 7%, and lifts more of
+the frame. Its look is punchier, ours truer to the SDR grade. RTX HDR stays the default
+(it's what NVIDIA's users know); ours is the choice without the SDK.
 
 ## Open questions
 

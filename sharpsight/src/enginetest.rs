@@ -55,6 +55,9 @@ pub struct EngineTest {
     /// Frame generation, at this quality: low, medium or high.
     #[arg(long)]
     frame_gen: Option<String>,
+    /// Sharpsight's own frame generation, not NVIDIA's.
+    #[arg(long, requires = "frame_gen")]
+    own_frame_gen: bool,
     /// Recover detail, 0 to 1.
     #[arg(long, default_value_t = 0.0)]
     recover: f32,
@@ -77,6 +80,10 @@ pub struct EngineTest {
     /// Start from the saved settings' enhancement (settings.toml) instead of the defaults.
     #[arg(long)]
     saved: bool,
+    /// SDR video made HDR, as for an HDR display (1000 nits, SDR white 203): `ours` or
+    /// `rtx`. --png then saves the PQ signal as it is, 8 bits of each 10.
+    #[arg(long)]
+    hdr: Option<String>,
 }
 
 pub fn run(a: EngineTest) -> Result<()> {
@@ -130,11 +137,21 @@ fn run_once(a: &EngineTest) -> Result<()> {
         enhance.frame_gen.enabled = true;
         enhance.frame_gen.quality = sharpsight_vfx::FrameGenQuality::parse(q)
             .ok_or_else(|| anyhow::anyhow!("--frame-gen takes low, medium or high"))?;
+        enhance.frame_gen.ours = a.own_frame_gen;
+    }
+    if let Some(h) = &a.hdr {
+        enhance.hdr.enabled = true;
+        enhance.hdr.ours = match h.as_str() {
+            "ours" => true,
+            "rtx" => false,
+            _ => anyhow::bail!("--hdr takes ours or rtx"),
+        };
     }
     enhance.upscale.for_engine();
     let engine = engine::start(Box::new(source), enhance.clone(), Some((w, h)), None, || {});
     engine.send(Command::Compare(a.compare));
-    engine.send(Command::Screen(engine::Screen { refresh_hz: a.hz, ..Default::default() }));
+    let hdr = a.hdr.is_some().then_some((1000.0, 203.0));
+    engine.send(Command::Screen(engine::Screen { refresh_hz: a.hz, hdr, ..Default::default() }));
     let mode = match a.deint.as_str() {
         "off" => crate::settings::DeintMode::Off,
         "always" => crate::settings::DeintMode::Always,
@@ -218,7 +235,16 @@ fn run_once(a: &EngineTest) -> Result<()> {
                 let mut px = Vec::with_capacity(row * e.height as usize);
                 let bytes = e.pixels.host().expect("--png keeps frames in system memory");
                 for y in 0..e.height as usize {
-                    px.extend_from_slice(&bytes[y * e.pitch..y * e.pitch + row]);
+                    let line = &bytes[y * e.pitch..y * e.pitch + row];
+                    if e.pixel == engine::Pixel::Rgb10a2 {
+                        // R in the low bits; 8 bits of each 10, as they are (PQ, say).
+                        for p in line.as_chunks::<4>().0 {
+                            let v = u32::from_le_bytes(*p);
+                            px.extend_from_slice(&[(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8, 255]);
+                        }
+                    } else {
+                        px.extend_from_slice(line);
+                    }
                 }
                 last_rgba = Some((e.width, e.height, px));
             }
@@ -270,12 +296,13 @@ fn run_once(a: &EngineTest) -> Result<()> {
             let f =
                 |t: Option<crate::stats::Timing>| t.map_or("-".to_string(), |t| format!("{:.2}/{:.2}", t.mean, t.p95));
             println!(
-                "pos {:7.3} behind {:5.0} ms fps {:5.1} | decode {} upload {} denoise {} deblur {} skin {} steady {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
+                "pos {:7.3} behind {:5.0} ms fps {:5.1} | decode {} upload {} shrink {} denoise {} deblur {} skin {} steady {} convert {} restore {} upscale {} readback {} framegen {} | gpu {} | dropped {} late {}",
                 player.position(),
                 (player.clock.now() - player.position()) * 1000.0,
                 s.fps,
                 f(s.decode),
                 f(s.upload),
+                f(s.shrink),
                 f(s.denoise),
                 f(s.deblur),
                 f(s.skin),

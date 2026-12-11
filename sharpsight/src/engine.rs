@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sharpsight_cuda::deblur::{Deblur, DeblurBuffers, Net as LumaNet, Step};
+use sharpsight_cuda::hdr::{HdrLook, SdrToHdr};
+use sharpsight_cuda::interp::{FramePixel, FrameRef, InBetween};
 use sharpsight_cuda::kernels::{ColourStage, Colours, Kernels, Primaries, Target, Transfer, YuvMatrix, YuvPicture};
+use sharpsight_cuda::oflow::Effort;
+use sharpsight_cuda::shrink::{ShrinkBuffers, Shrinker};
 use sharpsight_cuda::skin::{Skin, SkinBuffers};
 use sharpsight_cuda::upscale::{Net, Upscale, UpscaleBuffers};
 use sharpsight_cuda::{Copy2d, Cuda, DeviceBuffer, Event, Mem, PinnedBuffer, Stream};
@@ -229,6 +233,8 @@ pub struct Stages {
     /// Deinterlacing or inverse telecine (GPU work, timed with its waits).
     pub deint: Option<f32>,
     pub upload: Option<f32>,
+    /// Shrinking first, for a picture shown well below its size.
+    pub shrink: Option<f32>,
     /// Denoising (Sharpsight's network).
     pub denoise: Option<f32>,
     /// Motion deblur.
@@ -250,6 +256,7 @@ pub struct Stages {
 impl Stages {
     pub fn gpu_total(&self) -> f32 {
         self.upload.unwrap_or(0.0)
+            + self.shrink.unwrap_or(0.0)
             + self.deint.unwrap_or(0.0)
             + self.denoise.unwrap_or(0.0)
             + self.deblur.unwrap_or(0.0)
@@ -1064,6 +1071,21 @@ impl Plane {
         }
     }
 
+    /// As the frame interpolation kernels take it.
+    pub fn frame_ref(&self) -> FrameRef {
+        FrameRef {
+            ptr: self.buf.ptr(),
+            pitch: self.pitch,
+            width: self.width,
+            height: self.height,
+            pixel: match self.pixel {
+                Pixel::Rgba8 => FramePixel::Rgba8,
+                Pixel::Rgb10a2 => FramePixel::Rgb10a2,
+                Pixel::RgbaF16 => FramePixel::RgbaF16,
+            },
+        }
+    }
+
     pub fn view(&self, sdk: &'static Sdk) -> Result<Image> {
         // SAFETY: our buffer, `height` rows of `pitch` bytes; the effects using the view are
         // dropped before it (they're rebuilt together).
@@ -1239,11 +1261,20 @@ struct Run {
     after_skip: bool,
 }
 
+/// What frame generation's for: size, pixel format, quality, and whether it's ours.
+type FrameGenKey = (u32, u32, Pixel, FrameGenQuality, bool);
+
+/// Who makes the in-betweens.
+enum FrameMaker {
+    Nvidia(FrameGen),
+    Ours(InBetween),
+}
+
 /// Frame generation for one size, pixel format and quality, and the last two frames.
 struct FrameGenPass {
-    key: (u32, u32, Pixel, FrameGenQuality),
+    key: FrameGenKey,
     // Before the planes it has views of.
-    effect: FrameGen,
+    maker: FrameMaker,
     previous: Plane,
     current: Plane,
     out: Plane,
@@ -1493,8 +1524,12 @@ struct GpuState {
     cuda: &'static Cuda,
     sdk: Result<&'static Sdk, String>,
     stream: Arc<Stream>,
-    events: [Event; 10],
+    events: [Event; 11],
     conv: Converter,
+    /// The shrunk picture's planes, while it's shown well below its size; and if it couldn't
+    /// be shrunk.
+    shrink: Option<ShrinkBuffers>,
+    shrink_failed: bool,
     /// Skin texture's memory, for the size it last ran at.
     skin: Option<SkinBuffers>,
     /// It couldn't run, so it's not tried again.
@@ -1517,6 +1552,9 @@ struct GpuState {
     /// RTX HDR, after the chain, while it's wanted.
     true_hdr: Option<TrueHdrPass>,
     true_hdr_error: Option<String>,
+    /// Sharpsight's SDR to HDR's output, while it's wanted, and frames made (for its noise).
+    own_hdr: Option<Plane>,
+    own_hdr_frames: u32,
     cuts: CutFinder,
     /// Steadying, while it's on.
     steady: Option<SteadyPass>,
@@ -1532,7 +1570,7 @@ struct GpuState {
     pass_ms: [f32; 3],
     frame_gen: Option<FrameGenPass>,
     /// Frame generation couldn't be started like this, and why.
-    frame_gen_failed: Option<((u32, u32, Pixel, FrameGenQuality), String)>,
+    frame_gen_failed: Option<(FrameGenKey, String)>,
 }
 
 /// Streams engines are done with, for the next. The SDK's effects are kept loaded to be
@@ -1564,14 +1602,18 @@ impl GpuState {
             Some(s) => s,
             None => Arc::new(Stream::new(cuda)?),
         };
-        let events = [(); 10].map(|_| Event::new(cuda));
+        let events = [(); 11].map(|_| Event::new(cuda));
         let events = match events {
-            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h), Ok(i), Ok(j)] => [a, b, c, d, e, f, g, h, i, j],
+            [Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(g), Ok(h), Ok(i), Ok(j), Ok(k)] => {
+                [a, b, c, d, e, f, g, h, i, j, k]
+            }
             _ => anyhow::bail!("couldn't create GPU timing events"),
         };
         let sdk = Sdk::get().map_err(|e| format!("{e:#}"));
         Ok(Self {
             measured_ready: None,
+            shrink: None,
+            shrink_failed: false,
             skin: None,
             skin_failed: false,
             denoise: None,
@@ -1595,6 +1637,8 @@ impl GpuState {
             chain_error: None,
             true_hdr: None,
             true_hdr_error: None,
+            own_hdr: None,
+            own_hdr_frames: 0,
             steady: None,
             cuts: CutFinder {
                 small: DeviceBuffer::new(cuda, (CUT_W * CUT_H * 4) as usize)?,
@@ -1606,6 +1650,25 @@ impl GpuState {
             measured_host: PinnedBuffer::new(cuda, 8)?,
         })
     }
+}
+
+/// How much a picture's shrunk first, when it's shown well below its size: the smallest of
+/// these that's still no smaller than it's shown, so the display shrinks the rest (by less
+/// than 1.5) and the size doesn't change with every step of a window being resized.
+const SHRINK_STEPS: [(u32, u32); 4] = [(1, 4), (3, 8), (1, 2), (3, 4)];
+
+/// The size to shrink a `source` picture shown at `target` to before working on it, if
+/// it's shown well below its size; not when Sharpsight's upscaler's asked to supersample
+/// (it wants the picture as it is), nor with SHARPSIGHT_NO_SHRINK set (to compare).
+pub fn shrink_size(e: &Enhance, source: (u32, u32), target: (u32, u32)) -> Option<(u32, u32)> {
+    let supersample = e.enabled && e.upscale.family == Family::Sharpsight && e.upscale.ours_supersample;
+    if supersample || target.0 == 0 || target.1 == 0 || std::env::var_os("SHARPSIGHT_NO_SHRINK").is_some() {
+        return None;
+    }
+    SHRINK_STEPS.iter().find_map(|&(n, d)| {
+        let size = (source.0 * n / d / 2 * 2, source.1 * n / d / 2 * 2);
+        (size.0 >= target.0 && size.1 >= target.1 && size.0 >= 64 && size.1 >= 64).then_some(size)
+    })
 }
 
 /// The size VSR makes frames, if it upscales at all: the shown size (or a multiple of the
@@ -1674,7 +1737,15 @@ impl Gpu {
         if let Some((_, _, rw, rh)) = region {
             (l.width, l.height) = (rw, rh);
         }
-        let (w, h) = (l.width, l.height);
+        // Shown well below its size (a 4K video in a window), it's shrunk first, so all that
+        // follows works on the pixels shown.
+        let shrink = if g.shrink_failed { None } else { shrink_size(enhance, (l.width, l.height), target) };
+        if shrink.is_none() {
+            g.shrink = None;
+        }
+        // The size before that, as frames report it (black bars are measured on it).
+        let source_size = (l.width, l.height);
+        let (w, h) = shrink.unwrap_or(source_size);
         let stream = g.stream.clone();
         let ev = &g.events;
         ev[0].record(&stream)?;
@@ -1687,14 +1758,20 @@ impl Gpu {
             upscale: upscale_size(enhance, (w, h), target),
         };
         // Sharpsight's own upscaler in VSR's upscaling's place: shown bigger than the
-        // video, to exactly twice its size (the display scales the rest). VSR's chain still
+        // video (or at any size, supersampling), to exactly twice its size (the display
+        // scales the rest). VSR's chain still
         // restores first, if that's on. HDR goes to it as VSR's does: PQ in 10 bits for an
         // HDR display (trained on SDR, it still beats bicubic there: docs/research.md), or
         // made SDR first for an SDR one.
         let ours = enhance.enabled
             && enhance.upscale.family == Family::Sharpsight
             && !g.ours_failed
-            && key.upscale.is_some_and(|(uw, uh)| uw > w && uh > h);
+            && match key.upscale {
+                Some((uw, uh)) if uw > w && uh > h => true,
+                // Shown no bigger than the video: only if asked to supersample, and if
+                // twice the size fits.
+                _ => enhance.upscale.ours_supersample && w * 2 <= 8192 && h * 2 <= 8192,
+            };
         // Or blended into VSR's upscale: both exactly twice the size.
         let blend = enhance.enabled
             && enhance.upscale.blend > 0.0
@@ -1754,6 +1831,30 @@ impl Gpu {
             offset_planes(&l, &mut ptrs, &pitches, x, y);
         }
         ev[1].record(&stream)?;
+        if let Some((sw, sh)) = shrink {
+            let yuv = Converter::picture(&l, &ptrs, &pitches);
+            if g.shrink.as_ref().is_none_or(|b| !b.fits(sw, sh, &yuv)) {
+                g.shrink = None;
+                g.shrink = Some(ShrinkBuffers::new(g.cuda, sw, sh, &yuv)?);
+            }
+            let bufs = g.shrink.as_ref().expect("just made");
+            // SAFETY: the planes are the frame's, kept until the stream's past the frame;
+            // the buffers are ours, kept while shrinking goes on.
+            let shrunk = Shrinker::get(g.cuda).and_then(|s| unsafe { s.apply(&stream, &yuv, sw, sh, bufs) });
+            match shrunk {
+                Ok((p, pi)) => {
+                    let n = ptrs.len();
+                    (ptrs, pitches) = (p[..n].to_vec(), pi[..n].to_vec());
+                    (l.width, l.height) = (sw, sh);
+                }
+                Err(e) => {
+                    // Not again; this frame can't be shown at the size it was set up for.
+                    g.shrink_failed = true;
+                    return Err(e.context("shrinking the picture"));
+                }
+            }
+        }
+        ev[10].record(&stream)?;
 
         // How this frame follows the one a pass last ran on: the same again, the next (a
         // frame later, or up to half one more, for timestamps' rounding), or anything else,
@@ -1873,10 +1974,10 @@ impl Gpu {
             colour_target.deband = enhance.deband;
         }
         let stage = ColourStage::plan(&colours, &colour_target);
-        // RTX HDR: SDR video, made HDR for an HDR display. It takes 8-bit only.
+        // RTX HDR or ours: SDR video, made HDR for an HDR display. They take 8-bit only.
         let sdr_to_hdr = enhance.enabled
             && enhance.hdr.enabled
-            && g.sdk.is_ok()
+            && (enhance.hdr.ours || g.sdk.is_ok())
             && !colours.transfer.is_hdr()
             && self.screen.hdr.is_some();
         // Debanded gradients have steps finer than 8 bits: they're kept, or dithered.
@@ -2119,7 +2220,52 @@ impl Gpu {
         };
         let mut hdr_cpu = None;
         let mut shown_encoding = encoding;
-        if sdr_to_hdr && let Ok(sdk) = &g.sdk {
+        if sdr_to_hdr && enhance.hdr.ours {
+            g.true_hdr = None;
+            let built = (|| -> Result<()> {
+                anyhow::ensure!(last.pixel == Pixel::Rgba8, "it takes 8-bit pictures");
+                if g.own_hdr.as_ref().is_none_or(|p| (p.width, p.height) != (last.width, last.height)) {
+                    g.own_hdr = Some(Plane::with_pixel(g.cuda, last.width, last.height, Pixel::Rgb10a2)?);
+                }
+                let out = g.own_hdr.as_ref().expect("made");
+                let h = &enhance.hdr;
+                let look = HdrLook::from_settings(
+                    self.screen.sdr_white,
+                    h.middle_gray,
+                    h.contrast,
+                    h.saturation,
+                    h.peak_nits,
+                    h.debanding,
+                );
+                g.own_hdr_frames = g.own_hdr_frames.wrapping_add(1);
+                // SAFETY: both planes are ours and outlive the stream's work on them.
+                unsafe {
+                    SdrToHdr::get(g.cuda)?.apply(
+                        &stream,
+                        (last.buf.ptr(), last.pitch),
+                        (out.buf.ptr(), out.pitch),
+                        last.width,
+                        last.height,
+                        look,
+                        g.own_hdr_frames,
+                    )
+                }
+            })();
+            match built {
+                Ok(()) => {
+                    g.true_hdr_error = None;
+                    // Timed by the events either side (0: none on the CPU).
+                    hdr_cpu = Some(0.0);
+                    last = g.own_hdr.as_ref().expect("made");
+                    shown_encoding = Encoding::Pq;
+                }
+                Err(e) => {
+                    log::warn!("Sharpsight's SDR to HDR: {e:#}");
+                    g.true_hdr_error = Some(format!("{e:#}"));
+                }
+            }
+        } else if sdr_to_hdr && let Ok(sdk) = &g.sdk {
+            g.own_hdr = None;
             let key = (last.buf.ptr(), last.width, last.height);
             if g.true_hdr.as_ref().is_none_or(|t| t.key != key) {
                 g.true_hdr = None;
@@ -2158,6 +2304,7 @@ impl Gpu {
             }
         } else {
             g.true_hdr = None;
+            g.own_hdr = None;
             if !sdr_to_hdr {
                 g.true_hdr_error = None;
             }
@@ -2226,16 +2373,20 @@ impl Gpu {
                 fps * speed,
                 self.screen.refresh_hz * speed
             ))
-        } else if last.pixel == Pixel::RgbaF16 {
+        } else if last.pixel == Pixel::RgbaF16 && !enhance.frame_gen.ours {
             g.frame_gen = None;
-            Some("off: it takes 8- or 10-bit frames, and these are 16-bit float".into())
-        } else if let (Some(sdk), Some(rate)) = (g.sdk.as_ref().ok().copied(), rate) {
-            let key = (last.width, last.height, last.pixel, enhance.frame_gen.quality);
+            Some("off: NVIDIA's takes 8- or 10-bit frames, and these are 16-bit float (Sharpsight's takes them)".into())
+        } else if let Some(rate) = rate
+            && (enhance.frame_gen.ours || g.sdk.is_ok())
+        {
+            let sdk = g.sdk.as_ref().ok().copied();
+            let ours = enhance.frame_gen.ours;
+            let key = (last.width, last.height, last.pixel, enhance.frame_gen.quality, ours);
             if g.frame_gen.as_ref().is_none_or(|f| f.key != key)
                 && g.frame_gen_failed.as_ref().is_none_or(|(k, _)| *k != key)
             {
                 g.frame_gen = None;
-                match build_frame_gen(sdk, &stream, key) {
+                match build_frame_gen(g.cuda, sdk, &stream, key) {
                     Ok(f) => {
                         g.frame_gen = Some(f);
                         g.frame_gen_failed = None;
@@ -2253,6 +2404,11 @@ impl Gpu {
                     f.current.copy_from(last, &stream)?;
                     let before = f.at.replace(frame.pts);
                     let gap = before.map(|b| frame.pts - b);
+                    if let FrameMaker::Ours(m) = &mut f.maker {
+                        // SAFETY: our plane, kept until the next frame's copied in (later on
+                        // this stream).
+                        unsafe { m.push(&stream, f.current.frame_ref(), before.is_some() && !cut)? };
+                    }
                     // Only between frames that follow each other (a seek forgets the last),
                     // and as many as fit this gap: with a variable frame rate, gaps differ.
                     if cut {
@@ -2289,7 +2445,19 @@ impl Gpu {
                         let (times, shown) = between_times(b, gap, rate, fps, !f.variable, most);
                         hidden = !shown && !times.is_empty();
                         for t in times {
-                            f.effect.run_at(t as f32)?;
+                            match &mut f.maker {
+                                FrameMaker::Nvidia(e) => e.run_at(t as f32)?,
+                                // SAFETY: our planes, used in this stream's order.
+                                FrameMaker::Ours(m) => unsafe {
+                                    m.at(
+                                        &stream,
+                                        f.previous.frame_ref(),
+                                        f.current.frame_ref(),
+                                        f.out.frame_ref(),
+                                        t as f32,
+                                    )?
+                                },
+                            }
                             let mut s = spare.pop().unwrap_or_default();
                             let mut rgba = read_back(g.cuda, &stream, &f.out, s.enhanced.take(), &mut self.share)?;
                             rgba.encoding = shown_encoding;
@@ -2305,7 +2473,7 @@ impl Gpu {
                     if run.playing && !compare {
                         shown_rate = Some(rate * self.screen.speed);
                     }
-                    Some(describe_frame_gen(fps, rate, self.screen.speed, enhance.frame_gen.quality, g.cuts.cuts))
+                    Some(describe_frame_gen(fps, rate, self.screen.speed, enhance.frame_gen.quality, g.cuts.cuts, ours))
                 }
                 None => {
                     Some(format!("couldn't start: {}", g.frame_gen_failed.as_ref().map_or("?", |(_, e)| e.as_str())))
@@ -2320,7 +2488,8 @@ impl Gpu {
             decode: decode_ms,
             deint: frame.deint_ms,
             upload: uploaded.then(|| ms(0, 1)),
-            denoise: ran_denoise.then(|| ms(1, 9)),
+            shrink: shrink.map(|_| ms(1, 10)),
+            denoise: ran_denoise.then(|| ms(10, 9)),
             deblur: ran_deblur.then(|| ms(9, 8)),
             skin: ran_skin.then(|| ms(8, 7)),
             steady: steady_ms,
@@ -2348,15 +2517,16 @@ impl Gpu {
             if l.full_range { "full range" } else { "limited range" }
         );
         let ran_hdr = hdr_cpu.is_some();
+        let hdr_name = if enhance.hdr.ours { "Sharpsight's SDR to HDR" } else { "RTX HDR" };
         if ran_hdr {
             chain_desc = if (g.chain.is_some() && (ran_restore || ran_upscale)) || ran_ours {
-                format!("{chain_desc}, then RTX HDR")
+                format!("{chain_desc}, then {hdr_name}")
             } else {
-                "RTX HDR".to_string()
+                hdr_name.to_string()
             };
         }
         let precision = match last.pixel {
-            Pixel::Rgb10a2 if ran_hdr => "8-bit, then 10-bit from RTX HDR".to_string(),
+            Pixel::Rgb10a2 if ran_hdr => format!("8-bit, then 10-bit from {hdr_name}"),
             Pixel::RgbaF16 => "16-bit float".to_string(),
             Pixel::Rgb10a2 if l.bits > 10 || stage.is_some() => "10-bit, dithered".to_string(),
             Pixel::Rgb10a2 => "10-bit".to_string(),
@@ -2365,7 +2535,7 @@ impl Gpu {
         let info = FrameInfo {
             stages,
             skipped: 0,
-            source_size: (w, h),
+            source_size,
             region: region.map(|(x, y, rw, rh)| {
                 let (fw, fh) = (full.0 as f32, full.1 as f32);
                 [x as f32 / fw, y as f32 / fh, rw as f32 / fw, rh as f32 / fh]
@@ -2405,7 +2575,7 @@ impl Gpu {
 }
 
 /// What frame generation's doing: "24 to 60 fps (2.5 a frame), Medium quality".
-fn describe_frame_gen(fps: f64, rate: f64, speed: f64, quality: FrameGenQuality, cuts: u64) -> String {
+fn describe_frame_gen(fps: f64, rate: f64, speed: f64, quality: FrameGenQuality, cuts: u64, ours: bool) -> String {
     let k = rate / fps;
     let each = if (k - k.round()).abs() < 0.05 { format!("{k:.0}x") } else { format!("{k:.1}x") };
     let rates = if (speed - 1.0).abs() < 0.01 {
@@ -2420,7 +2590,8 @@ fn describe_frame_gen(fps: f64, rate: f64, speed: f64, quality: FrameGenQuality,
         1 => ", 1 cut kept clean".into(),
         n => format!(", {n} cuts kept clean"),
     };
-    format!("{rates} ({each}), {} quality{cuts}", quality.name())
+    let who = if ours { "Sharpsight's, " } else { "" };
+    format!("{rates} ({each}), {who}{} quality{cuts}", quality.name())
 }
 
 impl CutFinder {
@@ -2438,16 +2609,41 @@ impl CutFinder {
 }
 
 fn build_frame_gen(
-    sdk: &'static Sdk,
+    cuda: &'static Cuda,
+    sdk: Option<&'static Sdk>,
     stream: &Arc<Stream>,
-    key: (u32, u32, Pixel, FrameGenQuality),
+    key: FrameGenKey,
 ) -> Result<FrameGenPass> {
-    let (w, h, pixel, quality) = key;
-    let plane = || Plane::with_pixel(sdk.cuda, w, h, pixel);
+    let (w, h, pixel, quality, ours) = key;
+    let plane = || Plane::with_pixel(cuda, w, h, pixel);
     let (previous, current, out) = (plane()?, plane()?, plane()?);
-    let effect = FrameGen::new(sdk, previous.view(sdk)?, current.view(sdk)?, out.view(sdk)?, quality, stream.clone())
-        .with_context(|| format!("starting frame generation at {w}x{h}"))?;
-    Ok(FrameGenPass { key, effect, previous, current, out, at: None, variable: false })
+    let maker = if ours {
+        let (grid, effort) = own_frame_gen_flow(cuda, quality);
+        FrameMaker::Ours(
+            InBetween::new(cuda, stream, (w, h), grid, effort)
+                .with_context(|| format!("starting Sharpsight's frame generation at {w}x{h}"))?,
+        )
+    } else {
+        let sdk = sdk.context("NVIDIA's frame generation needs NVIDIA's SDK: run setup")?;
+        FrameMaker::Nvidia(
+            FrameGen::new(sdk, previous.view(sdk)?, current.view(sdk)?, out.view(sdk)?, quality, stream.clone())
+                .with_context(|| format!("starting frame generation at {w}x{h}"))?,
+        )
+    };
+    Ok(FrameGenPass { key, maker, previous, current, out, at: None, variable: false })
+}
+
+/// The flow hardware's grid and effort for our frame generation at `quality`: finer and
+/// slower the higher (1080p, both ways, on an RTX 5070 Ti: 1.5 ms at Low, 3.5 at Medium, 9
+/// at High). Grids the GPU hasn't (RTX 20's are 4 only) give way to 4.
+fn own_frame_gen_flow(cuda: &'static Cuda, quality: FrameGenQuality) -> (u32, Effort) {
+    let (grid, effort) = match quality {
+        FrameGenQuality::Low => (4, Effort::Fast),
+        FrameGenQuality::Medium => (4, Effort::Slow),
+        FrameGenQuality::High => (2, Effort::Slow),
+    };
+    let has = sharpsight_cuda::oflow::caps(cuda).is_ok_and(|c| c.grids.contains(&grid));
+    (if has { grid } else { 4 }, effort)
 }
 
 fn build_chain(sdk: &'static Sdk, stream: &Arc<Stream>, rgba: &Plane, key: ChainKey, e: &Enhance) -> Result<Chain> {
@@ -2722,6 +2918,24 @@ mod tests {
         assert_eq!(in_betweens(0.083, 120.0, 3), 3);
         // Gaps shorter than a refresh: none made.
         assert_eq!(in_betweens(0.004, 120.0, 3), 1);
+    }
+
+    #[test]
+    fn shrinks_first_by_steps_when_shown_well_below_its_size() {
+        let e = Enhance::default();
+        // 4K in a 1080p window: half; in a 1440p one: three quarters; nearly full: not.
+        assert_eq!(shrink_size(&e, (3840, 2160), (1920, 1080)), Some((1920, 1080)));
+        assert_eq!(shrink_size(&e, (3840, 2160), (2560, 1440)), Some((2880, 1620)));
+        assert_eq!(shrink_size(&e, (3840, 2160), (3000, 1688)), None);
+        assert_eq!(shrink_size(&e, (3840, 2160), (900, 500)), Some((960, 540)));
+        // A small window over 1080p: a quarter, never below 64.
+        assert_eq!(shrink_size(&e, (1920, 1080), (300, 170)), Some((480, 270)));
+        assert_eq!(shrink_size(&e, (200, 150), (40, 30)), Some((100, 74)));
+        // Supersampling with Sharpsight's upscaler keeps the picture as it is.
+        let mut s = Enhance::default();
+        s.upscale.ours_supersample = true;
+        s.upscale.for_engine();
+        assert_eq!(shrink_size(&s, (3840, 2160), (1920, 1080)), None);
     }
 
     #[test]

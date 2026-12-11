@@ -1580,18 +1580,30 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
     }
 
     ui.add_space(4.0);
-    who(ui, "SDR video as HDR (RTX HDR)", "NVIDIA");
-    let showing_hdr = d.hdr_mode == Some(true) && d.capable && s.hdr_output.use_hdr_display;
     let h = &mut s.enhance.hdr;
+    who(ui, "SDR video as HDR", if h.ours { "Sharpsight" } else { "NVIDIA" });
+    let showing_hdr = d.hdr_mode == Some(true) && d.capable && s.hdr_output.use_hdr_display;
     ui.checkbox(&mut h.enabled, "Make SDR video HDR").on_hover_text(
-        "NVIDIA's RTX HDR: SDR video's brightness and colour stretched out for an HDR display, \
-         as NVIDIA's app does for games and the browser.",
+        "SDR video's brightness and colour stretched out for an HDR display: the middle tones \
+         stay as bright as SDR is shown, and highlights go brighter.",
     );
     if h.enabled {
+        ui.horizontal(|ui| {
+            ui.label("Made by");
+            ui.radio_value(&mut h.ours, false, "RTX HDR").on_hover_text(
+                "NVIDIA's RTX HDR (a neural network), as NVIDIA's app does for games and the browser. \
+                 Needs NVIDIA's SDK.",
+            );
+            ui.radio_value(&mut h.ours, true, "Sharpsight").on_hover_text(
+                "Sharpsight's own: a formula, not a network. Middle tones are kept as SDR shows them, \
+                 and the brightest part of the picture is bent up towards the peak. Light on the GPU, \
+                 and needs no SDK.",
+            );
+        });
         if !showing_hdr {
             ui.colored_label(AMBER, "Only on an HDR display with Windows' HDR on (and \"Show HDR as HDR\").");
         } else if let Some(e) = v.frame.and_then(|f| f.hdr_error.as_deref()) {
-            ui.colored_label(RED, format!("RTX HDR couldn't start: {e}"));
+            ui.colored_label(RED, format!("SDR to HDR couldn't start: {e}"));
         } else if v.frame.is_some_and(|f| f.hdr_source) {
             ui.label(RichText::new("This video is HDR already.").weak());
         }
@@ -1606,21 +1618,35 @@ fn hdr(ui: &mut Ui, v: &View, s: &mut Settings) {
                 }
             });
             ui.end_row();
-            ui.label("Middle grey").on_hover_text("How bright the picture's middle tones are made. 50 is the default.");
+            ui.label("Middle grey").on_hover_text(if h.ours {
+                "How bright the picture's middle tones are made. 50 is as bright as Windows shows SDR \
+                 (its SDR content brightness); 100 is twice that."
+            } else {
+                "How bright the picture's middle tones are made. 50 is the default."
+            });
             ui.add(egui::Slider::new(&mut h.middle_gray, 10..=100));
             ui.end_row();
-            ui.label("Contrast").on_hover_text("100 is neutral.");
+            ui.label("Contrast").on_hover_text(if h.ours {
+                "Higher keeps more of the bright range as SDR had it and lifts only the brightest \
+                 (lights, the sun, reflections); lower lifts all of it. 100 is the default."
+            } else {
+                "100 is neutral."
+            });
             ui.add(egui::Slider::new(&mut h.contrast, 0..=200));
             ui.end_row();
             ui.label("Saturation").on_hover_text("100 is neutral.");
             ui.add(egui::Slider::new(&mut h.saturation, 0..=200));
             ui.end_row();
             ui.label("Debanding");
-            ui.checkbox(&mut h.debanding, "Smooth banding in gradients");
+            ui.checkbox(&mut h.debanding, "Smooth banding in gradients").on_hover_text(if h.ours {
+                "A trace of fine noise, so stretched gradients (skies, walls) don't show steps"
+            } else {
+                "RTX HDR's debanding"
+            });
             ui.end_row();
         });
-        if ui.small_button("Default RTX HDR settings").clicked() {
-            *h = crate::settings::Hdr { enabled: true, ..Default::default() };
+        if ui.small_button("Default settings").clicked() {
+            *h = crate::settings::Hdr { enabled: true, ours: h.ours, ..Default::default() };
         }
     }
 }
@@ -1930,10 +1956,15 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
             ui.label(RichText::new("mean ms").strong());
             ui.label(RichText::new("95% ms").strong());
             ui.end_row();
-            let rows: [(&str, Option<Timing>, &str); 15] = [
+            let rows: [(&str, Option<Timing>, &str); 16] = [
                 ("Decode", sm.decode, "Waiting for the decoder (CPU time)"),
                 ("Upload", sm.upload, "Copying CPU-decoded frames to the GPU"),
                 ("Fields", sm.deint, "Deinterlacing or inverse telecine, on the GPU (with its waits)"),
+                (
+                    "Shrink",
+                    sm.shrink,
+                    "Shown well below its size, the picture's shrunk first, so the rest works on fewer pixels",
+                ),
                 ("Denoise", sm.denoise, "Denoising (a network, on the GPU)"),
                 ("Deblur", sm.deblur, "Motion deblur (a network, on the GPU)"),
                 ("Skin", sm.skin, "Skin texture (a small network, on the GPU)"),
@@ -1941,7 +1972,7 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
                 ("Convert", sm.convert, "YUV to RGB on the GPU"),
                 ("Restore", sm.restore, "Denoise / deblur (VSR, same size)"),
                 ("Upscale", sm.upscale, "VSR upscaling"),
-                ("RTX HDR", sm.hdr, "SDR made HDR (RTX HDR)"),
+                ("HDR", sm.hdr, "SDR made HDR (RTX HDR, or Sharpsight's)"),
                 ("Readback", sm.readback, "Copying the result for display"),
                 ("Frame gen", sm.framegen, "Making the in-betweens before each frame (with their copies)"),
                 (
@@ -1957,9 +1988,7 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
                 ),
             ];
             for (name, t, hint) in rows {
-                if t.is_none()
-                    && matches!(name, "Upload" | "Fields" | "Restore" | "RTX HDR" | "Frame gen" | "Shown late")
-                {
+                if t.is_none() && matches!(name, "Upload" | "Fields" | "Restore" | "HDR" | "Frame gen" | "Shown late") {
                     continue;
                 }
                 let (a, b) = ms(t);
@@ -1983,7 +2012,7 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
                 ui.label(format!("VSR takes {:.0}% of each frame's time", vsr / budget * 100.0));
             }
             if let Some(t) = sm.hdr {
-                ui.label(format!("RTX HDR takes {:.0}% of each frame's time", t.mean / budget * 100.0));
+                ui.label(format!("SDR to HDR takes {:.0}% of each frame's time", t.mean / budget * 100.0));
             }
             if let Some(t) = sm.framegen {
                 ui.label(format!("Frame generation takes {:.0}% of each frame's time", t.mean / budget * 100.0));
@@ -1996,10 +2025,10 @@ fn performance(ui: &mut Ui, v: &View, s: &mut Settings, actions: &mut Vec<Action
 /// choice that changes nothing here (Supersample at a whole multiple) or costs a lot (past
 /// 4K) says so.
 /// What Sharpsight's upscaler makes of the open video at the size it's shown.
-fn ours_note(ui: &mut Ui, v: &View) {
+fn ours_note(ui: &mut Ui, v: &View, supersample: bool) {
     let (Some(video), Some(target)) = (v.video, v.target.filter(|t| t.0 > 0 && t.1 > 0)) else { return };
     let (w, h) = v.frame.map_or((video.width, video.height), |f| f.source_size);
-    let text = if target.0 > w && target.1 > h {
+    let text = if (target.0 > w && target.1 > h) || supersample {
         format!("Sharpsight makes {} × {}, then it's scaled to {} × {}", w * 2, h * 2, target.0, target.1)
     } else {
         format!("Shown no bigger than the video ({w} × {h}), so it's scaled plainly")
@@ -2085,8 +2114,8 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
 
         // In the order the picture goes through them, each group saying whose it is.
         section(ui, "Before upscaling", "Sharpsight");
-        ui.add(egui::Slider::new(&mut e.denoise, 0.0..=1.0).text("Denoise (BETA)")).on_hover_text(
-            "Beta: new, and still being tuned. Takes off the noise a small sensor makes in low light \
+        ui.add(egui::Slider::new(&mut e.denoise, 0.0..=1.0).text("Denoise")).on_hover_text(
+            "Takes off the noise a small sensor makes in low light \
              (phones, mostly), from a network trained for it that looks at this frame and the two \
              before: noise changes from frame to frame and detail doesn't. On test clips it brings \
              noisy video 4 dB closer to the clean original, twice what RTX Video's Denoise does. \
@@ -2099,15 +2128,15 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
              looks at this frame and the two before. It brings back real detail, not made-up sharpness, \
              but only some of it: long smears stay soft. Still parts are left alone. 0 is off.",
         );
-        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture (BETA)")).on_hover_text(
-            "Beta: new, and still being tuned. Puts a fine, natural texture back on skin that noise \
+        ui.add(egui::Slider::new(&mut e.skin, 0.0..=1.0).text("Skin texture")).on_hover_text(
+            "Puts a fine, natural texture back on skin that noise \
              reduction smoothed waxy (phone video's worst for it), from a small network trained for \
              it. It's made up, not recovered: an even grain that moves with the face, not pores. It \
              follows skin tones, so wood, sand and the like in those colours get a little too. Best \
              on 1080p; costs under a millisecond a frame there on recent GPUs. 0 is off.",
         );
-        ui.add(egui::Slider::new(&mut e.steady, 0.0..=1.0).text("Steady shaky video (BETA)")).on_hover_text(
-            "Beta: new, and still being tuned. Holds a handheld or phone video's picture still \
+        ui.add(egui::Slider::new(&mut e.steady, 0.0..=1.0).text("Steady shaky video")).on_hover_text(
+            "Holds a handheld or phone video's picture still \
              against the shake, keeping the camera's own moves such as pans. It crops the edges a \
              little to make room (2% each side at the lowest setting, 8% at the highest: higher \
              takes out bigger shakes). Takes out shifts, not turns. While playing only; exports \
@@ -2176,7 +2205,14 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             }
             ui.add(egui::Slider::new(&mut e.upscale.strength, 0.0..=1.0).text("Strength"))
                 .on_hover_text("How much of Sharpsight's upscaler's detail is added to plain bicubic.");
-            ours_note(ui, v);
+            ui.checkbox(&mut e.upscale.ours_supersample, "Supersample").on_hover_text(
+                "Also when the video's shown no bigger than it is (4K on a 4K screen, or in a window): \
+                 Sharpsight makes it twice the size, then it's scaled down to fit. On test video that's \
+                 no closer to the original than the video itself, with a little finer detail at Ultra. \
+                 It costs four times what 1080p does: at 4K, more than a 60 fps frame's time at Ultra \
+                 on an RTX 5070 Ti.",
+            );
+            ours_note(ui, v, e.upscale.ours_supersample);
         } else {
             ui.horizontal(|ui| {
                 ui.label("Source type").on_hover_text(
@@ -2276,7 +2312,7 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
         );
     });
 
-    section(ui, "Frame generation", "NVIDIA");
+    section(ui, "Frame generation", if s.enhance.frame_gen.ours { "Sharpsight" } else { "NVIDIA" });
     ui.add_enabled_ui(s.enhance.enabled, |ui| {
         let auto = s.enhance.auto;
         let f = &mut s.enhance.frame_gen;
@@ -2294,13 +2330,28 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
             })
             .response
             .on_hover_text(
-                "NVIDIA's Video Frame Generation makes frames in between the video's, for smoother motion \
+                "Frames made in between the video's, for smoother motion \
                  (the sound stays in sync). Up to the display's rate: 60 fps on a 120 Hz display gets one \
                  between each two, 24 on 144 Hz five, and 24 on 60 Hz a picture every refresh, so film \
                  moves evenly. 60 or 120 make no more than that, which costs less (and with variable \
                  refresh, is as even). Slowed down, it fills in the slow motion. Across a cut, none are \
-                 made. Off while comparing. RTX 40 series and newer.",
+                 made. Off while comparing.",
             );
+        if f.enabled {
+            ui.horizontal(|ui| {
+                ui.label("Made by");
+                ui.radio_value(&mut f.ours, false, "NVIDIA").on_hover_text(
+                    "NVIDIA's Video Frame Generation (a neural network). RTX 40 series and newer; needs \
+                     NVIDIA's SDK; 8- and 10-bit frames.",
+                );
+                ui.radio_value(&mut f.ours, true, "Sharpsight").on_hover_text(
+                    "Sharpsight's own: the motion each way between two frames from the GPU's optical flow \
+                     hardware, then both frames moved along it and blended, trusting each where the motion \
+                     there agrees both ways. No network yet, so where things cross or appear it's softer \
+                     than NVIDIA's. RTX 20 series and newer; needs no SDK; any frames, 16-bit HDR too.",
+                );
+            });
+        }
         if f.enabled && !auto {
             ui.horizontal(|ui| {
                 ui.label("Quality");
@@ -2309,9 +2360,13 @@ fn settings(ui: &mut Ui, v: &View, s: &mut Settings, st: &mut PanelState, action
                 }
             })
             .response
-            .on_hover_text(
-                "At 4K, each in-between takes about 1.4 ms on Low, 3.5 on Medium and 15 on High (RTX 5070 Ti).",
-            );
+            .on_hover_text(if f.ours {
+                "The motion's found once for each pair of the video's frames (on at most 1080p): about \
+                 1.5 ms on Low, 3.5 on Medium and 9 on High; each in-between then takes about 0.1 ms at \
+                 1080p and 0.4 at 4K (RTX 5070 Ti)."
+            } else {
+                "At 4K, each in-between takes about 1.4 ms on Low, 3.5 on Medium and 15 on High (RTX 5070 Ti)."
+            });
         }
         if let Some(note) = v.frame.and_then(|i| i.framegen.as_deref()) {
             ui.label(RichText::new(note).weak());
@@ -2352,6 +2407,7 @@ fn look_summary(e: &Enhance) -> String {
     let level = if e.auto { "Auto".to_string() } else { u.family.level_name(u.level).to_string() };
     parts.push(match u.family {
         Family::Bicubic => "no VSR".to_string(),
+        Family::Sharpsight if u.ours_supersample => format!("Sharpsight upscaler {level}, supersampled"),
         Family::Sharpsight => format!("Sharpsight upscaler {level}"),
         Family::Auto => format!("VSR {level}"),
         f => format!("VSR {} {level}", f.label()),
@@ -2389,10 +2445,11 @@ fn look_summary(e: &Enhance) -> String {
         });
     }
     if e.frame_gen.enabled {
-        parts.push(format!("frame generation {}", e.frame_gen.quality.name()));
+        let who = if e.frame_gen.ours { "Sharpsight's " } else { "" };
+        parts.push(format!("{who}frame generation {}", e.frame_gen.quality.name()));
     }
     if e.hdr.enabled {
-        parts.push("RTX HDR".into());
+        parts.push(if e.hdr.ours { "Sharpsight's HDR" } else { "RTX HDR" }.into());
     }
     parts.join(", ")
 }

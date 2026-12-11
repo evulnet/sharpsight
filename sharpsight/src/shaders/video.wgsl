@@ -88,31 +88,70 @@ fn cr(x: f32) -> f32 {
 // window far smaller than the picture is rare, and 4x already takes 16 x 16 taps).
 const MOST_SHRINK: f32 = 4.0;
 
+// A picture's values to linear light and back, for shrinking (`mode`: x of `decode`, 0 is
+// linear already in HDR and gamma on an SDR surface). Signed, so scRGB's negatives survive.
+fn to_light(c: vec3<f32>, mode: u32) -> vec3<f32> {
+    if (mode == 0u && view.decode.z != 0.0) {
+        return c;
+    }
+    if (mode == 3u) {
+        return pq_eotf(c);
+    }
+    return sign(c) * pow(abs(c), vec3<f32>(2.4));
+}
+
+fn from_light(c: vec3<f32>, mode: u32) -> vec3<f32> {
+    if (mode == 0u && view.decode.z != 0.0) {
+        return c;
+    }
+    if (mode == 3u) {
+        return pq_oetf(c);
+    }
+    return sign(c) * pow(abs(c), vec3<f32>(1.0 / 2.4));
+}
+
 // Shrinking by `r` texels a screen pixel: Catmull-Rom widened r times, so detail finer than
 // a screen pixel is averaged away rather than aliasing (moire on fine patterns, crawling
 // edges) as point or bilinear taps would. Weights are normalised, so edges are kept.
-fn downscaled(t: texture_2d<f32>, uv: vec2<f32>, ratio: vec2<f32>) -> vec4<f32> {
+//
+// In linear light, what the screen's light adds up to: averaged as stored, a thin bright
+// line or a star shrunk 3x kept a quarter of its brightness, and red/green detail went dark.
+// Each colour's kept within the range of the texels the pixel covers, so the lobes can't
+// ring past them (in linear light they would, as dark halos). Against what a camera with
+// that many pixels would see, 1.5 to 2.6 dB closer than before (scripts/downscale-check).
+fn downscaled(t: texture_2d<f32>, uv: vec2<f32>, ratio: vec2<f32>, mode: u32) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(t));
     let r = clamp(ratio, vec2<f32>(1.0), vec2<f32>(MOST_SHRINK));
     let p = uv * size - 0.5;
     let base = vec2<i32>(floor(p));
     let reach = vec2<i32>(ceil(2.0 * r));
     let last = vec2<i32>(size) - 1;
-    var sum = vec4<f32>(0.0);
+    // The texels it covers: at least the nearest.
+    let cover = max(0.5 * ratio, vec2<f32>(0.5)) + 1e-3;
+    var sum = vec3<f32>(0.0);
     var total = 0.0;
+    var lo = vec3<f32>(1e30);
+    var hi = vec3<f32>(-1e30);
     for (var j = 1 - reach.y; j <= reach.y; j++) {
-        let wy = cr((f32(base.y + j) - p.y) / r.y);
+        let dy = f32(base.y + j) - p.y;
+        let wy = cr(dy / r.y);
         if (wy == 0.0) {
             continue;
         }
         let y = clamp(base.y + j, 0, last.y);
         for (var i = 1 - reach.x; i <= reach.x; i++) {
-            let w = cr((f32(base.x + i) - p.x) / r.x) * wy;
-            sum += textureLoad(t, vec2<i32>(clamp(base.x + i, 0, last.x), y), 0) * w;
+            let dx = f32(base.x + i) - p.x;
+            let w = cr(dx / r.x) * wy;
+            let v = to_light(textureLoad(t, vec2<i32>(clamp(base.x + i, 0, last.x), y), 0).rgb, mode);
+            sum += v * w;
             total += w;
+            if (abs(dx) <= cover.x && abs(dy) <= cover.y) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
         }
     }
-    return sum / total;
+    return vec4<f32>(from_light(clamp(sum / total, lo, hi), mode), 1.0);
 }
 
 // The texels of `t` (the part of it cropped) to a screen pixel, across and down.
@@ -126,10 +165,11 @@ fn shrink(t: texture_2d<f32>) -> vec2<f32> {
 
 // `t` at `uv`, shown at the rectangle's size: bicubic when it's enlarged, widened when it's
 // shrunk.
-fn scaled(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+// `mode`: x of the picture's `decode`.
+fn scaled(t: texture_2d<f32>, uv: vec2<f32>, mode: u32) -> vec4<f32> {
     let r = shrink(t);
     if (any(r > vec2<f32>(1.01))) {
-        return downscaled(t, uv, r);
+        return downscaled(t, uv, r, mode);
     }
     return bicubic(t, uv);
 }
@@ -142,6 +182,16 @@ fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
     let c3 = 18.6875;
     let p = pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / m2));
     return pow(max(p - c1, vec3<f32>(0.0)) / (c2 - c3 * p), vec3<f32>(1.0 / m1));
+}
+
+fn pq_oetf(y: vec3<f32>) -> vec3<f32> {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let p = pow(max(y, vec3<f32>(0.0)), vec3<f32>(m1));
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), vec3<f32>(m2));
 }
 
 // Contrast-adaptive sharpening: the pixel pushed away from its four neighbours, by less
@@ -171,7 +221,7 @@ fn enhanced_at(uv: vec2<f32>, p: vec2<i32>, one: bool) -> vec3<f32> {
         return cas(c, texel(enhanced, p - vec2<i32>(0, 1)), texel(enhanced, p + vec2<i32>(0, 1)),
                    texel(enhanced, p + vec2<i32>(1, 0)), texel(enhanced, p - vec2<i32>(1, 0)), amount);
     }
-    let c = scaled(enhanced, uv).rgb;
+    let c = scaled(enhanced, uv, u32(view.decode.x)).rgb;
     if (amount <= 0.0) {
         return c;
     }
@@ -314,7 +364,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         if (px.x < view.wipe.x) {
-            return vec4<f32>(shown(scaled(source, uv).rgb, view.source_decode.xy), 1.0);
+            return vec4<f32>(shown(scaled(source, uv, u32(view.source_decode.x)).rgb, view.source_decode.xy), 1.0);
         }
     }
     let p = pi + vec2<i32>(view.flags.zw);

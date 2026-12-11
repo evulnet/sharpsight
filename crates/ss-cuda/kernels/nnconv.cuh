@@ -11,8 +11,9 @@ __device__ __forceinline__ void mma(float* c, unsigned a0, unsigned a1, unsigned
                  : "r"(a0), "r"(a1), "r"(b));
 }
 
-// NN_K16 (compute 8.0 on, so off: the PTX is for 7.5): two input-channel steps a product,
-// as m16n8k16, 5 to 15% faster again. NN_F16ACC (on unless set to 0): half-float sums,
+// NN_K16: two input-channel steps a product, as m16n8k16, 5 to 15% faster again. It needs
+// compute 8.0, so the networks are built again with it (*_k16.ptx), which the player picks
+// on those GPUs (RTX 30 on). NN_F16ACC (on unless set to 0): half-float sums,
 // twice the rate on GeForce cards. It made the denoiser 1.7 times as fast at 4K and the
 // upscaler 1.55 times, for at most one 8-bit step on 1.5% of the denoised pixels and one
 // 10-bit step of the upscaled ones (scripts/upscale-bench, docs/research.md).

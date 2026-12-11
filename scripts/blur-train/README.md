@@ -1,6 +1,6 @@
 # Training the motion deblurring network
 
-The network in the player (motion deblur, beta) is from these. See
+The network in the player (motion deblur) is from these. See
 [docs/research.md](../../docs/research.md) for the results and what's left to try.
 
 A long shutter (a phone's in low light, or a camera set slow) smears anything that moves.

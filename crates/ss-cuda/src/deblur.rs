@@ -27,10 +27,13 @@ impl Net {
         }
     }
 
-    fn ptx(self) -> &'static str {
-        match self {
-            Net::Deblur => include_str!("../kernels/deblur.ptx"),
-            Net::Denoise => include_str!("../kernels/denoise.ptx"),
+    /// The kernels, built for compute 8.0 (m16n8k16 products) when `k16`.
+    fn ptx(self, k16: bool) -> &'static str {
+        match (self, k16) {
+            (Net::Deblur, false) => include_str!("../kernels/deblur.ptx"),
+            (Net::Deblur, true) => include_str!("../kernels/deblur_k16.ptx"),
+            (Net::Denoise, false) => include_str!("../kernels/denoise.ptx"),
+            (Net::Denoise, true) => include_str!("../kernels/denoise_k16.ptx"),
         }
     }
 
@@ -184,7 +187,7 @@ impl Deblur {
     }
 
     fn load(cuda: &'static Cuda, net: Net) -> Result<Self> {
-        let m = Module::load(cuda, net.ptx(), net.name())
+        let m = Module::load(cuda, net.ptx(cuda.k16()), net.name())
             .context("Sharpsight's GPU code wouldn't load (is the driver too old?)")?;
         Ok(Self {
             net,

@@ -1,6 +1,6 @@
 # Training Sharpsight's own upscaler
 
-The upscaler in the player (the Sharpsight source type, beta) comes from these scripts.
+The upscaler in the player (Sharpsight's own, the default) comes from these scripts.
 So does the steadier that was tried on VSR's output. See
 [docs/research.md](../../docs/research.md) for the results and what's left to try.
 

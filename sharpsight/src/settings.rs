@@ -55,6 +55,10 @@ pub struct FrameGen {
     pub enabled: bool,
     pub quality: sharpsight_vfx::FrameGenQuality,
     pub target: FrameGenTarget,
+    /// Sharpsight's own (the GPU's optical flow hardware's motion, then a kernel that moves
+    /// and blends the frames) rather than NVIDIA's: without NVIDIA's SDK, and for 16-bit
+    /// float frames too.
+    pub ours: bool,
 }
 
 /// How many pictures a second frame generation makes the video up to.
@@ -85,7 +89,12 @@ impl FrameGenTarget {
 
 impl Default for FrameGen {
     fn default() -> Self {
-        Self { enabled: false, quality: sharpsight_vfx::FrameGenQuality::Medium, target: FrameGenTarget::Display }
+        Self {
+            enabled: false,
+            quality: sharpsight_vfx::FrameGenQuality::Medium,
+            target: FrameGenTarget::Display,
+            ours: false,
+        }
     }
 }
 
@@ -300,6 +309,11 @@ pub struct Upscale {
     /// slider, so it's kept as a number: saved files still read). VSR then makes exactly
     /// twice the video's size, as ours does.
     pub blend: f32,
+    /// Sharpsight's upscaler also when the video's shown no bigger than it is (4K on a 4K
+    /// screen, say): twice the size, then scaled down to fit. Off by default: it scored no
+    /// closer to the original than the video itself, and costs four times as much as 1080p
+    /// does (docs/research.md); some may like its finer detail.
+    pub ours_supersample: bool,
 }
 
 /// How much of Sharpsight's upscaler goes into the mix with VSR's: half scored best
@@ -316,6 +330,7 @@ impl Default for Upscale {
             strength: 1.0,
             recover: 0.0,
             blend: 0.0,
+            ours_supersample: false,
         }
     }
 }
@@ -404,6 +419,9 @@ pub enum OutputSize {
 #[serde(default)]
 pub struct Hdr {
     pub enabled: bool,
+    /// Sharpsight's own (kernels/hdr.cu, a formula, with these settings) rather than RTX
+    /// HDR: on any GPU, without NVIDIA's SDK.
+    pub ours: bool,
     pub contrast: u32,
     pub saturation: u32,
     pub middle_gray: u32,
@@ -416,6 +434,7 @@ impl Default for Hdr {
         let t = TrueHdrTuning::default();
         Self {
             enabled: false,
+            ours: false,
             contrast: t.contrast,
             saturation: t.saturation,
             middle_gray: t.middle_gray,

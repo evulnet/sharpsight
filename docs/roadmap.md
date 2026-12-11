@@ -179,6 +179,22 @@ Smoother motion, such as 24 fps panning on a 60 Hz screen, on GPUs where NVIDIA'
 generation isn't available. The hard part is what's hidden in one frame and shown in the
 other, where the flow's confidence (A2) decides between the two frames.
 
+**Plan:** motion from the GPU's optical flow hardware (`oflow.rs`, both ways, with its
+match cost), on a grey copy at 1080p or below; a small network at half or quarter size
+takes both frames moved to time t, the motion, the costs and t, and gives a correction to
+the motion and a mask of which frame to trust; a full-size kernel moves and blends. Where
+the motion's bad everywhere, no in-betweens for that gap. It replaces only the call for
+"the frame at t": the engine's timing, scene cuts and variable frame rates stay. Steps:
+(0) bindings, done; (1) flow in the engine-test, timed and checked on known motion;
+(2) the training set (three- and four-frame groups, the hardware's flow saved with them)
+and a version without a network; (3) the network; (4) into the player as a
+"Sharpsight / NVIDIA" choice, with 16-bit HDR and export.
+
+**Status:** steps 0 to 2 and 4 done in the player (the version without a network: the
+hardware's flow is within 0.2 dB of OpenCV's DIS). Step 3 tried and not shipped: the
+first network (i32) scored 0.5 dB below the baseline held out (docs/research.md). Next
+tries: a wider net, whole frames, or a better flow as the teacher.
+
 **Score:** leave out every other frame of the test runs and predict it; PSNR, and above
 all how it looks at the edges of moving things. **Needs** good flow first, so after A2
 and probably after the NVIDIA SDK question is settled.
@@ -192,6 +208,12 @@ and probably after the NVIDIA SDK question is settled.
   blocking and banding moved along the motion.
 - **Skin texture over time:** its texture is made fresh each frame. Seeing the frame
   before (aligned) could keep it steadier still on moving faces.
+- **No wait the first time after installing:** the GPU code ships as PTX, which the driver
+  compiles to its own on first use and keeps in its cache, keyed by the code. So the
+  first video after installing or updating, with the networks on, shows nothing for about
+  8 seconds (RTX 5070 Ti; measured with an empty cache). Shipping each kernel compiled
+  for the common GPUs too (sm_75, 86, 89, 120, in one fatbin with the PTX for the rest)
+  would remove that. The download grows by the extra copies.
 
 ## Order
 
@@ -209,7 +231,12 @@ and probably after the NVIDIA SDK question is settled.
 
 ## Questions to settle on the way
 
-- **NVIDIA's Optical Flow SDK:** licence, redistribution, Linux, which GPUs.
+- **NVIDIA's Optical Flow SDK:** settled. The hardware's library comes with the driver
+  (nvofapi64.dll, libnvidia-opticalflow.so.1) on RTX 20 and newer; the 2.0 interface
+  headers are BSD-3, and `crates/ss-cuda/src/oflow.rs` declares them itself, so nothing of
+  the SDK is shipped. Grids of 1 and 2 pixels need RTX 30 or newer (Turing: 4). Newer SDK
+  versions (two-way flow in one call) come under NVIDIA's SDK licence; two runs, one each
+  way, do without.
 - **Sintel's ground-truth flow** and any no-reference measure: their licences.
 - **The VSR licence:** anything trained must never see VSR's output; that includes a
   learned blend (B2).

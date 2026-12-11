@@ -14,6 +14,7 @@ mod demux;
 mod engine;
 mod enginetest;
 mod export;
+mod flowtest;
 mod fonts;
 mod instance;
 mod interop;
@@ -61,6 +62,9 @@ enum Command {
     /// Play a file without a window, printing the performance readouts.
     #[command(hide = true)]
     EngineTest(enginetest::EngineTest),
+    /// The GPU's optical flow hardware on known motion, timed, or saving a training set's flow.
+    #[command(hide = true)]
+    FlowTest(flowtest::FlowTest),
     /// Draw the window offscreen and save it as a PNG.
     #[command(hide = true)]
     Screenshot(app::Screenshot),
@@ -168,6 +172,7 @@ fn main() -> Result<()> {
         Some(Command::Bench(b)) => bench::run(b),
         Some(Command::Export(e)) => export::cli(e),
         Some(Command::EngineTest(t)) => enginetest::run(t),
+        Some(Command::FlowTest(t)) => flowtest::run(t),
         Some(Command::Screenshot(s)) => app::screenshot(s),
         Some(Command::VsrProbe) => bench::probe(),
         Some(Command::DisplayModes) => refresh::list(),
