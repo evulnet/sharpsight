@@ -195,6 +195,10 @@ pub(crate) struct Core {
 
 /// How long a blocked `push` sleeps before looking for room again.
 const PUSH_POLL: Duration = Duration::from_millis(3);
+/// How long `Output`'s drop waits for its threads to stop before abandoning them: a sound
+/// driver wedged mid-COM-call would otherwise hang whoever drops the output (possibly the
+/// UI thread) with no CPU use at all.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Core {
     /// The shared state and push side, and the engine that renders what's pushed.
@@ -276,12 +280,17 @@ impl Core {
     }
 }
 
+/// The supervisor's mailbox, its thread, and a signal sent when the thread has stopped
+/// (so a wedged sound driver can't turn `Output`'s drop into an unbounded join).
+/// `Receiver` isn't `Sync`; the `Mutex` is what keeps `Output: Sync`.
+type Supervisor = (Sender<device::Event>, JoinHandle<()>, Mutex<std::sync::mpsc::Receiver<()>>);
+
 /// Sound playing on the default output device. Dropping it stops the sound.
 pub struct Output {
     core: Core,
     layout: Layout,
     device: Arc<Mutex<String>>,
-    supervisor: Option<(Sender<device::Event>, JoinHandle<()>)>,
+    supervisor: Option<Supervisor>,
     bitstream: Option<BitstreamFormat>,
 }
 
@@ -424,9 +433,14 @@ impl Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
-        if let Some((tx, thread)) = self.supervisor.take() {
+        if let Some((tx, thread, done)) = self.supervisor.take() {
             let _ = tx.send(device::Event::Stop);
-            let _ = thread.join();
+            // Never hang the caller on a wedged sound driver: if the thread doesn't stop,
+            // detach it (it keeps the device handle, but the app stays alive to say so).
+            if done.lock().unwrap().recv_timeout(JOIN_TIMEOUT).is_err() {
+                log::warn!("the audio thread is stuck in the sound driver; leaving it behind");
+                std::mem::forget(thread);
+            }
         }
     }
 }

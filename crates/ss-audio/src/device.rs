@@ -26,7 +26,10 @@ pub(crate) struct Opened {
     pub core: Core,
     pub layout: Layout,
     pub name: Arc<Mutex<String>>,
-    pub supervisor: (Sender<Event>, JoinHandle<()>),
+    /// The supervisor's mailbox, its thread, and a signal sent when the thread has stopped
+    /// (so a wedged sound driver can't turn `Output`'s drop into an unbounded join).
+    /// `Receiver` isn't `Sync`; the `Mutex` is what keeps `Output: Sync`.
+    pub supervisor: (Sender<Event>, JoinHandle<()>, Mutex<Receiver<()>>),
 }
 
 /// How often to try again for a device while there's none.
@@ -55,14 +58,18 @@ pub(crate) fn open_default(opts: &Options) -> Result<Option<Opened>> {
         layout.mask,
         if layout.from_device { "" } else { ", assumed" }
     );
+    let (done_tx, done_rx) = mpsc::channel();
     let thread = {
         let name = name.clone();
         std::thread::Builder::new()
             .name("audio-supervisor".into())
-            .spawn(move || supervise(link, rx, stream, name))
+            .spawn(move || {
+                supervise(link, rx, stream, name);
+                let _ = done_tx.send(());
+            })
             .context("starting the audio supervisor")?
     };
-    Ok(Some(Opened { core, layout, name, supervisor: (tx, thread) }))
+    Ok(Some(Opened { core, layout, name, supervisor: (tx, thread, Mutex::new(done_rx)) }))
 }
 
 /// What a stream's callbacks need.

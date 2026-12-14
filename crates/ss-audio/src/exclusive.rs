@@ -125,36 +125,56 @@ unsafe fn open_stream(f: BitstreamFormat, pcm: bool) -> Result<Stream> {
     }
 }
 
+/// How long to wait for the sound device to answer before giving up on it. A device locked
+/// by another app (or wedged in its driver) can hang WASAPI's calls indefinitely, and the
+/// threads waiting on them are ones the UI thread later joins: better to lose the sound
+/// than the app, so every wait on one has a deadline and the stuck thread is left behind.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Whether the default device takes `f` exclusively, asked without opening it (so it can
 /// be asked while another stream has the device).
 pub(crate) fn supported(f: BitstreamFormat) -> Result<()> {
     if test_as_pcm() {
         return Ok(());
     }
-    std::thread::spawn(move || {
-        // SAFETY: COM on this thread, initialised and uninitialised here; the format
-        // outlives the call.
-        unsafe {
-            let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let r = (|| -> Result<()> {
-                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device: IMMDevice = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let wfx = wave_format(f, false);
-                let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None);
-                if hr.0 != 0 {
-                    bail!("the sound device doesn't take {:?} as a bitstream ({hr:?})", f.kind);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("bitstream-probe".into())
+        .spawn(move || {
+            // SAFETY: COM on this thread, initialised and uninitialised here; the format
+            // outlives the call.
+            let r = unsafe {
+                let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let r = (|| -> Result<()> {
+                    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let device: IMMDevice = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    let wfx = wave_format(f, false);
+                    let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None);
+                    if hr.0 != 0 {
+                        bail!("the sound device doesn't take {:?} as a bitstream ({hr:?})", f.kind);
+                    }
+                    Ok(())
+                })();
+                if init {
+                    CoUninitialize();
                 }
-                Ok(())
-            })();
-            if init {
-                CoUninitialize();
-            }
-            r
-        }
-    })
-    .join()
-    .unwrap_or_else(|_| Err(anyhow!("asking the sound device failed")))
+                r
+            };
+            let _ = tx.send(r);
+        })
+        .context("starting the bitstream probe")?;
+    rx.recv_timeout(OPEN_TIMEOUT)
+        .map_err(|_| anyhow!("the sound device did not answer in time (locked?); decoding instead"))?
+}
+
+/// Join `thread`, but no longer than [`OPEN_TIMEOUT`]: a thread stuck in a wedged sound
+/// driver's COM call is abandoned (detached) rather than taken down with the caller.
+fn join_within(thread: std::thread::JoinHandle<()>, done: &Receiver<()>) {
+    if done.recv_timeout(OPEN_TIMEOUT).is_err() {
+        log::warn!("a sound thread is stuck in the sound driver; leaving it behind");
+        std::mem::forget(thread);
+    }
 }
 
 pub(crate) fn open(opts: &Options, f: BitstreamFormat) -> Result<Opened> {
@@ -173,6 +193,7 @@ fn open_as(opts: &Options, f: BitstreamFormat, pcm: bool) -> Result<Opened> {
     let shared = core.shared.clone();
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+    let (done_tx, done_rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("audio-bitstream".into())
         .spawn(move || {
@@ -192,16 +213,23 @@ fn open_as(opts: &Options, f: BitstreamFormat, pcm: bool) -> Result<Opened> {
                 // SAFETY: balances the CoInitializeEx above.
                 unsafe { CoUninitialize() };
             }
+            let _ = done_tx.send(());
         })
         .context("starting the bitstream thread")?;
-    match ready_rx.recv() {
+    // A device locked by another app can sit inside `Initialize` forever: don't wait on it.
+    match ready_rx.recv_timeout(OPEN_TIMEOUT) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            let _ = thread.join();
+            join_within(thread, &done_rx);
             return Err(e);
         }
-        Err(_) => {
-            let _ = thread.join();
+        Err(RecvTimeoutError::Timeout) => {
+            log::warn!("the sound device did not answer in time (locked?); not bitstreaming");
+            std::mem::forget(thread);
+            bail!("the sound device did not answer in time (locked?)");
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            join_within(thread, &done_rx);
             bail!("the bitstream thread stopped");
         }
     }
@@ -211,7 +239,7 @@ fn open_as(opts: &Options, f: BitstreamFormat, pcm: bool) -> Result<Opened> {
         core,
         layout: Layout { mask: if f.channels == 8 { 0x63f } else { 0x3 }, from_device: false },
         name: Arc::new(Mutex::new(name)),
-        supervisor: (tx, thread),
+        supervisor: (tx, thread, Mutex::new(done_rx)),
     })
 }
 
@@ -299,7 +327,7 @@ mod tests {
     fn exclusive_stream_runs_and_times_the_clock() {
         let f = BitstreamFormat { kind: BitstreamKind::Ac3, rate: 48_000, channels: 2 };
         let opts = Options { volume: 0.0, muted: true, ..Default::default() };
-        let Opened { core, supervisor: (tx, thread), .. } = open_as(&opts, f, true).unwrap();
+        let Opened { core, supervisor: (tx, thread, done), .. } = open_as(&opts, f, true).unwrap();
         let silence = vec![0f32; 4800 * 2];
         core.push(5.0, &silence);
         core.shared.playing.store(true, Ordering::Relaxed);
@@ -330,6 +358,7 @@ mod tests {
             assert!(!core.shared.lost.load(Ordering::Relaxed));
         });
         let _ = tx.send(Event::Stop);
+        done.lock().unwrap().recv_timeout(Duration::from_secs(5)).expect("the bitstream thread stopped");
         thread.join().unwrap();
     }
 }
