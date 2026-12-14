@@ -9,10 +9,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sharpsight_audio::{BitstreamFormat, BitstreamKind, Options, Output, Pushed};
 use sharpsight_media::{AudioDecoder, AudioOutput, Bitstream, BitstreamCodec, Packet, Spdif};
 
@@ -51,6 +52,35 @@ pub struct Audio {
     /// Each audio stream's ways of bitstreaming, best first.
     options: Arc<HashMap<usize, Vec<Bitstream>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Sent when the worker's loop has returned, so `drop` can wait for it with a deadline
+    /// instead of joining a thread a wedged sound driver may be holding forever.
+    done: mpsc::Receiver<()>,
+}
+
+/// How long to wait for the sound device to answer before playing without it: WASAPI's
+/// open can sit inside a locked or wedged device indefinitely, and these calls happen on
+/// the UI thread (opening a file, closing one), where that's a white window and
+/// "Not Responding" rather than silence.
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// [`Output::open`] on a thread of its own, waited for no longer than [`DEVICE_TIMEOUT`]:
+/// `Ok(None)` (the player runs on its own clock) if the device doesn't answer. A thread
+/// left stuck in the driver is abandoned.
+fn open_output(opts: Options) -> Result<Option<Output>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("audio-open".into())
+        .spawn(move || {
+            let _ = tx.send(Output::open(opts));
+        })
+        .context("starting the audio opener")?;
+    match rx.recv_timeout(DEVICE_TIMEOUT) {
+        Ok(r) => r,
+        Err(_) => {
+            log::warn!("the sound device did not answer in time (locked?); playing without sound");
+            Ok(None)
+        }
+    }
 }
 
 /// How a stream would play now: bitstreamed in this way, or (None) decoded.
@@ -85,7 +115,7 @@ impl Audio {
         opts: Options,
         passthrough: bool,
     ) -> Result<Option<Self>> {
-        let Some(output) = Output::open(opts.clone())? else {
+        let Some(output) = open_output(opts.clone())? else {
             log::info!("no audio output device: the picture runs on its own clock");
             return Ok(None);
         };
@@ -101,11 +131,15 @@ impl Audio {
             refused: Mutex::new(Vec::new()),
         });
         let (s, o) = (shared.clone(), options.clone());
+        let (done_tx, done) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || Worker { demuxer: &demuxer, shared: &s, options: &o, start, opts }.run())
+            .spawn(move || {
+                Worker { demuxer: &demuxer, shared: &s, options: &o, start, opts }.run();
+                let _ = done_tx.send(());
+            })
             .expect("starting the audio thread");
-        Ok(Some(Self { shared, stream, options, thread: Some(thread) }))
+        Ok(Some(Self { shared, stream, options, thread: Some(thread), done }))
     }
 
     /// The output now (None for a moment while it's being replaced).
@@ -185,7 +219,12 @@ impl Drop for Audio {
             o.flush();
         }
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // This runs on the UI thread (closing or swapping a file): a worker held by a
+            // locked sound device is left behind rather than freezing the window with it.
+            if self.done.recv_timeout(DEVICE_TIMEOUT).is_err() {
+                log::warn!("the audio thread is stuck in the sound driver; leaving it behind");
+                std::mem::forget(t);
+            }
         }
     }
 }
@@ -253,6 +292,9 @@ impl Worker<'_> {
                         continue;
                     }
                 },
+                // On this thread (not the UI's) an unbounded open is fine: it waits out a
+                // temporarily locked device and recovers when it's free, and `drop`'s wait
+                // on this worker is bounded.
                 None => Output::open(self.opts.clone()).unwrap_or_else(|e| {
                     log::warn!("no sound: {e:#}");
                     None
